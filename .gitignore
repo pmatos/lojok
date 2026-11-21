@@ -3,3 +3,4 @@ build/
 /tests/arena/
 tests/.oracle-cache.json
 .tools/
+/tests/generated/
