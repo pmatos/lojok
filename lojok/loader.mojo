@@ -1,0 +1,1133 @@
+"""Load a lean4export NDJSON file into a Store and an Env.
+
+Behaviour on malformed input follows `leanchecker --from-export` at the
+pinned nightly (probed by hand, see docs/m1-loader.md):
+
+- the first line is ignored, whatever it holds;
+- every other line must be one JSON object whose top-level keys are exactly
+  those of a known record; nested objects may carry extra keys;
+- references must name ids bound on earlier lines, and an id is bound once
+  (name 0 and level 0 are predefined);
+- a bound variable index of 2^20 - 1 or more is an error.
+
+Errors raise. A message starting with "decline:" means the input is outside
+what lojok can faithfully read; any other message is a rejection.
+"""
+
+from std.bit import count_trailing_zeros
+from std.memory import pack_bits, bitcast
+
+from lojok.env import (
+    Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR,
+    D_REC, HINT_OPAQUE, HINT_ABBREV, HINT_REGULAR, SAFE, UNSAFE, PARTIAL,
+    QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND,
+)
+from lojok.io import BytePtr, MappedFile
+from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
+from lojok.store import (
+    Store, NONE, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_LAM, E_PI, MAX_LBR,
+)
+
+comptime _NL = UInt8(10)
+comptime _QUOTE = UInt8(34)
+comptime _BSLASH = UInt8(92)
+
+
+def _pat[s: StaticString, W: Int]() -> SIMD[DType.uint8, W]:
+    var v = SIMD[DType.uint8, W](0)
+    var b = s.as_bytes()
+    for i in range(len(b)):
+        v[i] = b[i]
+    return v
+
+
+def _mask[n: Int, W: Int]() -> SIMD[DType.uint8, W]:
+    var v = SIMD[DType.uint8, W](0)
+    for i in range(n):
+        v[i] = 255
+    return v
+
+
+@always_inline
+def _lit[s: StaticString](p: BytePtr, pos: Int, end: Int, size: Int) -> Int:
+    """Position after `s` if it occurs at `pos` within the line, else -1.
+
+    When the SIMD load stays inside the file, no separate end-of-line check
+    is needed: the byte at `end` is a newline (or the file ends there and the
+    load guard fails), and `s` contains no newline, so a match cannot cross
+    the end of the line."""
+    comptime n = s.byte_length()
+    comptime W = 16 if n <= 16 else 32
+    comptime assert n <= 32, "literal too long"
+    if pos < 0:
+        return -1
+    if pos + W <= size:
+        comptime P = _pat[s, W]()
+        comptime M = _mask[n, W]()
+        var v = p.unsafe_offset(pos).unsafe_load[width=W]()
+        if ((v ^ P) & M).reduce_or() == 0:
+            return pos + n
+        return -1
+    if pos + n > end:
+        return -1
+    var b = s.unsafe_ptr()
+    for i in range(n):
+        if p[unsafe_offset=pos + i] != b[unsafe_offset=i]:
+            return -1
+    return pos + n
+
+
+struct Num(TrivialRegisterPassable):
+    var value: UInt64
+    var pos: Int
+
+    @always_inline
+    def __init__(out self, value: UInt64, pos: Int):
+        self.value = value
+        self.pos = pos
+
+
+@inline(.never)
+def _bind_slow(mut m: List[UInt32], id: UInt64, v: UInt32, what: StaticString, max_id: UInt64) raises:
+    if id > max_id:
+        raise Error("decline: export id too large for a dense table")
+    var i = Int(id)
+    if i >= len(m):
+        m.resize(max(i + 1, len(m) * 2), NONE)
+    if m.unsafe_get(i) != NONE:
+        raise Error(String(what) + " index " + String(id) + " bound twice")
+    m.unsafe_set(i, v)
+
+
+@always_inline
+def _bind(mut m: List[UInt32], id: UInt64, v: UInt32, what: StaticString, max_id: UInt64) raises:
+    if id < UInt64(len(m)) and m.unsafe_get(Int(id)) == NONE:
+        m.unsafe_set(Int(id), v)
+        return
+    _bind_slow(m, id, v, what, max_id)
+
+
+@inline(.never)
+def _not_found(what: StaticString, id: UInt64) raises:
+    raise Error(String(what) + " not found " + String(id))
+
+
+comptime _ONES = UInt64(0x0101010101010101)
+comptime _HIGHS = UInt64(0x8080808080808080)
+
+
+@always_inline
+def _load_u64(p: BytePtr, pos: Int) -> UInt64:
+    return _pack8(p.unsafe_offset(pos).unsafe_load[width=8]())
+
+
+@always_inline
+def _pack8(v: SIMD[DType.uint8, 8]) -> UInt64:
+    return bitcast[DType.uint64, 1](v)
+
+
+@always_inline
+def _swar8(word: UInt64, n: Int) -> UInt64:
+    """Value of the first n (1..8) ASCII digits of a little-endian word."""
+    var v = (word - _ONES * 48) << UInt64(8 * (8 - n))
+    v = (v * 10) + (v >> 8)
+    v = ((v & 0x00FF00FF00FF00FF) * ((100 << 16) + 1)) >> 16
+    v = ((v & 0x0000FFFF0000FFFF) * ((10000 << 32) + 1)) >> 32
+    return v
+
+
+@always_inline
+def _digit_count(word: UInt64) -> Int:
+    """Number of leading ASCII digits in a little-endian word (0..8)."""
+    var x = word - _ONES * 48
+    var bad = (x | (x + _ONES * 0x76)) & _HIGHS
+    if bad == 0:
+        return 8
+    return Int(count_trailing_zeros(bad)) >> 3
+
+
+@always_inline
+def _uint(p: BytePtr, pos: Int, end: Int, size: Int) -> Num:
+    """A canonical JSON non-negative integer of at most 18 digits. On any
+    other input the returned pos is -1, and the slow path decides.
+
+    As in _lit, a digit run cannot cross the newline at `end`."""
+    if pos < 0:
+        return Num(0, -1)
+    if pos + 16 > size:
+        return _uint_scalar(p, pos, end)
+    var w = _load_u64(p, pos)
+    var n = _digit_count(w)
+    if n == 0 or ((w & 0xFF) == 48 and n > 1):
+        return Num(0, -1)
+    var v = _swar8(w, n)
+    if n < 8:
+        var d = (w >> UInt64(8 * n)) & 0xFF
+        if d == 46 or (d | 0x20) == 101:
+            return Num(0, -1)
+        return Num(v, pos + n)
+    return _uint_long(p, pos, end, v)
+
+
+@inline(.never)
+def _uint_long(p: BytePtr, pos: Int, end: Int, v8: UInt64) -> Num:
+    var w2 = _load_u64(p, pos + 8)
+    var n2 = _digit_count(w2)
+    if n2 == 8:
+        return _uint_scalar(p, pos, end)
+    var v = v8
+    if n2 > 0:
+        var scale = UInt64(1)
+        for _ in range(n2):
+            scale *= 10
+        v = v * scale + _swar8(w2, n2)
+    var d = (w2 >> UInt64(8 * n2)) & 0xFF
+    if d == 46 or (d | 0x20) == 101:
+        return Num(0, -1)
+    return Num(v, pos + 8 + n2)
+
+
+@inline(.never)
+def _uint_scalar(p: BytePtr, pos: Int, end: Int) -> Num:
+    var c = p[unsafe_offset=pos]
+    if c < 48 or c > 57:
+        return Num(0, -1)
+    if c == 48:
+        if pos + 1 < end:
+            var d = p[unsafe_offset=pos + 1]
+            if (d >= 48 and d <= 57) or d == 46 or d == 101 or d == 69:
+                return Num(0, -1)
+        return Num(0, pos + 1)
+    var v = UInt64(0)
+    var i = pos
+    while i < end:
+        var d = p[unsafe_offset=i]
+        if d < 48 or d > 57:
+            break
+        v = v * 10 + UInt64(d - 48)
+        i += 1
+        if i - pos > 18:
+            return Num(0, -1)
+    if i < end:
+        var d = p[unsafe_offset=i]
+        if d == 46 or d == 101 or d == 69:
+            return Num(0, -1)
+    return Num(v, i)
+
+
+struct Loader:
+    var p: BytePtr
+    var size: Int
+    var store: Store
+    var env: Env
+    var name_map: List[UInt32]
+    var level_map: List[UInt32]
+    var expr_map: List[UInt32]
+    var max_id: UInt64
+    var doc: JsonDoc
+    var scratch: List[UInt8]
+    var ids: List[UInt32]
+    var line_no: Int
+    var lines: Int
+    var fast_lines: Int
+
+    def __init__(out self, p: BytePtr, size: Int):
+        self.p = p
+        self.size = size
+        var est = size // 40 + 1024
+        self.store = Store(est)
+        self.env = Env()
+        self.name_map = List[UInt32](length=est // 16, fill=NONE)
+        self.level_map = List[UInt32](length=1024, fill=NONE)
+        self.expr_map = List[UInt32](length=est, fill=NONE)
+        self.max_id = UInt64(size) + 1_000_000
+        self.doc = JsonDoc()
+        self.scratch = List[UInt8]()
+        self.ids = List[UInt32]()
+        self.line_no = 0
+        self.lines = 0
+        self.fast_lines = 0
+        self.name_map[0] = 0
+        self.level_map[0] = 0
+
+    # ------------------------------------------------------------------
+    # id maps
+
+    @always_inline
+    def _check_id(self, id: UInt64) raises:
+        if id > self.max_id:
+            raise Error("decline: export id too large for a dense table")
+
+    @always_inline
+    def _get(self, m: List[UInt32], id: UInt64, what: StaticString) raises -> UInt32:
+        if id < UInt64(len(m)):
+            var v = m.unsafe_get(Int(id))
+            if v != NONE:
+                return v
+        _not_found(what, id)
+        return NONE
+
+    @always_inline
+    def _name(self, id: UInt64) raises -> UInt32:
+        return self._get(self.name_map, id, "Name")
+
+    @always_inline
+    def _level(self, id: UInt64) raises -> UInt32:
+        return self._get(self.level_map, id, "Level")
+
+    @always_inline
+    def _expr(self, id: UInt64) raises -> UInt32:
+        return self._get(self.expr_map, id, "Expr")
+
+    # ------------------------------------------------------------------
+    # record handlers, shared by the fast and slow paths
+
+    def _on_name_str(mut self, id: UInt64, pre: UInt64, bp: BytePtr, off: Int, n: Int) raises:
+        var parent = self._name(pre)
+        var nid = self.store.name_str(parent, bp, off, n)
+        _bind(self.name_map, id, nid, "Name", self.max_id)
+
+    def _on_name_num(mut self, id: UInt64, pre: UInt64, v: UInt64) raises:
+        var parent = self._name(pre)
+        var nid = self.store.name_num(parent, v)
+        _bind(self.name_map, id, nid, "Name", self.max_id)
+
+    def _on_level(mut self, id: UInt64, kind: UInt8, a: UInt64, b: UInt64) raises:
+        var lid: UInt32
+        if kind == L_PARAM:
+            lid = self.store.level(kind, self._name(a), NONE)
+        elif kind == L_SUCC:
+            lid = self.store.level(kind, self._level(a), NONE)
+        else:
+            lid = self.store.level(kind, self._level(a), self._level(b))
+        _bind(self.level_map, id, lid, "Level", self.max_id)
+
+    def _on_bvar(mut self, id: UInt64, idx: UInt64) raises:
+        if idx >= UInt64(MAX_LBR):
+            raise Error("too many bound variables")
+        _bind(self.expr_map, id, self.store.bvar(UInt32(idx)), "Expr", self.max_id)
+
+    def _on_sort(mut self, id: UInt64, lvl: UInt64) raises:
+        _bind(self.expr_map, id, self.store.sort(self._level(lvl)), "Expr", self.max_id)
+
+    def _on_const(mut self, id: UInt64, name: UInt64) raises:
+        """Levels are in self.ids, as export level ids."""
+        var lv = List[UInt32](capacity=len(self.ids))
+        for i in range(len(self.ids)):
+            lv.append(self._level(UInt64(self.ids[i])))
+        var n = self._name(name)
+        var ll = self.store.level_list(lv)
+        _bind(self.expr_map, id, self.store.const(n, ll), "Expr", self.max_id)
+
+    @always_inline
+    def _on_app(mut self, id: UInt64, fn_: UInt64, arg: UInt64) raises:
+        var f = self._expr(fn_)
+        var a = self._expr(arg)
+        _bind(self.expr_map, id, self.store.app(f, a), "Expr", self.max_id)
+
+    @always_inline
+    def _on_binder(mut self, id: UInt64, kind: UInt32, name: UInt64, ty: UInt64, body: UInt64) raises:
+        _ = self._name(name)
+        var t = self._expr(ty)
+        var b = self._expr(body)
+        _bind(self.expr_map, id, self.store.binder(kind, t, b), "Expr", self.max_id)
+
+    def _on_let(mut self, id: UInt64, name: UInt64, ty: UInt64, val: UInt64, body: UInt64) raises:
+        _ = self._name(name)
+        var t = self._expr(ty)
+        var v = self._expr(val)
+        var b = self._expr(body)
+        _bind(self.expr_map, id, self.store.let_(t, v, b), "Expr", self.max_id)
+
+    def _on_proj(mut self, id: UInt64, type_name: UInt64, idx: UInt64, s: UInt64) raises:
+        var tn = self._name(type_name)
+        var st = self._expr(s)
+        if idx > 0xFFFF_FFFF:
+            raise Error("decline: projection index too large")
+        _bind(self.expr_map, id, self.store.proj(tn, UInt32(idx), st), "Expr", self.max_id)
+
+    # ------------------------------------------------------------------
+    # fast paths: canonical lean4export lines only; -1 means "not handled"
+
+    def _fast_ids(mut self, pos: Int, end: Int, mut out: List[UInt64]) -> Int:
+        """Parse `[n,n,...]` at pos into out. Returns the position after
+        the closing bracket, or -1."""
+        var p = self.p
+        out.clear()
+        var q = _lit["["](p, pos, end, self.size)
+        if q < 0:
+            return -1
+        var r = _lit["]"](p, q, end, self.size)
+        if r >= 0:
+            return r
+        while True:
+            var u = _uint(p, q, end, self.size)
+            if u.pos < 0:
+                return -1
+            out.append(u.value)
+            r = _lit[","](p, u.pos, end, self.size)
+            if r < 0:
+                return _lit["]"](p, u.pos, end, self.size)
+            q = r
+
+    def _raw_decl(mut self, kind: UInt8, name: UInt64, lps: List[UInt64], ty: UInt64) raises -> Decl:
+        var n = self._name(name)
+        var d = Decl.blank(kind, n)
+        d.lparams_off = UInt32(len(self.env.ids))
+        for i in range(len(lps)):
+            self.env.ids.append(self._name(lps[i]))
+        d.lparams_len = UInt32(len(lps))
+        d.type = self._expr(ty)
+        return d
+
+    def _raw_all(mut self, mut d: Decl, all: List[UInt64]) raises:
+        d.all_off = UInt32(len(self.env.ids))
+        for i in range(len(all)):
+            self.env.ids.append(self._name(all[i]))
+        d.all_len = UInt32(len(all))
+
+    def _fast_decl(mut self, s: Int, end: Int) raises -> Bool:
+        var p = self.p
+        var z = self.size
+        var all = List[UInt64]()
+        var lps = List[UInt64]()
+        var q = _lit['{"thm":{"all":'](p, s, end, z)
+        if q >= 0:
+            q = self._fast_ids(q, end, all)
+            q = _lit[',"levelParams":'](p, q, end, z)
+            q = self._fast_ids(q, end, lps)
+            q = _lit[',"name":'](p, q, end, z)
+            var n = _uint(p, q, end, z)
+            q = _lit[',"type":'](p, n.pos, end, z)
+            var t = _uint(p, q, end, z)
+            q = _lit[',"value":'](p, t.pos, end, z)
+            var v = _uint(p, q, end, z)
+            if v.pos < 0 or _lit["}}"](p, v.pos, end, z) != end:
+                return False
+            var d = self._raw_decl(D_THM, n.value, lps, t.value)
+            d.value = self._expr(v.value)
+            self._raw_all(d, all)
+            _ = self.env.add(d)
+            return True
+        q = _lit['{"def":{"all":'](p, s, end, z)
+        if q >= 0:
+            q = self._fast_ids(q, end, all)
+            q = _lit[',"hints":'](p, q, end, z)
+            var hint = HINT_OPAQUE
+            var height = UInt64(0)
+            var r = _lit['"abbrev"'](p, q, end, z)
+            if r >= 0:
+                hint = HINT_ABBREV
+            else:
+                r = _lit['"opaque"'](p, q, end, z)
+                if r < 0:
+                    r = _lit['{"regular":'](p, q, end, z)
+                    var h = _uint(p, r, end, z)
+                    r = _lit["}"](p, h.pos, end, z)
+                    if r < 0 or h.value > 0xFFFF_FFFF:
+                        return False
+                    hint = HINT_REGULAR
+                    height = h.value
+            q = _lit[',"levelParams":'](p, r, end, z)
+            q = self._fast_ids(q, end, lps)
+            q = _lit[',"name":'](p, q, end, z)
+            var n = _uint(p, q, end, z)
+            q = _lit[',"safety":"'](p, n.pos, end, z)
+            var safety = SAFE
+            r = _lit['safe"'](p, q, end, z)
+            if r < 0:
+                safety = UNSAFE
+                r = _lit['unsafe"'](p, q, end, z)
+                if r < 0:
+                    safety = PARTIAL
+                    r = _lit['partial"'](p, q, end, z)
+            q = _lit[',"type":'](p, r, end, z)
+            var t = _uint(p, q, end, z)
+            q = _lit[',"value":'](p, t.pos, end, z)
+            var v = _uint(p, q, end, z)
+            if v.pos < 0 or _lit["}}"](p, v.pos, end, z) != end:
+                return False
+            var d = self._raw_decl(D_DEF, n.value, lps, t.value)
+            d.value = self._expr(v.value)
+            d.hint = hint
+            d.height = UInt32(height)
+            d.safety = safety
+            self._raw_all(d, all)
+            _ = self.env.add(d)
+            return True
+        return False
+
+    def _binder_info(self, pos: Int, end: Int) -> Int:
+        var q = _lit['default"'](self.p, pos, end, self.size)
+        if q >= 0:
+            return q
+        q = _lit['implicit"'](self.p, pos, end, self.size)
+        if q >= 0:
+            return q
+        q = _lit['instImplicit"'](self.p, pos, end, self.size)
+        if q >= 0:
+            return q
+        return _lit['strictImplicit"'](self.p, pos, end, self.size)
+
+    def _fast(mut self, s: Int, end: Int) raises -> Bool:
+        var p = self.p
+        if end - s < 8 or p[unsafe_offset=s] != 123 or p[unsafe_offset=s + 1] != _QUOTE:
+            return False
+        var c = p[unsafe_offset=s + 2]
+        if c == 97:  # a: app
+            var q = _lit['{"app":{"arg":'](p, s, end, self.size)
+            var a = _uint(p, q, end, self.size)
+            q = _lit[',"fn":'](p, a.pos, end, self.size)
+            var f = _uint(p, q, end, self.size)
+            q = _lit['},"ie":'](p, f.pos, end, self.size)
+            var i = _uint(p, q, end, self.size)
+            if i.pos < 0 or _lit["}"](p, i.pos, end, self.size) != end:
+                return False
+            self._on_app(i.value, f.value, a.value)
+            return True
+        if c == 105:  # i: ie / in / il
+            var q = _lit['{"ie":'](p, s, end, self.size)
+            if q >= 0:
+                var i = _uint(p, q, end, self.size)
+                if i.pos < 0:
+                    return False
+                var r = _lit[',"lam":{"binderInfo":"'](p, i.pos, end, self.size)
+                if r >= 0:
+                    return self._fast_binder(r, end, i.value, E_LAM)
+                r = _lit[',"letE":{"body":'](p, i.pos, end, self.size)
+                if r >= 0:
+                    var b = _uint(p, r, end, self.size)
+                    r = _lit[',"name":'](p, b.pos, end, self.size)
+                    var n = _uint(p, r, end, self.size)
+                    r = _lit[',"nondep":'](p, n.pos, end, self.size)
+                    var r2 = _lit["false"](p, r, end, self.size)
+                    if r2 < 0:
+                        r2 = _lit["true"](p, r, end, self.size)
+                    r = _lit[',"type":'](p, r2, end, self.size)
+                    var t = _uint(p, r, end, self.size)
+                    r = _lit[',"value":'](p, t.pos, end, self.size)
+                    var v = _uint(p, r, end, self.size)
+                    if v.pos < 0 or _lit["}}"](p, v.pos, end, self.size) != end:
+                        return False
+                    self._on_let(i.value, n.value, t.value, v.value, b.value)
+                    return True
+                r = _lit[',"proj":{"idx":'](p, i.pos, end, self.size)
+                if r >= 0:
+                    var k = _uint(p, r, end, self.size)
+                    r = _lit[',"struct":'](p, k.pos, end, self.size)
+                    var st = _uint(p, r, end, self.size)
+                    r = _lit[',"typeName":'](p, st.pos, end, self.size)
+                    var tn = _uint(p, r, end, self.size)
+                    if tn.pos < 0 or _lit["}}"](p, tn.pos, end, self.size) != end:
+                        return False
+                    self._on_proj(i.value, tn.value, k.value, st.value)
+                    return True
+                r = _lit[',"sort":'](p, i.pos, end, self.size)
+                if r >= 0:
+                    var l = _uint(p, r, end, self.size)
+                    if l.pos < 0 or _lit["}"](p, l.pos, end, self.size) != end:
+                        return False
+                    self._on_sort(i.value, l.value)
+                    return True
+                return False
+            q = _lit['{"in":'](p, s, end, self.size)
+            if q >= 0:
+                var i = _uint(p, q, end, self.size)
+                if i.pos < 0:
+                    return False
+                var r = _lit[',"str":{"pre":'](p, i.pos, end, self.size)
+                if r >= 0:
+                    var pre = _uint(p, r, end, self.size)
+                    r = _lit[',"str":"'](p, pre.pos, end, self.size)
+                    if r < 0:
+                        return False
+                    var j = r
+                    var high = False
+                    while j < end:
+                        var b = p[unsafe_offset=j]
+                        if b == _QUOTE or b == _BSLASH or b < 32:
+                            break
+                        if b >= 0x80:
+                            high = True
+                        j += 1
+                    if j >= end or p[unsafe_offset=j] != _QUOTE:
+                        return False
+                    if _lit["}}"](p, j + 1, end, self.size) != end:
+                        return False
+                    if high and not utf8_valid(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p.unsafe_offset(r), length=j - r)):
+                        raise Error("decline: invalid UTF-8 in name")
+                    self._on_name_str(i.value, pre.value, p, r, j - r)
+                    return True
+                r = _lit[',"num":{"i":'](p, i.pos, end, self.size)
+                if r >= 0:
+                    var k = _uint(p, r, end, self.size)
+                    r = _lit[',"pre":'](p, k.pos, end, self.size)
+                    var pre = _uint(p, r, end, self.size)
+                    if pre.pos < 0 or _lit["}}"](p, pre.pos, end, self.size) != end:
+                        return False
+                    self._on_name_num(i.value, pre.value, k.value)
+                    return True
+                return False
+            q = _lit['{"il":'](p, s, end, self.size)
+            if q >= 0:
+                var i = _uint(p, q, end, self.size)
+                if i.pos < 0:
+                    return False
+                var r = _lit[',"succ":'](p, i.pos, end, self.size)
+                if r >= 0:
+                    var a = _uint(p, r, end, self.size)
+                    if a.pos < 0 or _lit["}"](p, a.pos, end, self.size) != end:
+                        return False
+                    self._on_level(i.value, L_SUCC, a.value, 0)
+                    return True
+                r = _lit[',"param":'](p, i.pos, end, self.size)
+                if r >= 0:
+                    var a = _uint(p, r, end, self.size)
+                    if a.pos < 0 or _lit["}"](p, a.pos, end, self.size) != end:
+                        return False
+                    self._on_level(i.value, L_PARAM, a.value, 0)
+                    return True
+                var kind = L_MAX
+                r = _lit[',"max":['](p, i.pos, end, self.size)
+                if r < 0:
+                    kind = L_IMAX
+                    r = _lit[',"imax":['](p, i.pos, end, self.size)
+                if r < 0:
+                    return False
+                var a = _uint(p, r, end, self.size)
+                r = _lit[","](p, a.pos, end, self.size)
+                var b = _uint(p, r, end, self.size)
+                if b.pos < 0 or _lit["]}"](p, b.pos, end, self.size) != end:
+                    return False
+                self._on_level(i.value, kind, a.value, b.value)
+                return True
+            return False
+        if c == 102:  # f: forallE
+            var q = _lit['{"forallE":{"binderInfo":"'](p, s, end, self.size)
+            if q < 0:
+                return False
+            return self._fast_binder_pi(q, end)
+        if c == 99:  # c: const
+            var q = _lit['{"const":{"name":'](p, s, end, self.size)
+            var n = _uint(p, q, end, self.size)
+            q = _lit[',"us":['](p, n.pos, end, self.size)
+            if q < 0:
+                return False
+            self.ids.clear()
+            if _lit["]"](p, q, end, self.size) < 0:
+                while True:
+                    var u = _uint(p, q, end, self.size)
+                    if u.pos < 0 or u.value > 0xFFFF_FFFF:
+                        return False
+                    self.ids.append(UInt32(u.value))
+                    var r = _lit[","](p, u.pos, end, self.size)
+                    if r < 0:
+                        q = u.pos
+                        break
+                    q = r
+            q = _lit[']},"ie":'](p, q, end, self.size)
+            var i = _uint(p, q, end, self.size)
+            if i.pos < 0 or _lit["}"](p, i.pos, end, self.size) != end:
+                return False
+            self._on_const(i.value, n.value)
+            return True
+        if c == 116 or c == 100:  # t / d: thm, def
+            return self._fast_decl(s, end)
+        if c == 98:  # b: bvar
+            var q = _lit['{"bvar":'](p, s, end, self.size)
+            var k = _uint(p, q, end, self.size)
+            q = _lit[',"ie":'](p, k.pos, end, self.size)
+            var i = _uint(p, q, end, self.size)
+            if i.pos < 0 or _lit["}"](p, i.pos, end, self.size) != end:
+                return False
+            self._on_bvar(i.value, k.value)
+            return True
+        return False
+
+    @always_inline
+    def _fast_binder(mut self, pos: Int, end: Int, id: UInt64, kind: UInt32) raises -> Bool:
+        var p = self.p
+        var q = self._binder_info(pos, end)
+        q = _lit[',"body":'](p, q, end, self.size)
+        var b = _uint(p, q, end, self.size)
+        q = _lit[',"name":'](p, b.pos, end, self.size)
+        var n = _uint(p, q, end, self.size)
+        q = _lit[',"type":'](p, n.pos, end, self.size)
+        var t = _uint(p, q, end, self.size)
+        if t.pos < 0 or _lit["}}"](p, t.pos, end, self.size) != end:
+            return False
+        self._on_binder(id, kind, n.value, t.value, b.value)
+        return True
+
+    @always_inline
+    def _fast_binder_pi(mut self, pos: Int, end: Int) raises -> Bool:
+        var p = self.p
+        var q = self._binder_info(pos, end)
+        q = _lit[',"body":'](p, q, end, self.size)
+        var b = _uint(p, q, end, self.size)
+        q = _lit[',"name":'](p, b.pos, end, self.size)
+        var n = _uint(p, q, end, self.size)
+        q = _lit[',"type":'](p, n.pos, end, self.size)
+        var t = _uint(p, q, end, self.size)
+        q = _lit['},"ie":'](p, t.pos, end, self.size)
+        var i = _uint(p, q, end, self.size)
+        if i.pos < 0 or _lit["}"](p, i.pos, end, self.size) != end:
+            return False
+        self._on_binder(i.value, E_PI, n.value, t.value, b.value)
+        return True
+
+    # ------------------------------------------------------------------
+    # slow path: strict JSON, any key order
+
+    def _u(self, tok: Int) raises -> UInt64:
+        """An integer field. Non-integers are invalid, except that numbers
+        written with a fraction or exponent are declined."""
+        var d = Pointer(to=self.doc)
+        if d[].kind[tok] != 4:
+            raise Error("invalid field: expected an integer")
+        var s = d[].start[tok]
+        var e = d[].end[tok]
+        if self.p[unsafe_offset=s] == 45:
+            raise Error("invalid field: negative integer")
+        for i in range(s, e):
+            var c = self.p[unsafe_offset=i]
+            if c == 46 or c == 101 or c == 69:
+                raise Error("decline: integer written with a fraction or exponent")
+        if e - s > 19:
+            raise Error("decline: integer too large")
+        return d[].uint(tok)
+
+    def _req(self, obj: Int, key: StaticString) raises -> Int:
+        var v = self.doc.field(obj, key)
+        if v < 0:
+            raise Error(String("invalid record: missing ") + String(key))
+        return v
+
+    def _req_u(self, obj: Int, key: StaticString) raises -> UInt64:
+        return self._u(self._req(obj, key))
+
+    def _req_bool(self, obj: Int, key: StaticString) raises -> Bool:
+        return self.doc.boolean(self._req(obj, key))
+
+    def _str_is(self, tok: Int, s: StaticString) -> Bool:
+        return self.doc.is_string(tok) and self.doc.key_is(tok, s)
+
+    def _id_array(mut self, tok: Int, is_level: Bool) raises -> List[UInt32]:
+        """An array of name ids (or level ids), resolved."""
+        if self.doc.kind[tok] != 2:
+            raise Error("invalid field: expected an array")
+        var out = List[UInt32]()
+        var e = self.doc.array_first(tok)
+        while e >= 0:
+            var v = self._u(e)
+            out.append(self._level(v) if is_level else self._name(v))
+            e = self.doc.array_next(tok, e)
+        return out^
+
+    def _slow(mut self, s: Int, end: Int) raises:
+        self.doc.parse(self.p, s, end)
+        if self.doc.kind[0] != T_OBJ:
+            raise Error("Unknown export object")
+        var nkeys = self.doc.num_fields(0)
+        if nkeys == 2:
+            var v = self.doc.field(0, "ie")
+            if v >= 0:
+                self._slow_expr(self._u(v))
+                return
+            v = self.doc.field(0, "in")
+            if v >= 0:
+                self._slow_name(self._u(v))
+                return
+            v = self.doc.field(0, "il")
+            if v >= 0:
+                self._slow_level(self._u(v))
+                return
+        elif nkeys == 1:
+            var v = self.doc.field(0, "axiom")
+            if v >= 0:
+                return self._decl_axiom(v)
+            v = self.doc.field(0, "def")
+            if v >= 0:
+                return self._decl_def(v)
+            v = self.doc.field(0, "thm")
+            if v >= 0:
+                return self._decl_thm(v)
+            v = self.doc.field(0, "opaque")
+            if v >= 0:
+                return self._decl_opaque(v)
+            v = self.doc.field(0, "quot")
+            if v >= 0:
+                return self._decl_quot(v)
+            v = self.doc.field(0, "inductive")
+            if v >= 0:
+                return self._decl_inductive(v)
+        raise Error("Unknown export object")
+
+    def _obj(self, tok: Int) raises -> Int:
+        if self.doc.kind[tok] != T_OBJ:
+            raise Error("invalid record: expected an object")
+        return tok
+
+    def _slow_name(mut self, id: UInt64) raises:
+        var v = self.doc.field(0, "str")
+        if v >= 0:
+            var o = self._obj(v)
+            var pre = self._req_u(o, "pre")
+            var st = self._req(o, "str")
+            if not self.doc.is_string(st):
+                raise Error("invalid Name.str")
+            var sp = self.doc.string_span(st)
+            unescape(self.p, sp[0], sp[1], self.scratch)
+            var bp = BytePtr(unsafe_from_address=Int(self.scratch.unsafe_ptr()))
+            self._on_name_str(id, pre, bp, 0, len(self.scratch))
+            return
+        v = self.doc.field(0, "num")
+        if v >= 0:
+            var o = self._obj(v)
+            self._on_name_num(id, self._req_u(o, "pre"), self._req_u(o, "i"))
+            return
+        raise Error("Unknown export object")
+
+    def _slow_level(mut self, id: UInt64) raises:
+        var v = self.doc.field(0, "succ")
+        if v >= 0:
+            return self._on_level(id, L_SUCC, self._u(v), 0)
+        v = self.doc.field(0, "param")
+        if v >= 0:
+            return self._on_level(id, L_PARAM, self._u(v), 0)
+        var kind = L_MAX
+        v = self.doc.field(0, "max")
+        if v < 0:
+            kind = L_IMAX
+            v = self.doc.field(0, "imax")
+        if v < 0:
+            raise Error("Unknown export object")
+        if self.doc.kind[v] != 2 or self.doc.array_len(v) != 2:
+            raise Error("invalid Level.max")
+        var a = self.doc.array_first(v)
+        var b = self.doc.array_next(v, a)
+        self._on_level(id, kind, self._u(a), self._u(b))
+
+    def _binder_info_ok(self, o: Int) raises:
+        var bi = self._req(o, "binderInfo")
+        if not (
+            self._str_is(bi, "default") or self._str_is(bi, "implicit")
+            or self._str_is(bi, "instImplicit") or self._str_is(bi, "strictImplicit")
+        ):
+            raise Error("Invalid binder info")
+
+    def _slow_expr(mut self, id: UInt64) raises:
+        var v = self.doc.field(0, "app")
+        if v >= 0:
+            var o = self._obj(v)
+            return self._on_app(id, self._req_u(o, "fn"), self._req_u(o, "arg"))
+        v = self.doc.field(0, "lam")
+        if v < 0:
+            v = self.doc.field(0, "forallE")
+            if v >= 0:
+                var o = self._obj(v)
+                self._binder_info_ok(o)
+                return self._on_binder(id, E_PI, self._req_u(o, "name"), self._req_u(o, "type"), self._req_u(o, "body"))
+        else:
+            var o = self._obj(v)
+            self._binder_info_ok(o)
+            return self._on_binder(id, E_LAM, self._req_u(o, "name"), self._req_u(o, "type"), self._req_u(o, "body"))
+        v = self.doc.field(0, "const")
+        if v >= 0:
+            var o = self._obj(v)
+            var n = self._req_u(o, "name")
+            var us = self._req(o, "us")
+            if self.doc.kind[us] != 2:
+                raise Error("Expr.const invalid")
+            self.ids.clear()
+            var e = self.doc.array_first(us)
+            while e >= 0:
+                var u = self._u(e)
+                if u > 0xFFFF_FFFF:
+                    raise Error("Level not found " + String(u))
+                self.ids.append(UInt32(u))
+                e = self.doc.array_next(us, e)
+            return self._on_const(id, n)
+        v = self.doc.field(0, "bvar")
+        if v >= 0:
+            return self._on_bvar(id, self._u(v))
+        v = self.doc.field(0, "sort")
+        if v >= 0:
+            return self._on_sort(id, self._u(v))
+        v = self.doc.field(0, "letE")
+        if v >= 0:
+            var o = self._obj(v)
+            _ = self._req_bool(o, "nondep")
+            return self._on_let(id, self._req_u(o, "name"), self._req_u(o, "type"), self._req_u(o, "value"), self._req_u(o, "body"))
+        v = self.doc.field(0, "proj")
+        if v >= 0:
+            var o = self._obj(v)
+            return self._on_proj(id, self._req_u(o, "typeName"), self._req_u(o, "idx"), self._req_u(o, "struct"))
+        v = self.doc.field(0, "natVal")
+        if v >= 0:
+            return self._on_nat(id, v)
+        v = self.doc.field(0, "strVal")
+        if v >= 0:
+            if not self.doc.is_string(v):
+                raise Error("Expr.lit strVal invalid")
+            var sp = self.doc.string_span(v)
+            unescape(self.p, sp[0], sp[1], self.scratch)
+            _bind(self.expr_map, id, self.store.str_lit(self.scratch), "Expr", self.max_id)
+            return
+        v = self.doc.field(0, "mdata")
+        if v >= 0:
+            var o = self._obj(v)
+            var inner = self._expr(self._req_u(o, "expr"))
+            var data = self._req(o, "data")
+            if self.doc.kind[data] != T_OBJ:
+                raise Error("Expr.mdata invalid")
+            if self.doc.num_fields(data) != 0:
+                raise Error("decline: non-empty mdata")
+            _bind(self.expr_map, id, inner, "Expr", self.max_id)
+            return
+        raise Error("Unknown export object")
+
+    def _on_nat(mut self, id: UInt64, tok: Int) raises:
+        if not self.doc.is_string(tok):
+            raise Error("Expr.lit natVal invalid")
+        var sp = self.doc.string_span(tok)
+        var s = sp[0]
+        var e = sp[1]
+        if sp[2] or s == e:
+            raise Error("Expr.lit natVal invalid")
+        # Accumulate base-10^9 chunks into 32-bit limbs, then pack to 64 bits.
+        var limbs32 = List[UInt32]()
+        var i = s
+        var first = (e - s) % 9
+        if first == 0:
+            first = 9
+        while i < e:
+            var chunk = UInt64(0)
+            var take = first if i == s else 9
+            var scale = UInt64(1)
+            for k in range(take):
+                var c = self.p[unsafe_offset=i + k]
+                if c < 48 or c > 57:
+                    raise Error("Expr.lit natVal invalid")
+                chunk = chunk * 10 + UInt64(c - 48)
+                scale *= 10
+            i += take
+            var carry = chunk
+            for j in range(len(limbs32)):
+                var t = UInt64(limbs32[j]) * scale + carry
+                limbs32[j] = UInt32(t & 0xFFFF_FFFF)
+                carry = t >> 32
+            while carry > 0:
+                limbs32.append(UInt32(carry & 0xFFFF_FFFF))
+                carry >>= 32
+        var limbs = List[UInt64]()
+        var j = 0
+        while j < len(limbs32):
+            var lo = UInt64(limbs32[j])
+            var hi = UInt64(limbs32[j + 1]) if j + 1 < len(limbs32) else UInt64(0)
+            limbs.append(lo | (hi << 32))
+            j += 2
+        while len(limbs) > 0 and limbs[len(limbs) - 1] == 0:
+            _ = limbs.pop()
+        _bind(self.expr_map, id, self.store.nat_lit(limbs), "Expr", self.max_id)
+
+    # ------------------------------------------------------------------
+    # declarations
+
+    def _common(mut self, o: Int, kind: UInt8) raises -> Decl:
+        var name = self._name(self._req_u(o, "name"))
+        var lps = self._id_array(self._req(o, "levelParams"), False)
+        var d = Decl.blank(kind, name)
+        var r = self.env.push_ids(lps)
+        d.lparams_off = r[0]
+        d.lparams_len = r[1]
+        d.type = self._expr(self._req_u(o, "type"))
+        return d
+
+    def _all(mut self, o: Int, mut d: Decl) raises:
+        var all = self._id_array(self._req(o, "all"), False)
+        var r = self.env.push_ids(all)
+        d.all_off = r[0]
+        d.all_len = r[1]
+
+    def _decl_axiom(mut self, v: Int) raises:
+        var o = self._obj(v)
+        var d = self._common(o, D_AXIOM)
+        d.safety = UNSAFE if self._req_bool(o, "isUnsafe") else SAFE
+        _ = self.env.add(d)
+
+    def _decl_def(mut self, v: Int) raises:
+        var o = self._obj(v)
+        var d = self._common(o, D_DEF)
+        d.value = self._expr(self._req_u(o, "value"))
+        var h = self._req(o, "hints")
+        if self._str_is(h, "opaque"):
+            d.hint = HINT_OPAQUE
+        elif self._str_is(h, "abbrev"):
+            d.hint = HINT_ABBREV
+        elif self.doc.kind[h] == T_OBJ:
+            var r = self.doc.field(h, "regular")
+            if r < 0:
+                raise Error("defnInfo invalid")
+            var height = self._u(r)
+            if height > 0xFFFF_FFFF:
+                raise Error("decline: definition height too large")
+            d.hint = HINT_REGULAR
+            d.height = UInt32(height)
+        else:
+            raise Error("defnInfo invalid")
+        var sf = self._req(o, "safety")
+        if self._str_is(sf, "safe"):
+            d.safety = SAFE
+        elif self._str_is(sf, "unsafe"):
+            d.safety = UNSAFE
+        elif self._str_is(sf, "partial"):
+            d.safety = PARTIAL
+        else:
+            raise Error("defnInfo invalid")
+        self._all(o, d)
+        _ = self.env.add(d)
+
+    def _decl_thm(mut self, v: Int) raises:
+        var o = self._obj(v)
+        var d = self._common(o, D_THM)
+        d.value = self._expr(self._req_u(o, "value"))
+        self._all(o, d)
+        _ = self.env.add(d)
+
+    def _decl_opaque(mut self, v: Int) raises:
+        var o = self._obj(v)
+        var d = self._common(o, D_OPAQUE)
+        d.value = self._expr(self._req_u(o, "value"))
+        d.safety = UNSAFE if self._req_bool(o, "isUnsafe") else SAFE
+        self._all(o, d)
+        _ = self.env.add(d)
+
+    def _decl_quot(mut self, v: Int) raises:
+        var o = self._obj(v)
+        var d = self._common(o, D_QUOT)
+        var k = self._req(o, "kind")
+        if self._str_is(k, "type"):
+            d.quot_kind = QUOT_TYPE
+        elif self._str_is(k, "ctor"):
+            d.quot_kind = QUOT_CTOR
+        elif self._str_is(k, "lift"):
+            d.quot_kind = QUOT_LIFT
+        elif self._str_is(k, "ind"):
+            d.quot_kind = QUOT_IND
+        else:
+            raise Error("quotInfo invalid")
+        _ = self.env.add(d)
+
+    def _small(self, o: Int, key: StaticString) raises -> UInt32:
+        var v = self._req_u(o, key)
+        if v > 0xFFFF_FFFF:
+            raise Error(String("decline: ") + String(key) + " too large")
+        return UInt32(v)
+
+    def _decl_inductive(mut self, v: Int) raises:
+        var o = self._obj(v)
+        var types = self._req(o, "types")
+        var ctors = self._req(o, "ctors")
+        var recs = self._req(o, "recs")
+        if self.doc.kind[types] != 2 or self.doc.kind[ctors] != 2 or self.doc.kind[recs] != 2:
+            raise Error("inductive invalid")
+        var block = self.env.num_blocks
+        self.env.num_blocks += 1
+        var e = self.doc.array_first(types)
+        while e >= 0:
+            var t = self._obj(e)
+            var d = self._common(t, D_INDUCT)
+            d.block = block
+            d.n0 = self._small(t, "numParams")
+            d.n1 = self._small(t, "numIndices")
+            d.n2 = self._small(t, "numNested")
+            self._all(t, d)
+            var cl = self._id_array(self._req(t, "ctors"), False)
+            var r = self.env.push_ids(cl)
+            d.list_off = r[0]
+            d.list_len = r[1]
+            d.is_rec = self._req_bool(t, "isRec")
+            d.is_reflexive = self._req_bool(t, "isReflexive")
+            d.safety = UNSAFE if self._req_bool(t, "isUnsafe") else SAFE
+            _ = self.env.add(d)
+            e = self.doc.array_next(types, e)
+        e = self.doc.array_first(ctors)
+        while e >= 0:
+            var c = self._obj(e)
+            var d = self._common(c, D_CTOR)
+            d.block = block
+            d.n0 = self._name(self._req_u(c, "induct"))
+            d.n1 = self._small(c, "cidx")
+            d.n2 = self._small(c, "numParams")
+            d.n3 = self._small(c, "numFields")
+            d.safety = UNSAFE if self._req_bool(c, "isUnsafe") else SAFE
+            _ = self.env.add(d)
+            e = self.doc.array_next(ctors, e)
+        e = self.doc.array_first(recs)
+        while e >= 0:
+            var r = self._obj(e)
+            var d = self._common(r, D_REC)
+            d.block = block
+            self._all(r, d)
+            d.n0 = self._small(r, "numParams")
+            d.n1 = self._small(r, "numIndices")
+            d.n2 = self._small(r, "numMotives")
+            d.n3 = self._small(r, "numMinors")
+            d.k = self._req_bool(r, "k")
+            d.safety = UNSAFE if self._req_bool(r, "isUnsafe") else SAFE
+            var rules = self._req(r, "rules")
+            if self.doc.kind[rules] != 2:
+                raise Error("recursorInfo invalid")
+            d.list_off = UInt32(len(self.env.rules) // 3)
+            var n = 0
+            var x = self.doc.array_first(rules)
+            while x >= 0:
+                var ro = self._obj(x)
+                self.env.rules.append(self._name(self._req_u(ro, "ctor")))
+                self.env.rules.append(self._small(ro, "nfields"))
+                self.env.rules.append(self._expr(self._req_u(ro, "rhs")))
+                n += 1
+                x = self.doc.array_next(rules, x)
+            d.list_len = UInt32(n)
+            _ = self.env.add(d)
+            e = self.doc.array_next(recs, e)
+
+    # ------------------------------------------------------------------
+    # driver
+
+    def run(mut self) raises:
+        var p = self.p
+        var size = self.size
+        var pos = _find_nl(p, 0, size)
+        if pos >= size:
+            return
+        pos += 1
+        self.line_no = 1
+        while pos < size:
+            var end = _find_nl(p, pos, size)
+            self.line_no += 1
+            self.lines += 1
+            if self._fast(pos, end):
+                self.fast_lines += 1
+            else:
+                self._slow(pos, end)
+            pos = end + 1
+
+
+@always_inline
+def _find_nl(p: BytePtr, pos: Int, size: Int) -> Int:
+    """Index of the next newline at or after pos, or size."""
+    comptime W = 32
+    var i = pos
+    while i + W <= size:
+        var v = p.unsafe_offset(i).unsafe_load[width=W]()
+        var bits = pack_bits[.uint32](v.eq(SIMD[DType.uint8, W](10)))
+        if bits != 0:
+            return i + Int(count_trailing_zeros(bits))
+        i += W
+    while i < size:
+        if p[unsafe_offset=i] == _NL:
+            return i
+        i += 1
+    return size

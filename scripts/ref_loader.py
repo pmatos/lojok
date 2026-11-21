@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Independent reference for lojok's loader.
+
+    scripts/ref_loader.py FILE.ndjson > ref.txt
+    build/lojok --dump FILE.ndjson | head -n -1 > ours.txt
+    diff ref.txt ours.txt
+
+It parses the export with Python's json module and prints one line per
+declaration in the format of lojok/dump.mojo, using the same structural
+hashes (see lojok/store.mojo). It shares no code with the Mojo loader, so
+agreement on every declaration of a corpus is strong evidence that the loader
+reads that corpus correctly. Malformed input is not diagnosed here.
+"""
+
+import json
+import sys
+from array import array
+
+M64 = (1 << 64) - 1
+
+
+def mix(h, v):
+    x = ((h ^ v) * 0x9E3779B97F4A7C15) & M64
+    return x ^ (x >> 29)
+
+
+def fold(h):
+    x = h ^ (h >> 32)
+    x = (x * 0xD6E8FEB86659FD93) & M64
+    return (x ^ (x >> 32)) & 0xFFFFFFFF
+
+
+class Tab:
+    """Dense id -> hash table that grows as needed."""
+
+    def __init__(self):
+        self.a = array("I")
+
+    def set(self, i, v):
+        if i >= len(self.a):
+            self.a.extend([0] * (i + 1 - len(self.a) + len(self.a)))
+        self.a[i] = v
+
+    def __getitem__(self, i):
+        return self.a[i]
+
+
+def level_list_hash(lh, us):
+    if not us:
+        return fold(mix(0, 0x4C4C4953))
+    h = mix(0x4C4C4953, len(us))
+    for u in us:
+        h = mix(h, lh[u])
+    return fold(h)
+
+
+def nat_limbs(s):
+    v = int(s)
+    limbs = []
+    while v:
+        limbs.append(v & M64)
+        v >>= 64
+    return limbs
+
+
+def main():
+    nh, lh, eh = Tab(), Tab(), Tab()
+    names = {0: None}
+    nh.set(0, fold(mix(0, 0x4E414D45)))
+    lh.set(0, fold(mix(0, 0x4C564C30)))
+    out = sys.stdout
+    kinds = ["axiom", "def", "thm", "opaque", "quot", "induct", "ctor", "rec"]
+
+    def name_str(n):
+        parts = []
+        while n:
+            parts.append(names[n])
+            n = names_parent[n]
+        return ".".join(str(p) for p in reversed(parts)) if parts else "[anonymous]"
+
+    names_parent = {0: 0}
+
+    def emit(kind, d, extra=""):
+        line = f"{kinds[kind]} {name_str(d['name'])} lparams={len(d['levelParams'])} type={hex(eh[d['type']])}"
+        if "value" in d:
+            line += f" value={hex(eh[d['value']])}"
+        out.write(line + extra + "\n")
+
+    with open(sys.argv[1], "rb") as f:
+        f.readline()
+        for raw in f:
+            o = json.loads(raw)
+            if "ie" in o:
+                i = o["ie"]
+                if "app" in o:
+                    a = o["app"]
+                    eh.set(i, fold(mix(mix(mix(0xB0, 3), eh[a["fn"]]), eh[a["arg"]])))
+                elif "lam" in o or "forallE" in o:
+                    k, b = (4, o["lam"]) if "lam" in o else (5, o["forallE"])
+                    eh.set(i, fold(mix(mix(mix(0xB0, k), eh[b["type"]]), eh[b["body"]])))
+                elif "const" in o:
+                    c = o["const"]
+                    h = mix(mix(0xB0, 2), nh[c["name"]])
+                    eh.set(i, fold(mix(h, level_list_hash(lh, c["us"]))))
+                elif "bvar" in o:
+                    eh.set(i, fold(mix(mix(0xB0, 0), o["bvar"])))
+                elif "sort" in o:
+                    eh.set(i, fold(mix(mix(0xB0, 1), lh[o["sort"]])))
+                elif "letE" in o:
+                    l = o["letE"]
+                    h = mix(mix(0xB0, 6), eh[l["type"]])
+                    eh.set(i, fold(mix(mix(h, eh[l["value"]]), eh[l["body"]])))
+                elif "proj" in o:
+                    p = o["proj"]
+                    h = mix(mix(0xB0, 9), nh[p["typeName"]])
+                    eh.set(i, fold(mix(mix(h, p["idx"]), eh[p["struct"]])))
+                elif "natVal" in o:
+                    limbs = nat_limbs(o["natVal"])
+                    h = mix(mix(0xB0, 7), len(limbs))
+                    for x in limbs:
+                        h = mix(h, x)
+                    eh.set(i, fold(h))
+                elif "strVal" in o:
+                    b = o["strVal"].encode("utf-8")
+                    h = mix(mix(0xB0, 8), len(b))
+                    for x in b:
+                        h = mix(h, x)
+                    eh.set(i, fold(h))
+                elif "mdata" in o:
+                    eh.set(i, eh[o["mdata"]["expr"]])
+            elif "in" in o:
+                i = o["in"]
+                if "str" in o:
+                    s = o["str"]
+                    b = s["str"].encode("utf-8")
+                    h = mix(nh[s["pre"]], 1)
+                    for x in b:
+                        h = mix(h, x)
+                    nh.set(i, fold(mix(h, len(b))))
+                    names[i] = s["str"]
+                    names_parent[i] = s["pre"]
+                else:
+                    s = o["num"]
+                    nh.set(i, fold(mix(mix(nh[s["pre"]], 2), s["i"])))
+                    names[i] = s["i"]
+                    names_parent[i] = s["pre"]
+            elif "il" in o:
+                i = o["il"]
+                if "succ" in o:
+                    lh.set(i, fold(mix(mix(1 + 0x100, 0), lh[o["succ"]])))
+                elif "max" in o or "imax" in o:
+                    k, (a, b) = (2, o["max"]) if "max" in o else (3, o["imax"])
+                    lh.set(i, fold(mix(mix(mix(k + 0x100, 0), lh[a]), lh[b])))
+                else:
+                    lh.set(i, fold(mix(mix(4 + 0x100, 0), nh[o["param"]])))
+            elif "axiom" in o:
+                emit(0, o["axiom"])
+            elif "def" in o:
+                d = o["def"]
+                h = d["hints"]
+                hint = "0/0" if h == "opaque" else "1/0" if h == "abbrev" else f"2/{h['regular']}"
+                safety = {"safe": 0, "unsafe": 1, "partial": 2}[d["safety"]]
+                emit(1, d, f" hint={hint} safety={safety}")
+            elif "thm" in o:
+                emit(2, o["thm"])
+            elif "opaque" in o:
+                emit(3, o["opaque"])
+            elif "quot" in o:
+                d = o["quot"]
+                emit(4, d, f" qkind={['type', 'ctor', 'lift', 'ind'].index(d['kind'])}")
+            elif "inductive" in o:
+                ind = o["inductive"]
+                for t in ind["types"]:
+                    emit(5, t, f" params={t['numParams']} indices={t['numIndices']} ctors={len(t['ctors'])}")
+                for c in ind["ctors"]:
+                    emit(6, c, f" cidx={c['cidx']} fields={c['numFields']}")
+                for r in ind["recs"]:
+                    rules = "".join(f" {hex(eh[x['rhs']])}" for x in r["rules"])
+                    emit(7, r, f" motives={r['numMotives']} minors={r['numMinors']} rules={len(r['rules'])}{rules}")
+
+
+if __name__ == "__main__":
+    main()

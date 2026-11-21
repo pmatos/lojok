@@ -1,0 +1,114 @@
+"""Declarations as read from the export, in file order.
+
+A declaration is a flat record. List-valued fields (level parameters, `all`,
+constructor lists, recursor rules) live in shared pools and are referenced by
+offset and length. Each record of an `inductive` line becomes one
+declaration, and all of them share a block id.
+"""
+
+from lojok.store import NONE
+
+comptime D_AXIOM: UInt8 = 0
+comptime D_DEF: UInt8 = 1
+comptime D_THM: UInt8 = 2
+comptime D_OPAQUE: UInt8 = 3
+comptime D_QUOT: UInt8 = 4
+comptime D_INDUCT: UInt8 = 5
+comptime D_CTOR: UInt8 = 6
+comptime D_REC: UInt8 = 7
+
+comptime HINT_OPAQUE: UInt8 = 0
+comptime HINT_ABBREV: UInt8 = 1
+comptime HINT_REGULAR: UInt8 = 2
+
+comptime SAFE: UInt8 = 0
+comptime UNSAFE: UInt8 = 1
+comptime PARTIAL: UInt8 = 2
+
+comptime QUOT_TYPE: UInt8 = 0
+comptime QUOT_CTOR: UInt8 = 1
+comptime QUOT_LIFT: UInt8 = 2
+comptime QUOT_IND: UInt8 = 3
+
+
+@fieldwise_init
+struct Decl(ImplicitlyCopyable, Movable):
+    var kind: UInt8
+    var name: UInt32
+    var lparams_off: UInt32
+    var lparams_len: UInt32
+    var type: UInt32
+    var value: UInt32
+    var block: UInt32
+    """Inductive block id (for D_INDUCT, D_CTOR, D_REC), else NONE."""
+    var hint: UInt8
+    var height: UInt32
+    var safety: UInt8
+    var quot_kind: UInt8
+    var all_off: UInt32
+    var all_len: UInt32
+    # inductive types: numParams, numIndices, numNested; ctors list
+    # constructors: induct (name), cidx, numParams, numFields
+    # recursors: numParams, numIndices, numMotives, numMinors; rules list
+    var n0: UInt32
+    var n1: UInt32
+    var n2: UInt32
+    var n3: UInt32
+    var list_off: UInt32
+    var list_len: UInt32
+    var is_rec: Bool
+    var is_reflexive: Bool
+    var k: Bool
+
+    @staticmethod
+    def blank(kind: UInt8, name: UInt32) -> Decl:
+        return Decl(
+            kind=kind, name=name, lparams_off=0, lparams_len=0, type=NONE,
+            value=NONE, block=NONE, hint=HINT_OPAQUE, height=0, safety=SAFE,
+            quot_kind=0, all_off=0, all_len=0, n0=0, n1=0, n2=0, n3=0,
+            list_off=0, list_len=0, is_rec=False, is_reflexive=False, k=False,
+        )
+
+
+struct Env(Movable):
+    var decls: List[Decl]
+    var ids: List[UInt32]
+    """Shared pool for level parameters, `all` lists and constructor lists."""
+    var rules: List[UInt32]
+    """Recursor rules as (ctor name, nfields, rhs) triples."""
+    var by_name: List[UInt32]
+    """Declaration index for each name id, or NONE."""
+    var num_blocks: UInt32
+
+    def __init__(out self):
+        self.decls = List[Decl]()
+        self.ids = List[UInt32]()
+        self.rules = List[UInt32]()
+        self.by_name = List[UInt32]()
+        self.num_blocks = 0
+
+    def add(mut self, var d: Decl) raises -> UInt32:
+        """Append a declaration. Raises if its name is already declared."""
+        var n = Int(d.name)
+        if n >= len(self.by_name):
+            self.by_name.resize(max(n + 1, len(self.by_name) * 2), NONE)
+        if self.by_name[n] != NONE:
+            raise Error("duplicate declaration")
+        var idx = UInt32(len(self.decls))
+        self.by_name[n] = idx
+        self.decls.append(d^)
+        return idx
+
+    def lookup(self, name: UInt32) -> UInt32:
+        if Int(name) >= len(self.by_name):
+            return NONE
+        return self.by_name[Int(name)]
+
+    def push_ids(mut self, items: List[UInt32]) -> Tuple[UInt32, UInt32]:
+        var off = UInt32(len(self.ids))
+        for i in range(len(items)):
+            self.ids.append(items[i])
+        return (off, UInt32(len(items)))
+
+    def id_at(self, off: UInt32, i: Int) -> UInt32:
+        return self.ids[Int(off) + i]
