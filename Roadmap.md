@@ -109,7 +109,7 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M0: Toolchain, harness and feasibility
 
-**Status:** done except the large corpora, which are being generated. Details are in [docs/m0-spikes.md](docs/m0-spikes.md).
+**Status:** done on 2026-11-21. Details are in [docs/m0-spikes.md](docs/m0-spikes.md).
 
 - [x] A uv project pins the nightly `mojo==1.3.0.dev2026112105` and `max==26.8.0.dev2026112105`; `scripts/build.sh` produces `build/lojok`, which declines every input.
 - [x] Clean-room build (`scripts/cleanroom.sh`): Ubuntu 22.04 inside the arena's `nix develop` shell, no sudo. Building there needed an RPATH fix for `libstdc++`.
@@ -121,7 +121,7 @@ Each milestone ends with its exit criteria met and measured.
   - libgmp works through FFI, locally and in the arena shell. D3 stays open until M3.
   - `perf` instruction counts.
   - Startup: 25.6 M instructions, cut to 9.3 M with `MODULAR_THREAD_BUSY_WAIT_US=0`.
-- [ ] Large corpora generated and declined: `init`, `std`, `cedar`, `con-leche`, `reachability`, `cslib`, `navier-stokes-euler`, `mathlib`.
+- [x] All 265 arena tests are available locally. The 40 that are not in the tarball were generated with the arena's tooling: 31 corner cases, 8 corpora and 2 large perf tests. The 8 corpora are byte-identical to the arena's exports (same SHA-256).
 - Exit: an empty checker that builds in the clean room and declines every test.
 
 ### M1: Loader and term store
