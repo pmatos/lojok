@@ -109,7 +109,7 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M0: Toolchain, harness and feasibility
 
-- uv-managed project with pinned `mojo==1.2.0` and `max==26.7.0`; `scripts/build.sh` produces the `lojok` binary.
+- uv-managed project with the pinned nightly `mojo==1.3.0.dev2026112105` and `max==26.8.0.dev2026112105` (see CLAUDE.md for the index setup); `scripts/build.sh` produces the `lojok` binary.
 - A clean-room build that mirrors the arena: Ubuntu 22.04 inside the arena's `nix develop` shell, no sudo. Exit: the binary builds and runs there.
 - Test harness: fetch the arena tarball (225 small tests), and generate the corner-case tests and large corpora with the arena's `lka.py build-test`. Run every test with outcome checking and write a summary table.
 - Oracle: install `leanprover/lean4:nightly-2026-11-14` and a differential runner that compares our verdicts with its `leanchecker --from-export` on any NDJSON.
@@ -118,7 +118,7 @@ Each milestone ends with its exit criteria met and measured.
   - a worker pool with an explicit thread stack size;
   - arbitrary-precision Nat, either our own limbs or libgmp through FFI if the runner has it;
   - per-process instruction counting with `perf` (needs `perf` installed locally);
-  - startup cost of a Mojo binary. First reading (2026-11-21, Mojo 1.2.0): a program that only prints costs about 23.5 M user-space instructions and 11 ms, against 0.2 M for the same program in C. A `parallelize` over 8 workers adds about 1.5 M. This is noise on mathlib but about 15% of the leaders' whole budget on `init-prelude` (160 M). Find where it goes (likely runtime initialisation in the shared libraries) and whether a build option avoids it;
+  - startup cost of a Mojo binary. First reading (2026-11-21): a program that only prints costs about 27 M user-space instructions on the pinned nightly (23.5 M on release 1.2.0), against 0.2 M for the same program in C. A `parallelize` over 8 workers adds about 1.5 M. This is noise on mathlib but about 15% of the leaders' whole budget on `init-prelude` (160 M). Find where it goes (likely runtime initialisation in the shared libraries) and whether a build option avoids it;
   - instruction cost of an idle `max.algorithm` worker pool, since spinning workers would inflate the ranked metric, and whether its thread stack size can be set. If either fails, use our own pthread pool through FFI.
 - Exit: an empty checker that parses arguments, reads the file and exits 2 builds in the clean room, and the harness reports a decline for every test.
 

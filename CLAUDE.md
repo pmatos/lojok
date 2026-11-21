@@ -47,7 +47,17 @@ These are not negotiable. A false accept is the worst possible outcome.
 
 ## Toolchain
 
-- Use the pinned public release: `mojo==1.2.0` and `max==26.7.0` from PyPI, installed into the project venv with `uv`. `parallelize` lives in `max.algorithm`, which is why `max` is needed.
+- Use the pinned Mojo nightly: `mojo==1.3.0.dev2026112105` and `max==26.8.0.dev2026112105`, installed into the project venv with `uv`. `parallelize` lives in `max.algorithm`, which is why `max` is needed.
+- The nightly wheels come from `https://whl.modular.com/nightly/simple`. That index must take priority over PyPI for `mojo` and `max`, because PyPI only has releases:
+
+  ```sh
+  uv pip install --index-url https://pypi.org/simple \
+      --extra-index-url https://whl.modular.com/nightly/simple \
+      mojo==1.3.0.dev2026112105 max==26.8.0.dev2026112105
+  ```
+
+- The wheels need glibc 2.34 or newer (`manylinux_2_34`). The arena's Ubuntu 22.04 runner has 2.35.
+- Bump the pinned nightly on purpose, never implicitly, and re-run the full suite after a bump.
 - Do not use `~/.local/bin/mojo`. It is a private source build of Mojo whose language and library differ from the published release, and the arena cannot install it.
 - Load the `mojo-syntax` skill before writing Mojo. Pretrained Mojo knowledge is out of date: no `fn`, no `alias`, no `let`, `std.` import prefixes, closures with capture lists.
 - The arena builds the checker in the same job that runs it, so tuning for the build machine's CPU is allowed (gruszka does this). Confirm it in the M0 clean-room build.
