@@ -475,9 +475,38 @@ struct Store(Movable):
         var l = self.lbr(e)
         return l - 1 if l > 0 else UInt32(0)
 
+    @always_inline
     def finish(self, e: Int) raises:
         """Compute the flags, loose bound-variable range and hash of node e
         from its operands, which must already be finished."""
+        var n = self.nodes[unsafe_offset=e]
+        var k = n.info & 0xF
+        if k == E_APP or k == E_LAM or k == E_PI:
+            # info = kind | flags << 4 | lbr << 11, so combining two infos
+            # is an OR of the flag bits and a max of the lbr bits.
+            comptime HI = UInt32(0xFFFF_F800)
+            var xa = self.nodes[unsafe_offset=Int(n.a)]
+            var xb = self.nodes[unsafe_offset=Int(n.b)]
+            var la = xa.info & HI
+            var lb = xb.info & HI
+            if k != E_APP:
+                lb = lb - (1 << _LBR_SHIFT) if lb != 0 else UInt32(0)
+            var info = k | ((xa.info | xb.info) & 0x7F0) | max(la, lb)
+            comptime H_APP = mix(0xB0, UInt64(E_APP))
+            comptime H_LAM = mix(0xB0, UInt64(E_LAM))
+            comptime H_PI = mix(0xB0, UInt64(E_PI))
+            var h0 = H_APP if k == E_APP else (H_LAM if k == E_LAM else H_PI)
+            var h = mix(
+                mix(h0, UInt64(self.hashes[unsafe_offset=Int(n.a)])),
+                UInt64(self.hashes[unsafe_offset=Int(n.b)]),
+            )
+            self.nodes[unsafe_offset=e] = Node(info, n.a, n.b, n.c)
+            self.hashes[unsafe_offset=e] = fold(h)
+            return
+        self._finish_other(e)
+
+    @inline(.never)
+    def _finish_other(self, e: Int) raises:
         var n = self.nodes[unsafe_offset=e]
         var k = n.info & 0xF
         if k == E_COPY:

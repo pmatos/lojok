@@ -240,6 +240,7 @@ def _mask64[n: Int]() -> UInt64:
 @always_inline
 def _sep[s: StaticString](p: BytePtr, pos: Int) -> Bool:
     """Whether the bytes at pos are `s` (at most 8 bytes, no bounds check)."""
+    comptime assert s.byte_length() <= 8, "separator too long"
     comptime P = _pat64[s]()
     comptime M = _mask64[s.byte_length()]()
     return ((_load_u64(p, pos) ^ P) & M) == 0
@@ -270,6 +271,41 @@ def _run(nd: UInt64, at: Int) -> Int:
     if n > 15 or at + n >= 64:
         return 0
     return n
+
+
+@always_inline
+def _run2(lo: UInt64, hi: UInt64, at: Int) -> Int:
+    """As _run, over a 128-byte window given as two inverted digit masks."""
+    var n: Int
+    if at < 64:
+        n = Int(count_trailing_zeros(lo >> UInt64(at)))
+        if n >= 64 - at:
+            n = 64 - at + Int(count_trailing_zeros(hi))
+    else:
+        n = Int(count_trailing_zeros(hi >> UInt64(at - 64)))
+    if n > 15 or at + n >= 128:
+        return 0
+    return n
+
+
+@always_inline
+def _bad_lead(p: BytePtr, pos: Int, n: Int) -> Bool:
+    """A digit run with a leading zero, which canonical JSON forbids."""
+    return n > 1 and p[unsafe_offset=pos] == 48
+
+
+@always_inline
+def _binder_info_len(p: BytePtr, pos: Int) -> Int:
+    """Length of a binder info value and its closing quote at pos, or 0."""
+    if _sep['default"'](p, pos):
+        return 8
+    if _sep['implicit'](p, pos) and p[unsafe_offset=pos + 8] == _QUOTE:
+        return 9
+    if _sep['instImpl'](p, pos) and _sep['icit"'](p, pos + 8):
+        return 13
+    if _sep['strictIm'](p, pos) and _sep['plicit"'](p, pos + 8):
+        return 15
+    return 0
 
 
 struct Track(TrivialRegisterPassable):
@@ -690,6 +726,98 @@ struct Parser[PAR: Bool](Movable):
             return 0
         self.line_end = q + 1
         self._on_app(_run_value(p, s + i0, li), _run_value(p, s + f0, lf), _run_value(p, s + 14, la))
+        return 1
+
+    @always_inline
+    def _fast_win(mut self, s: Int) raises -> Int:
+        """Lines of fixed shape read from one 128-byte window: app, forallE
+        and lam. Returns 1 when handled, 0 to try the general fast path.
+        Needs 160 readable bytes at s."""
+        var p = self.p
+        var c = p[unsafe_offset=s + 2]
+        if c == 97:
+            return self._fast_app(s)
+        var lo = ~_digit_mask(p, s)
+        var hi = ~_digit_mask(p, s + 64)
+        var q: Int
+        var i0 = 0
+        var li = 0
+        var kind: UInt32
+        if c == 102:
+            if (
+                not _sep['{"forall'](p, s) or not _sep['E":{"bin'](p, s + 8)
+                or not _sep['derInfo"'](p, s + 16) or not _sep[':"'](p, s + 24)
+            ):
+                return 0
+            q = 26
+            kind = E_PI
+        elif c == 105:
+            if not _sep['{"ie":'](p, s):
+                return 0
+            i0 = 6
+            li = _run2(lo, hi, 6)
+            if li == 0:
+                return 0
+            q = 6 + li
+            if not _sep[',"lam":{'](p, s + q) or not _sep['"binderI'](p, s + q + 8) or not _sep['nfo":"'](p, s + q + 16):
+                return 0
+            q += 22
+            kind = E_LAM
+        else:
+            return 0
+        var bl = _binder_info_len(p, s + q)
+        if bl == 0:
+            return 0
+        q += bl
+        if not _sep[',"body":'](p, s + q):
+            return 0
+        var b0 = q + 8
+        var lb = _run2(lo, hi, b0)
+        if lb == 0:
+            return 0
+        q = b0 + lb
+        if not _sep[',"name":'](p, s + q):
+            return 0
+        var n0 = q + 8
+        var ln = _run2(lo, hi, n0)
+        if ln == 0:
+            return 0
+        q = n0 + ln
+        if not _sep[',"type":'](p, s + q):
+            return 0
+        var t0 = q + 8
+        var lt = _run2(lo, hi, t0)
+        if lt == 0:
+            return 0
+        q = t0 + lt
+        if kind == E_PI:
+            if not _sep['},"ie":'](p, s + q):
+                return 0
+            i0 = q + 7
+            li = _run2(lo, hi, i0)
+            if li == 0:
+                return 0
+            q = i0 + li
+            if p[unsafe_offset=s + q] != 125:
+                return 0
+            q += 1
+        else:
+            if not _sep['}}'](p, s + q):
+                return 0
+            q += 2
+        q += s
+        if q < self.size and p[unsafe_offset=q] != 10:
+            return 0
+        if (
+            _bad_lead(p, s + i0, li) or _bad_lead(p, s + b0, lb)
+            or _bad_lead(p, s + n0, ln) or _bad_lead(p, s + t0, lt)
+        ):
+            return 0
+        self.line_end = q
+        self._on_binder(
+            _run_value(p, s + i0, li), kind, _run_value(p, s + n0, ln),
+            _run_value(p, s + t0, lt), _run_value(p, s + b0, lb),
+        )
         return 1
 
     @always_inline
@@ -1469,7 +1597,7 @@ struct Parser[PAR: Bool](Movable):
             self.line_no += 1
             self.lines += 1
             var end: Int
-            if pos + 80 <= size and self._fast_app(pos) != 0:
+            if pos + 160 <= size and self._fast_win(pos) != 0:
                 self.fast_lines += 1
                 end = self.line_end
             elif self._fast(pos, size):
