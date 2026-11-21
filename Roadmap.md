@@ -109,18 +109,20 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M0: Toolchain, harness and feasibility
 
-- uv-managed project with the pinned nightly `mojo==1.3.0.dev2026112105` and `max==26.8.0.dev2026112105` (see CLAUDE.md for the index setup); `scripts/build.sh` produces the `lojok` binary.
-- A clean-room build that mirrors the arena: Ubuntu 22.04 inside the arena's `nix develop` shell, no sudo. Exit: the binary builds and runs there.
-- Test harness: fetch the arena tarball (225 small tests), and generate the corner-case tests and large corpora with the arena's `lka.py build-test`. Run every test with outcome checking and write a summary table.
-- Oracle: install `leanprover/lean4:nightly-2026-11-14` and a differential runner that compares our verdicts with its `leanchecker --from-export` on any NDJSON.
-- Spikes, each with a short written result:
-  - `mmap` and `madvise` through FFI;
-  - a worker pool with an explicit thread stack size;
-  - arbitrary-precision Nat, either our own limbs or libgmp through FFI if the runner has it;
-  - per-process instruction counting with `perf` (needs `perf` installed locally);
-  - startup cost of a Mojo binary. First reading (2026-11-21): a program that only prints costs about 27 M user-space instructions on the pinned nightly (23.5 M on release 1.2.0), against 0.2 M for the same program in C. A `parallelize` over 8 workers adds about 1.5 M. This is noise on mathlib but about 15% of the leaders' whole budget on `init-prelude` (160 M). Find where it goes (likely runtime initialisation in the shared libraries) and whether a build option avoids it;
-  - instruction cost of an idle `max.algorithm` worker pool, since spinning workers would inflate the ranked metric, and whether its thread stack size can be set. If either fails, use our own pthread pool through FFI.
-- Exit: an empty checker that parses arguments, reads the file and exits 2 builds in the clean room, and the harness reports a decline for every test.
+**Status:** done except the large corpora, which are being generated. Details are in [docs/m0-spikes.md](docs/m0-spikes.md).
+
+- [x] A uv project pins the nightly `mojo==1.3.0.dev2026112105` and `max==26.8.0.dev2026112105`; `scripts/build.sh` produces `build/lojok`, which declines every input.
+- [x] Clean-room build (`scripts/cleanroom.sh`): Ubuntu 22.04 inside the arena's `nix develop` shell, no sudo. Building there needed an RPATH fix for `libstdc++`.
+- [x] Test harness: `scripts/fetch_tests.sh` (225 tarball tests), `scripts/gen_tests.sh` (corner cases and corpora through the arena's `lka.py`), `scripts/run_tests.py` (outcome checking, optional instruction counts).
+- [x] Oracle: `scripts/diff_oracle.py` against `leanchecker` from `nightly-2026-11-14`. The oracle gets all 225 tarball tests right and matches the arena's nightly verdicts on all 31 corner cases.
+- [x] Spikes:
+  - `mmap` plus SIMD scanning: 0.18 G instructions to count the lines of `init`, against 2.3 G byte by byte.
+  - Our own pthread pool with an explicit stack size. `parallelize` stacks are small and fixed.
+  - libgmp works through FFI, locally and in the arena shell. D3 stays open until M3.
+  - `perf` instruction counts.
+  - Startup: 25.6 M instructions, cut to 9.3 M with `MODULAR_THREAD_BUSY_WAIT_US=0`.
+- [ ] Large corpora generated and declined: `init`, `std`, `cedar`, `con-leche`, `reachability`, `cslib`, `navier-stokes-euler`, `mathlib`.
+- Exit: an empty checker that builds in the clean room and declines every test.
 
 ### M1: Loader and term store
 
