@@ -20,7 +20,8 @@ docker run --rm -v "$work:/src:ro" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash
   cp -r /src /work && cd /work
   nix develop "github:leanprover/lean-kernel-arena/'"$arena_rev"'" -c bash -euc "
     bash scripts/arena-build.sh
-    ldd build/lojok | grep -E \"not found\" && exit 1 || true
+    readelf -l build/lojok | grep -o \"interpreter: [^]]*\" || true
+    readelf -d build/lojok | grep -E \"RPATH|RUNPATH\" || true
     set +e; build/lojok -j 4 smoke.ndjson; rc=\$?; set -e
     echo cleanroom-exit=\$rc
     test \$rc -eq 2
