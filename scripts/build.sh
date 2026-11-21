@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Build the lojok binary with the pinned toolchain from the uv project.
-#   scripts/build.sh [OUT]   (default: build/lojok)
+# Build a Mojo program with the pinned toolchain from the uv project.
+#   scripts/build.sh [OUT] [SRC]   (default: build/lojok from main.mojo)
+# Extra `mojo build` flags can be passed in MOJO_FLAGS.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="${1:-$root/build/lojok}"
+src="${2:-main.mojo}"
 cd "$root"
 uv sync --frozen --quiet
 mkdir -p "$(dirname "$out")"
@@ -15,4 +17,5 @@ link=()
 if stdcxx="$(cc -print-file-name=libstdc++.so.6 2>/dev/null)" && [[ "$stdcxx" == /nix/store/* ]]; then
   link+=(-Xlinker --disable-new-dtags -Xlinker -rpath -Xlinker "$(dirname "$stdcxx")")
 fi
-.venv/bin/mojo build -O3 -I "$root" "${link[@]}" main.mojo -o "$out"
+# shellcheck disable=SC2086
+.venv/bin/mojo build -O3 -I "$root" "${link[@]}" ${MOJO_FLAGS:-} "$src" -o "$out"

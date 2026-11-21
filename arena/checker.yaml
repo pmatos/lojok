@@ -10,4 +10,4 @@ ref: main
 rev: TBD
 threads: 4
 build: bash scripts/arena-build.sh
-run: build/lojok -j 4 "$IN"
+run: MODULAR_THREAD_BUSY_WAIT_US=0 build/lojok -j 4 "$IN"
