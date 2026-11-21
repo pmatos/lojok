@@ -121,7 +121,7 @@ Each milestone ends with its exit criteria met and measured.
   - libgmp works through FFI, locally and in the arena shell. D3 stays open until M3.
   - `perf` instruction counts.
   - Startup: 25.6 M instructions, cut to 9.3 M with `MODULAR_THREAD_BUSY_WAIT_US=0`.
-- [x] All 265 arena tests are available locally. The 40 that are not in the tarball were generated with the arena's tooling: 31 corner cases, 8 corpora and 2 large perf tests. The 8 corpora are byte-identical to the arena's exports (same SHA-256).
+- [x] All 265 arena tests are available locally. The 40 that are not in the tarball were generated with the arena's tooling: 30 corner cases (the 31st is in the tarball), 8 corpora and 2 large perf tests. The 8 corpora are byte-identical to the arena's exports (same SHA-256).
 - Exit: an empty checker that builds in the clean room and declines every test.
 
 ### M1: Loader and term store
@@ -199,6 +199,6 @@ D3, D4 and D5 are settled by measurement, not by preference (decided 2026-11-21)
 | D0 | What does "fastest" mean: arena rank (mathlib instructions, where threads cannot help), wall time (where threads help), or both? | **Decided 2026-11-21: both.** Instructions decide the rank. Wall time is what users feel and where threads and Mojo help. Report both for every measurement. |
 | D1 | Must `either` tests match official-nightly, or is any verdict fine? | **Decided 2026-11-21: match nightly**, pinned to one nightly tag (now `nightly-2026-11-14`) and re-checked whenever the arena bumps it. No other fast kernel does this. |
 | D2 | Reduction engine: official substitution algorithm, NbE, or both? | Both. Build the reference engine first (M2–M4) for parity and as a test oracle. Then build the NbE engine (M7) and switch to it one feature at a time, with differential testing. All three instruction leaders use NbE. pestka, which substitutes, needs about 3× gruszka's instructions, though the two also differ in language and caching. |
-| D3 | Bignum: own implementation or libgmp through FFI? | Settle by measurement in M0, using the D0 criterion. libgmp is only an option if the arena build environment provides it. |
+| D3 | Bignum: own implementation or libgmp through FFI? | Settle by measurement in M3, using the D0 criterion, on real Nat-heavy declarations. M0 showed libgmp links and works in the arena shell, so both options are open. |
 | D4 | Default thread count for the arena entry | Settle by measurement in M6, using the D0 criterion. Start at 4, like the other leaders. |
 | D5 | Pre-pack the input into a binary form (as gruszka does with Susz) or load NDJSON directly? | Settle by measurement in M1, using the D0 criterion. Start with direct loading, since packing counts toward the measured run. |

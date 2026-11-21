@@ -8,21 +8,24 @@ The expected outcome of FILE.ndjson comes from a sibling FILE.yaml
 (`outcome: accept|reject|either`) if present, otherwise from a `good/` or
 `bad/` path component. Exit codes follow the arena: 0 accept, 1 reject,
 2 decline, anything else error. A decline is never counted as wrong.
-Each run is capped at 16 GiB of address space, like the arena runner.
+The checker runs with MODULAR_THREAD_BUSY_WAIT_US=0, as in the arena entry.
+Peak RSS is recorded; the arena runner has 16 GB of RAM.
 Exits 1 if any verdict is wrong or any run errored.
 """
 
 import argparse
 import concurrent.futures
+import os
 import pathlib
 import re
-import resource
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-MEM_LIMIT = 16 * 1024 ** 3
+ENV = {**os.environ, "MODULAR_THREAD_BUSY_WAIT_US": "0"}
 STATUS = {0: "accepted", 1: "rejected", 2: "declined"}
 
 
@@ -40,29 +43,34 @@ def expected(path):
     return None
 
 
-def limit_memory():
-    resource.setrlimit(resource.RLIMIT_AS, (MEM_LIMIT, MEM_LIMIT))
-
-
 def run_one(checker, extra, path, timeout, perf):
     cmd = [str(checker), *extra, str(path)]
     if perf:
         cmd = ["perf", "stat", "-x,", "-e", "instructions:u", *cmd]
     start = time.monotonic()
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=timeout, preexec_fn=limit_memory)
-    except subprocess.TimeoutExpired:
-        return "timeout", time.monotonic() - start, None, ""
+    with tempfile.TemporaryFile("w+") as out:
+        p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, env=ENV)
+        timer = threading.Timer(timeout, p.kill)
+        timer.start()
+        _, wstatus, usage = os.wait4(p.pid, 0)
+        timed_out = not timer.is_alive()
+        timer.cancel()
+        p.returncode = os.waitstatus_to_exitcode(wstatus)
+        out.seek(0)
+        text = out.read()
     wall = time.monotonic() - start
+    rss = usage.ru_maxrss * 1024
+    if timed_out:
+        return "timeout", wall, None, rss, ""
     instr = None
-    if perf:
-        for line in p.stderr.splitlines():
-            if "instructions" in line and line.split(",")[0].isdigit():
-                instr = int(line.split(",")[0])
+    lines = []
+    for line in text.splitlines():
+        if perf and "instructions" in line and line.split(",")[0].isdigit():
+            instr = int(line.split(",")[0])
+        elif line.strip():
+            lines.append(line)
     status = STATUS.get(p.returncode, f"error({p.returncode})")
-    tail = (p.stdout + p.stderr).strip().splitlines()[-1:] or [""]
-    return status, wall, instr, tail[0]
+    return status, wall, instr, rss, (lines[-1:] or [""])[0]
 
 
 def verdict(exp, status):
@@ -84,10 +92,13 @@ def main():
                     help="count user-space instructions with perf")
     ap.add_argument("--args", default="", help="extra checker arguments")
     ap.add_argument("--verbose", "-v", action="store_true")
-    ap.add_argument("dirs", nargs="*", default=[ROOT / "tests"])
+    ap.add_argument("dirs", nargs="*", default=[ROOT / "tests"],
+                    help="test files or directories")
     a = ap.parse_args()
 
-    files = sorted(f for d in a.dirs for f in pathlib.Path(d).rglob("*.ndjson"))
+    files = []
+    for d in map(pathlib.Path, a.dirs):
+        files += sorted(d.rglob("*.ndjson")) if d.is_dir() else [d]
     if not files:
         sys.exit("no .ndjson files found")
     extra = a.args.split()
@@ -98,19 +109,22 @@ def main():
                 for f in files}
         for fut in concurrent.futures.as_completed(futs):
             f = futs[fut]
-            status, wall, instr, msg = fut.result()
+            status, wall, instr, rss, msg = fut.result()
             v = verdict(expected(f), status)
             counts[v] = counts.get(v, 0) + 1
             rows.append((str(f.relative_to(ROOT) if f.is_relative_to(ROOT) else f),
-                         expected(f), status, v, wall, instr, msg))
+                         expected(f), status, v, wall, instr, rss, msg))
 
     rows.sort()
-    for name, exp, status, v, wall, instr, msg in rows:
+    for name, exp, status, v, wall, instr, rss, msg in rows:
         if a.verbose or v in ("WRONG", "error", "timeout", "unknown"):
             extra_info = f" {instr / 1e6:.1f}M instr" if instr else ""
+            extra_info += f" {rss / 2**20:.0f}MiB" if rss else ""
             print(f"{v:8} {name}  expected={exp} got={status} "
                   f"{wall:.2f}s{extra_info}  {msg}")
     total_instr = sum(r[5] or 0 for r in rows)
+    peak = max(rows, key=lambda r: r[6] or 0)
+    print(f"\npeak RSS {(peak[6] or 0) / 2**20:.0f}MiB on {peak[0]}")
     print(f"\n{len(rows)} tests: " +
           ", ".join(f"{k} {n}" for k, n in sorted(counts.items())))
     if a.perf:

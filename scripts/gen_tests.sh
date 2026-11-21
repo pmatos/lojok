@@ -8,7 +8,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 arena="${LOJOK_ARENA:-$HOME/dev/lean-kernel-arena}"
 [ -d "$arena" ] || git clone -q https://github.com/leanprover/lean-kernel-arena "$arena"
-(cd "$arena" && uv run --quiet lka.py build-test --cache "$@")
+(cd "$arena" && uv run --quiet lka.py build-test "$@")
 dest="$root/tests/generated"
 mkdir -p "$dest"
 for pat in "$@"; do

@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -25,11 +26,13 @@ LEANCHECKER = pathlib.Path.home() / ".elan" / "toolchains" / ORACLE / "bin" / "l
 STATUS = {0: "accepted", 1: "rejected", 2: "declined"}
 CACHE = ROOT / "tests" / ".oracle-cache.json"
 _lock = threading.Lock()
+ENV = {**os.environ, "MODULAR_THREAD_BUSY_WAIT_US": "0"}
 
 
 def run(cmd, timeout):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           env=ENV)
     except subprocess.TimeoutExpired:
         return "timeout"
     return STATUS.get(p.returncode, f"error({p.returncode})")

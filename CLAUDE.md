@@ -85,7 +85,7 @@ scripts/arena_baseline.py           # the arena numbers we compete against
 - The arena tarball (`lean-arena-tests.tar.gz` on the arena site) has 225 small tests under `good/` and `bad/`. It holds only one corner-case test and none of the large corpora. Generate the rest with the arena's `lka.py build-test`. Our own fixtures go under `tests/`.
 - The large corpora (`init`, `std`, `mathlib`, ...) are regenerated with `lean4export` and are never committed.
 - Measure instructions with `perf stat -e instructions:u`. Also record wall time, CPU time and max RSS with `/usr/bin/time -v`.
-- Run every checker binary under `ulimit -v 16777216`, which matches the runner's 16 GB.
+- The runner has 16 GB of RAM and no address-space cap. Do not cap address space (`ulimit -v`): mapping mathlib and reserving id ranges need far more address space than RAM. `scripts/run_tests.py` records peak RSS instead; the target is under 8 GB on mathlib.
 - Optimise by measure, change, re-measure. Report the delta after each change.
 - Never compare timings of a run that skipped ahead to a declaration with a full run. Caches start cold in the first.
 
