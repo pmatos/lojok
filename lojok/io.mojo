@@ -59,3 +59,33 @@ def monotonic_ns() -> Int:
     var ts = Array[Int, 2](fill=0)
     _ = external_call["clock_gettime", c_int](c_int(1), ts.unsafe_ptr())
     return ts[0] * 1_000_000_000 + ts[1]
+
+
+comptime _PROT_RW = 3
+comptime _MAP_ANON_NORESERVE = 0x02 | 0x20 | 0x4000
+comptime _MADV_DONTNEED = 4
+
+
+def reserve(bytes: Int) raises -> Int:
+    """Reserve `bytes` of zeroed address space. Pages cost memory only once
+    they are touched."""
+    var addr = external_call["mmap", Int](
+        Int(0), bytes, c_int(_PROT_RW), c_int(_MAP_ANON_NORESERVE), c_int(-1), Int(0)
+    )
+    if addr == -1:
+        raise Error("resource: cannot reserve memory")
+    return addr
+
+
+def release(addr: Int, bytes: Int):
+    _ = external_call["munmap", c_int](addr, bytes)
+
+
+def drop_pages(addr: Int, bytes: Int):
+    """Tell the kernel we no longer need these file pages (they are reread
+    from the file if touched again)."""
+    var page = 4096
+    var start = (addr + page - 1) // page * page
+    var stop = (addr + bytes) // page * page
+    if stop > start:
+        _ = external_call["madvise", c_int](start, stop - start, c_int(_MADV_DONTNEED))

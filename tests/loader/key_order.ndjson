@@ -1,0 +1,4 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"foo"}}
+{"sort":0,"ie":0}
+{"axiom":{"type":0,"name":1,"levelParams":[],"isUnsafe":false}}

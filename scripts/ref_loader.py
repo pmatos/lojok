@@ -80,11 +80,24 @@ def main():
 
     names_parent = {0: 0}
 
-    def emit(kind, d, extra=""):
-        line = f"{kinds[kind]} {name_str(d['name'])} lparams={len(d['levelParams'])} type={hex(eh[d['type']])}"
+    def names_of(ids):
+        return "[" + ",".join(name_str(n) for n in ids) + "]"
+
+    def b01(v):
+        return "1" if v else "0"
+
+    def emit(kind, d, safety=None, all_=False, extra=""):
+        line = f"{kinds[kind]} {name_str(d['name'])} lps={names_of(d['levelParams'])} type={hex(eh[d['type']])}"
         if "value" in d:
             line += f" value={hex(eh[d['value']])}"
+        if safety is not None:
+            line += f" safety={safety}"
+        if all_:
+            line += f" all={names_of(d['all'])}"
         out.write(line + extra + "\n")
+
+    def unsafe(d):
+        return 1 if d["isUnsafe"] else 0
 
     with open(sys.argv[1], "rb") as f:
         f.readline()
@@ -154,30 +167,35 @@ def main():
                 else:
                     lh.set(i, fold(mix(mix(4 + 0x100, 0), nh[o["param"]])))
             elif "axiom" in o:
-                emit(0, o["axiom"])
+                emit(0, o["axiom"], unsafe(o["axiom"]))
             elif "def" in o:
                 d = o["def"]
                 h = d["hints"]
                 hint = "0/0" if h == "opaque" else "1/0" if h == "abbrev" else f"2/{h['regular']}"
                 safety = {"safe": 0, "unsafe": 1, "partial": 2}[d["safety"]]
-                emit(1, d, f" hint={hint} safety={safety}")
+                emit(1, d, safety, True, f" hint={hint}")
             elif "thm" in o:
-                emit(2, o["thm"])
+                emit(2, o["thm"], None, True)
             elif "opaque" in o:
-                emit(3, o["opaque"])
+                emit(3, o["opaque"], unsafe(o["opaque"]), True)
             elif "quot" in o:
                 d = o["quot"]
-                emit(4, d, f" qkind={['type', 'ctor', 'lift', 'ind'].index(d['kind'])}")
+                emit(4, d, None, False, f" qkind={['type', 'ctor', 'lift', 'ind'].index(d['kind'])}")
             elif "inductive" in o:
                 ind = o["inductive"]
                 for t in ind["types"]:
-                    emit(5, t, f" params={t['numParams']} indices={t['numIndices']} ctors={len(t['ctors'])}")
+                    emit(5, t, unsafe(t), True,
+                         f" params={t['numParams']} indices={t['numIndices']} nested={t['numNested']}"
+                         f" rec={b01(t['isRec'])} refl={b01(t['isReflexive'])} ctors={names_of(t['ctors'])}")
                 for c in ind["ctors"]:
-                    emit(6, c, f" cidx={c['cidx']} fields={c['numFields']}")
+                    emit(6, c, unsafe(c), False,
+                         f" induct={name_str(c['induct'])} cidx={c['cidx']}"
+                         f" params={c['numParams']} fields={c['numFields']}")
                 for r in ind["recs"]:
-                    rules = "".join(f" {hex(eh[x['rhs']])}" for x in r["rules"])
-                    emit(7, r, f" motives={r['numMotives']} minors={r['numMinors']} rules={len(r['rules'])}{rules}")
-
+                    rules = ",".join(f"{name_str(x['ctor'])}/{x['nfields']}/{hex(eh[x['rhs']])}" for x in r["rules"])
+                    emit(7, r, unsafe(r), True,
+                         f" params={r['numParams']} indices={r['numIndices']} motives={r['numMotives']}"
+                         f" minors={r['numMinors']} k={b01(r['k'])} rules=[{rules}]")
 
 if __name__ == "__main__":
     main()

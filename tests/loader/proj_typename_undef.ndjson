@@ -1,0 +1,5 @@
+{"meta":{}}
+{"in":1,"str":{"pre":0,"str":"foo"}}
+{"ie":0,"sort":0}
+{"ie":1,"proj":{"idx":0,"struct":0,"typeName":9}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}

@@ -22,10 +22,13 @@ from lojok.env import (
     D_REC, HINT_OPAQUE, HINT_ABBREV, HINT_REGULAR, SAFE, UNSAFE, PARTIAL,
     QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND,
 )
-from lojok.io import BytePtr, MappedFile
+from lojok.io import BytePtr, MappedFile, drop_pages
+
+comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.store import (
-    Store, NONE, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_LAM, E_PI, MAX_LBR,
+    Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
+    E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_PROJ, E_COPY, MAX_LBR,
 )
 
 comptime _NL = UInt8(10)
@@ -127,13 +130,31 @@ def _pack8(v: SIMD[DType.uint8, 8]) -> UInt64:
 
 
 @always_inline
+def _conv8(v: UInt64) -> UInt64:
+    """Value of a word whose bytes are decimal digit values, most
+    significant first."""
+    var x = (v * 10) + (v >> 8)
+    x = ((x & 0x00FF00FF00FF00FF) * ((100 << 16) + 1)) >> 16
+    return ((x & 0x0000FFFF0000FFFF) * ((10000 << 32) + 1)) >> 32
+
+
+@always_inline
 def _swar8(word: UInt64, n: Int) -> UInt64:
     """Value of the first n (1..8) ASCII digits of a little-endian word."""
-    var v = (word - _ONES * 48) << UInt64(8 * (8 - n))
-    v = (v * 10) + (v >> 8)
-    v = ((v & 0x00FF00FF00FF00FF) * ((100 << 16) + 1)) >> 16
-    v = ((v & 0x0000FFFF0000FFFF) * ((10000 << 32) + 1)) >> 32
-    return v
+    return _conv8((word - _ONES * 48) << UInt64(8 * (8 - n)))
+
+
+@always_inline
+def _swar16(w1: UInt64, w2: UInt64, n: Int) -> UInt64:
+    """Value of the first n (9..15) ASCII digits of two consecutive words.
+    The 16 digit bytes are shifted as one 128-bit value so that leading zero
+    digits fill the front, as in _swar8."""
+    var d1 = w1 - _ONES * 48
+    var d2 = w2 - _ONES * 48
+    var sh = UInt64(8 * (16 - n))
+    var lo = d1 << sh
+    var hi = (d2 << sh) | (d1 >> (64 - sh))
+    return _conv8(lo) * 100_000_000 + _conv8(hi)
 
 
 @always_inline
@@ -148,7 +169,7 @@ def _digit_count(word: UInt64) -> Int:
 
 @always_inline
 def _uint(p: BytePtr, pos: Int, end: Int, size: Int) -> Num:
-    """A canonical JSON non-negative integer of at most 18 digits. On any
+    """A canonical JSON non-negative integer of at most 15 digits. On any
     other input the returned pos is -1, and the slow path decides.
 
     As in _lit, a digit run cannot cross the newline at `end`."""
@@ -161,30 +182,19 @@ def _uint(p: BytePtr, pos: Int, end: Int, size: Int) -> Num:
     if n == 0 or ((w & 0xFF) == 48 and n > 1):
         return Num(0, -1)
     var v = _swar8(w, n)
-    if n < 8:
-        var d = (w >> UInt64(8 * n)) & 0xFF
-        if d == 46 or (d | 0x20) == 101:
-            return Num(0, -1)
-        return Num(v, pos + n)
-    return _uint_long(p, pos, end, v)
-
-
-@inline(.never)
-def _uint_long(p: BytePtr, pos: Int, end: Int, v8: UInt64) -> Num:
-    var w2 = _load_u64(p, pos + 8)
-    var n2 = _digit_count(w2)
-    if n2 == 8:
-        return _uint_scalar(p, pos, end)
-    var v = v8
-    if n2 > 0:
-        var scale = UInt64(1)
-        for _ in range(n2):
-            scale *= 10
-        v = v * scale + _swar8(w2, n2)
-    var d = (w2 >> UInt64(8 * n2)) & 0xFF
+    var tail = w
+    var tn = n
+    if n == 8:
+        tail = _load_u64(p, pos + 8)
+        tn = _digit_count(tail)
+        if tn == 8:
+            return _uint_scalar(p, pos, end)
+        if tn > 0:
+            v = _swar16(w, tail, 8 + tn)
+    var d = (tail >> UInt64(8 * tn)) & 0xFF
     if d == 46 or (d | 0x20) == 101:
         return Num(0, -1)
-    return Num(v, pos + 8 + n2)
+    return Num(v, pos + n + (tn if n == 8 else 0))
 
 
 @inline(.never)
@@ -215,48 +225,220 @@ def _uint_scalar(p: BytePtr, pos: Int, end: Int) -> Num:
     return Num(v, i)
 
 
-struct Loader:
+def _pat64[s: StaticString]() -> UInt64:
+    var v = UInt64(0)
+    var b = s.as_bytes()
+    for i in range(len(b)):
+        v |= UInt64(b[i]) << UInt64(8 * i)
+    return v
+
+
+def _mask64[n: Int]() -> UInt64:
+    return UInt64(0xFFFF_FFFF_FFFF_FFFF) if n >= 8 else (UInt64(1) << UInt64(8 * n)) - 1
+
+
+@always_inline
+def _sep[s: StaticString](p: BytePtr, pos: Int) -> Bool:
+    """Whether the bytes at pos are `s` (at most 8 bytes, no bounds check)."""
+    comptime P = _pat64[s]()
+    comptime M = _mask64[s.byte_length()]()
+    return ((_load_u64(p, pos) ^ P) & M) == 0
+
+
+@always_inline
+def _run_value(p: BytePtr, pos: Int, n: Int) -> UInt64:
+    """Value of the n (1..15) ASCII digits at pos (no bounds check)."""
+    var w = _load_u64(p, pos)
+    if n <= 8:
+        return _swar8(w, n)
+    return _swar16(w, _load_u64(p, pos + 8), n)
+
+
+@always_inline
+def _digit_mask(p: BytePtr, pos: Int) -> UInt64:
+    """Bit i is set when byte pos + i is an ASCII digit (64 bytes)."""
+    var v = p.unsafe_offset(pos).unsafe_load[width=64]()
+    return pack_bits[.uint64]((v - SIMD[DType.uint8, 64](48)).lt(SIMD[DType.uint8, 64](10)))
+
+
+@always_inline
+def _run(nd: UInt64, at: Int) -> Int:
+    """Length of the digit run starting at window offset `at`, given the
+    inverted digit mask; 0 when there is none or it may not end inside the
+    window."""
+    var n = Int(count_trailing_zeros(nd >> UInt64(at)))
+    if n > 15 or at + n >= 64:
+        return 0
+    return n
+
+
+struct Track(TrivialRegisterPassable):
+    """Bookkeeping for one id sequence (names, levels or expressions) inside
+    a chunk parsed in parallel. The chunk must bind consecutive ids; a
+    reference below the chunk's first id is checked once all chunks are
+    done (see check_chunks)."""
+
+    var defined: Bool
+    var first: UInt64
+    var next: UInt64
+    var pre_max: UInt64
+    var has_pre: Bool
+
+    def __init__(out self):
+        self.defined = False
+        self.first = 0
+        self.next = 0
+        self.pre_max = 0
+        self.has_pre = False
+
+
+@inline(.never)
+def _fallback() raises:
+    raise Error("fallback")
+
+
+@always_inline
+def _pref(mut t: Track, r: UInt64) raises -> UInt32:
+    if t.defined:
+        if r >= t.next:
+            _fallback()
+    elif not t.has_pre or r > t.pre_max:
+        t.pre_max = r
+        t.has_pre = True
+    return UInt32(r)
+
+@always_inline
+def _pbind(mut t: Track, id: UInt64, limit: UInt64) raises:
+    if id >= limit:
+        _fallback()
+    if t.defined:
+        if id != t.next:
+            _fallback()
+        t.next += 1
+    else:
+        t.defined = True
+        t.first = id
+        t.next = id + 1
+
+
+struct Parser[PAR: Bool](Movable):
+    """Parses lines of a lean4export file.
+
+    PAR=False is the exact sequential loader: it maps export ids through
+    tables, so it accepts sparse and out-of-order ids, and it raises the same
+    errors as the official checker. PAR=True parses one chunk of a file
+    concurrently with other chunks. It writes each expression node at its
+    export id, keeps names, levels and declarations with export ids for a
+    later merge, and raises "fallback" on anything irregular; the caller then
+    reloads the file with the sequential parser."""
+
     var p: BytePtr
     var size: Int
-    var store: Store
+    var st: Pointer[Store, MutUntrackedOrigin]
     var env: Env
-    var name_map: List[UInt32]
-    var level_map: List[UInt32]
-    var expr_map: List[UInt32]
-    var max_id: UInt64
     var doc: JsonDoc
     var scratch: List[UInt8]
     var ids: List[UInt32]
     var line_no: Int
+    var line_end: Int
     var lines: Int
     var fast_lines: Int
+    # sequential mode
+    var name_map: List[UInt32]
+    var level_map: List[UInt32]
+    var expr_map: List[UInt32]
+    var max_id: UInt64
+    # parallel mode
+    var start: Int
+    var stop: Int
+    var failed: Bool
+    var tn: Track
+    var tl: Track
+    var te: Track
+    var c_name_id: List[UInt32]
+    var c_name_kind: List[UInt8]
+    var c_name_parent: List[UInt32]
+    var c_name_off: List[UInt32]
+    var c_name_len: List[UInt32]
+    var c_name_num: List[UInt64]
+    var c_name_bytes: List[UInt8]
+    var c_level_id: List[UInt32]
+    var c_level_kind: List[UInt8]
+    var c_level_a: List[UInt32]
+    var c_level_b: List[UInt32]
+    var c_lists_off: List[UInt32]
+    var c_lists_len: List[UInt32]
+    var c_lists: List[UInt32]
+    var c_fix_sort: List[UInt32]
+    var c_fix_const: List[UInt32]
+    var c_fix_proj: List[UInt32]
+    var c_fix_nat: List[UInt32]
+    var c_fix_str: List[UInt32]
+    var c_nat_off: List[UInt32]
+    var c_nat_len: List[UInt32]
+    var c_nat_limbs: List[UInt64]
+    var c_str_off: List[UInt32]
+    var c_str_len: List[UInt32]
+    var c_str_bytes: List[UInt8]
 
-    def __init__(out self, p: BytePtr, size: Int):
+    def __init__(out self, p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin], start: Int, stop: Int):
         self.p = p
         self.size = size
-        var est = size // 40 + 1024
-        self.store = Store(est)
+        self.st = st
         self.env = Env()
-        self.name_map = List[UInt32](length=est // 16, fill=NONE)
-        self.level_map = List[UInt32](length=1024, fill=NONE)
-        self.expr_map = List[UInt32](length=est, fill=NONE)
-        self.max_id = UInt64(size) + 1_000_000
         self.doc = JsonDoc()
         self.scratch = List[UInt8]()
         self.ids = List[UInt32]()
         self.line_no = 0
+        self.line_end = 0
         self.lines = 0
         self.fast_lines = 0
-        self.name_map[0] = 0
-        self.level_map[0] = 0
+        var est = size // 40 + 1024
+        comptime if Self.PAR:
+            self.name_map = List[UInt32]()
+            self.level_map = List[UInt32]()
+            self.expr_map = List[UInt32]()
+        else:
+            self.name_map = List[UInt32](length=est // 16, fill=NONE)
+            self.level_map = List[UInt32](length=1024, fill=NONE)
+            self.expr_map = List[UInt32](length=est, fill=NONE)
+            self.name_map[0] = 0
+            self.level_map[0] = 0
+        self.max_id = UInt64(size) + 1_000_000
+        self.start = start
+        self.stop = stop
+        self.failed = False
+        self.tn = Track()
+        self.tl = Track()
+        self.te = Track()
+        self.c_name_id = List[UInt32]()
+        self.c_name_kind = List[UInt8]()
+        self.c_name_parent = List[UInt32]()
+        self.c_name_off = List[UInt32]()
+        self.c_name_len = List[UInt32]()
+        self.c_name_num = List[UInt64]()
+        self.c_name_bytes = List[UInt8]()
+        self.c_level_id = List[UInt32]()
+        self.c_level_kind = List[UInt8]()
+        self.c_level_a = List[UInt32]()
+        self.c_level_b = List[UInt32]()
+        self.c_lists_off = List[UInt32]()
+        self.c_lists_len = List[UInt32]()
+        self.c_lists = List[UInt32]()
+        self.c_fix_sort = List[UInt32]()
+        self.c_fix_const = List[UInt32]()
+        self.c_fix_proj = List[UInt32]()
+        self.c_fix_nat = List[UInt32]()
+        self.c_fix_str = List[UInt32]()
+        self.c_nat_off = List[UInt32]()
+        self.c_nat_len = List[UInt32]()
+        self.c_nat_limbs = List[UInt64]()
+        self.c_str_off = List[UInt32]()
+        self.c_str_len = List[UInt32]()
+        self.c_str_bytes = List[UInt8]()
 
     # ------------------------------------------------------------------
-    # id maps
-
-    @always_inline
-    def _check_id(self, id: UInt64) raises:
-        if id > self.max_id:
-            raise Error("decline: export id too large for a dense table")
+    # references and bindings
 
     @always_inline
     def _get(self, m: List[UInt32], id: UInt64, what: StaticString) raises -> UInt32:
@@ -268,86 +450,256 @@ struct Loader:
         return NONE
 
     @always_inline
-    def _name(self, id: UInt64) raises -> UInt32:
+    def _name(mut self, id: UInt64) raises -> UInt32:
+        comptime if Self.PAR:
+            return _pref(self.tn, id)
         return self._get(self.name_map, id, "Name")
 
     @always_inline
-    def _level(self, id: UInt64) raises -> UInt32:
+    def _level(mut self, id: UInt64) raises -> UInt32:
+        comptime if Self.PAR:
+            return _pref(self.tl, id)
         return self._get(self.level_map, id, "Level")
 
     @always_inline
-    def _expr(self, id: UInt64) raises -> UInt32:
+    def _expr(mut self, id: UInt64) raises -> UInt32:
+        comptime if Self.PAR:
+            return _pref(self.te, id)
         return self._get(self.expr_map, id, "Expr")
+
+    @always_inline
+    def _put(mut self, id: UInt64, kind: UInt32, a: UInt32, b: UInt32, c: UInt32) raises -> Int:
+        """Bind expression `id` to a new node and return the node index."""
+        comptime if Self.PAR:
+            _pbind(self.te, id, UInt64(self.st[].cap))
+            self.st[].set_node(Int(id), kind, a, b, c)
+            return Int(id)
+        var idx = self.st[].count
+        if idx >= self.st[].cap:
+            raise Error("decline: too many expressions")
+        _bind(self.expr_map, id, UInt32(idx), "Expr", self.max_id)
+        self.st[].count += 1
+        self.st[].set_node(idx, kind, a, b, c)
+        self.st[].finish(idx)
+        return idx
+
+    def _add_decl(mut self, var d: Decl) raises:
+        comptime if Self.PAR:
+            self.env.decls.append(d^)
+        else:
+            _ = self.env.add(d^)
 
     # ------------------------------------------------------------------
     # record handlers, shared by the fast and slow paths
 
     def _on_name_str(mut self, id: UInt64, pre: UInt64, bp: BytePtr, off: Int, n: Int) raises:
         var parent = self._name(pre)
-        var nid = self.store.name_str(parent, bp, off, n)
+        comptime if Self.PAR:
+            if id == 0:
+                _fallback()
+            _pbind(self.tn, id, 0xFFFF_FFFF)
+            self.c_name_id.append(UInt32(id))
+            self.c_name_kind.append(N_STR)
+            self.c_name_parent.append(parent)
+            self.c_name_off.append(UInt32(len(self.c_name_bytes)))
+            self.c_name_len.append(UInt32(n))
+            self.c_name_num.append(0)
+            for i in range(n):
+                self.c_name_bytes.append(bp[unsafe_offset=off + i])
+            return
+        var nid = self.st[].name_str(parent, bp, off, n)
         _bind(self.name_map, id, nid, "Name", self.max_id)
 
     def _on_name_num(mut self, id: UInt64, pre: UInt64, v: UInt64) raises:
         var parent = self._name(pre)
-        var nid = self.store.name_num(parent, v)
+        comptime if Self.PAR:
+            if id == 0:
+                _fallback()
+            _pbind(self.tn, id, 0xFFFF_FFFF)
+            self.c_name_id.append(UInt32(id))
+            self.c_name_kind.append(N_NUM)
+            self.c_name_parent.append(parent)
+            self.c_name_off.append(0)
+            self.c_name_len.append(0)
+            self.c_name_num.append(v)
+            return
+        var nid = self.st[].name_num(parent, v)
         _bind(self.name_map, id, nid, "Name", self.max_id)
 
     def _on_level(mut self, id: UInt64, kind: UInt8, a: UInt64, b: UInt64) raises:
-        var lid: UInt32
+        var ra: UInt32
+        var rb = NONE
         if kind == L_PARAM:
-            lid = self.store.level(kind, self._name(a), NONE)
+            ra = self._name(a)
         elif kind == L_SUCC:
-            lid = self.store.level(kind, self._level(a), NONE)
+            ra = self._level(a)
         else:
-            lid = self.store.level(kind, self._level(a), self._level(b))
+            ra = self._level(a)
+            rb = self._level(b)
+        comptime if Self.PAR:
+            if id == 0:
+                _fallback()
+            _pbind(self.tl, id, 0xFFFF_FFFF)
+            self.c_level_id.append(UInt32(id))
+            self.c_level_kind.append(kind)
+            self.c_level_a.append(ra)
+            self.c_level_b.append(rb)
+            return
+        var lid = self.st[].level(kind, ra, rb)
         _bind(self.level_map, id, lid, "Level", self.max_id)
 
     def _on_bvar(mut self, id: UInt64, idx: UInt64) raises:
         if idx >= UInt64(MAX_LBR):
             raise Error("too many bound variables")
-        _bind(self.expr_map, id, self.store.bvar(UInt32(idx)), "Expr", self.max_id)
+        _ = self._put(id, E_BVAR, UInt32(idx), 0, 0)
 
     def _on_sort(mut self, id: UInt64, lvl: UInt64) raises:
-        _bind(self.expr_map, id, self.store.sort(self._level(lvl)), "Expr", self.max_id)
+        var l = self._level(lvl)
+        var e = self._put(id, E_SORT, l, 0, 0)
+        comptime if Self.PAR:
+            self.c_fix_sort.append(UInt32(e))
 
     def _on_const(mut self, id: UInt64, name: UInt64) raises:
         """Levels are in self.ids, as export level ids."""
+        var n = self._name(name)
+        comptime if Self.PAR:
+            var lo = UInt32(len(self.c_lists))
+            for i in range(len(self.ids)):
+                self.c_lists.append(self._level(UInt64(self.ids[i])))
+            var li = UInt32(len(self.c_lists_off))
+            self.c_lists_off.append(lo)
+            self.c_lists_len.append(UInt32(len(self.ids)))
+            var e = self._put(id, E_CONST, n, li, 0)
+            self.c_fix_const.append(UInt32(e))
+            return
         var lv = List[UInt32](capacity=len(self.ids))
         for i in range(len(self.ids)):
             lv.append(self._level(UInt64(self.ids[i])))
-        var n = self._name(name)
-        var ll = self.store.level_list(lv)
-        _bind(self.expr_map, id, self.store.const(n, ll), "Expr", self.max_id)
+        var ll = self.st[].level_list(lv)
+        _ = self._put(id, E_CONST, n, ll, 0)
 
     @always_inline
     def _on_app(mut self, id: UInt64, fn_: UInt64, arg: UInt64) raises:
         var f = self._expr(fn_)
         var a = self._expr(arg)
-        _bind(self.expr_map, id, self.store.app(f, a), "Expr", self.max_id)
+        _ = self._put(id, E_APP, f, a, 0)
 
     @always_inline
     def _on_binder(mut self, id: UInt64, kind: UInt32, name: UInt64, ty: UInt64, body: UInt64) raises:
         _ = self._name(name)
         var t = self._expr(ty)
         var b = self._expr(body)
-        _bind(self.expr_map, id, self.store.binder(kind, t, b), "Expr", self.max_id)
+        _ = self._put(id, kind, t, b, 0)
 
     def _on_let(mut self, id: UInt64, name: UInt64, ty: UInt64, val: UInt64, body: UInt64) raises:
         _ = self._name(name)
         var t = self._expr(ty)
         var v = self._expr(val)
         var b = self._expr(body)
-        _bind(self.expr_map, id, self.store.let_(t, v, b), "Expr", self.max_id)
+        _ = self._put(id, E_LET, t, v, b)
 
     def _on_proj(mut self, id: UInt64, type_name: UInt64, idx: UInt64, s: UInt64) raises:
         var tn = self._name(type_name)
         var st = self._expr(s)
         if idx > 0xFFFF_FFFF:
             raise Error("decline: projection index too large")
-        _bind(self.expr_map, id, self.store.proj(tn, UInt32(idx), st), "Expr", self.max_id)
+        var e = self._put(id, E_PROJ, st, tn, UInt32(idx))
+        comptime if Self.PAR:
+            self.c_fix_proj.append(UInt32(e))
+
+    def _on_nat_limbs(mut self, id: UInt64, limbs: List[UInt64]) raises:
+        if len(limbs) == 0 or (len(limbs) == 1 and limbs[0] <= 0xFFFF_FFFF):
+            var v = UInt32(limbs[0]) if len(limbs) == 1 else UInt32(0)
+            _ = self._put(id, E_NAT, v, 0, 0)
+            return
+        comptime if Self.PAR:
+            var k = UInt32(len(self.c_nat_off))
+            self.c_nat_off.append(UInt32(len(self.c_nat_limbs)))
+            self.c_nat_len.append(UInt32(len(limbs)))
+            for i in range(len(limbs)):
+                self.c_nat_limbs.append(limbs[i])
+            var e = self._put(id, E_NAT, k, 1, 0)
+            self.c_fix_nat.append(UInt32(e))
+            return
+        var k = self.st[].nat_pool_add(limbs)
+        _ = self._put(id, E_NAT, k, 1, 0)
+
+    def _on_str(mut self, id: UInt64) raises:
+        """The string's bytes are in self.scratch."""
+        comptime if Self.PAR:
+            var k = UInt32(len(self.c_str_off))
+            self.c_str_off.append(UInt32(len(self.c_str_bytes)))
+            self.c_str_len.append(UInt32(len(self.scratch)))
+            for i in range(len(self.scratch)):
+                self.c_str_bytes.append(self.scratch[i])
+            var e = self._put(id, E_STR, k, 0, 0)
+            self.c_fix_str.append(UInt32(e))
+            return
+        var k = self.st[].str_pool_add(Span(self.scratch))
+        _ = self._put(id, E_STR, k, 0, 0)
+
+    def _on_mdata(mut self, id: UInt64, inner: UInt64) raises:
+        var e = self._expr(inner)
+        comptime if Self.PAR:
+            _ = self._put(id, E_COPY, e, 0, 0)
+            return
+        _bind(self.expr_map, id, e, "Expr", self.max_id)
 
     # ------------------------------------------------------------------
     # fast paths: canonical lean4export lines only; -1 means "not handled"
+    #
+    # They are called with end = file size and find the line end
+    # themselves: a record must be followed by a newline or the end of the
+    # file. Literals contain no newline and digit runs stop at one, so no
+    # match crosses a line.
+
+    @always_inline
+    def _fast_app(mut self, s: Int) raises -> Int:
+        """`{"app":{"arg":A,"fn":F},"ie":I}` read from one 64-byte window.
+        Returns 1 when handled, 0 to try the general fast path. Needs 80
+        readable bytes at s."""
+        var p = self.p
+        if not _sep['{"app":{'](p, s) or not _sep['"arg":'](p, s + 8):
+            return 0
+        var nd = ~_digit_mask(p, s)
+        var la = _run(nd, 14)
+        if la == 0:
+            return 0
+        var q = 14 + la
+        if not _sep[',"fn":'](p, s + q):
+            return 0
+        var f0 = q + 6
+        var lf = _run(nd, f0)
+        if lf == 0:
+            return 0
+        q = f0 + lf
+        if not _sep['},"ie":'](p, s + q):
+            return 0
+        var i0 = q + 7
+        var li = _run(nd, i0)
+        if li == 0:
+            return 0
+        q = s + i0 + li
+        if p[unsafe_offset=q] != 125 or (q + 1 < self.size and p[unsafe_offset=q + 1] != 10):
+            return 0
+        if (
+            (la > 1 and p[unsafe_offset=s + 14] == 48)
+            or (lf > 1 and p[unsafe_offset=s + f0] == 48)
+            or (li > 1 and p[unsafe_offset=s + i0] == 48)
+        ):
+            return 0
+        self.line_end = q + 1
+        self._on_app(_run_value(p, s + i0, li), _run_value(p, s + f0, lf), _run_value(p, s + 14, la))
+        return 1
+
+    @always_inline
+    def _not_eol(mut self, q: Int) -> Bool:
+        """False, recording the line end, if q is just before a newline or
+        at the end of the file."""
+        if q < 0 or (q < self.size and self.p[unsafe_offset=q] != 10):
+            return True
+        self.line_end = q
+        return False
 
     def _fast_ids(mut self, pos: Int, end: Int, mut out: List[UInt64]) -> Int:
         """Parse `[n,n,...]` at pos into out. Returns the position after
@@ -402,12 +754,12 @@ struct Loader:
             var t = _uint(p, q, end, z)
             q = _lit[',"value":'](p, t.pos, end, z)
             var v = _uint(p, q, end, z)
-            if v.pos < 0 or _lit["}}"](p, v.pos, end, z) != end:
+            if v.pos < 0 or self._not_eol(_lit["}}"](p, v.pos, end, z)):
                 return False
             var d = self._raw_decl(D_THM, n.value, lps, t.value)
             d.value = self._expr(v.value)
             self._raw_all(d, all)
-            _ = self.env.add(d)
+            self._add_decl(d)
             return True
         q = _lit['{"def":{"all":'](p, s, end, z)
         if q >= 0:
@@ -445,7 +797,7 @@ struct Loader:
             var t = _uint(p, q, end, z)
             q = _lit[',"value":'](p, t.pos, end, z)
             var v = _uint(p, q, end, z)
-            if v.pos < 0 or _lit["}}"](p, v.pos, end, z) != end:
+            if v.pos < 0 or self._not_eol(_lit["}}"](p, v.pos, end, z)):
                 return False
             var d = self._raw_decl(D_DEF, n.value, lps, t.value)
             d.value = self._expr(v.value)
@@ -453,7 +805,7 @@ struct Loader:
             d.height = UInt32(height)
             d.safety = safety
             self._raw_all(d, all)
-            _ = self.env.add(d)
+            self._add_decl(d)
             return True
         return False
 
@@ -469,9 +821,10 @@ struct Loader:
             return q
         return _lit['strictImplicit"'](self.p, pos, end, self.size)
 
+    @inline(.never)
     def _fast(mut self, s: Int, end: Int) raises -> Bool:
         var p = self.p
-        if end - s < 8 or p[unsafe_offset=s] != 123 or p[unsafe_offset=s + 1] != _QUOTE:
+        if s + 8 > self.size or p[unsafe_offset=s] != 123 or p[unsafe_offset=s + 1] != _QUOTE:
             return False
         var c = p[unsafe_offset=s + 2]
         if c == 97:  # a: app
@@ -481,7 +834,7 @@ struct Loader:
             var f = _uint(p, q, end, self.size)
             q = _lit['},"ie":'](p, f.pos, end, self.size)
             var i = _uint(p, q, end, self.size)
-            if i.pos < 0 or _lit["}"](p, i.pos, end, self.size) != end:
+            if i.pos < 0 or self._not_eol(_lit["}"](p, i.pos, end, self.size)):
                 return False
             self._on_app(i.value, f.value, a.value)
             return True
@@ -507,7 +860,7 @@ struct Loader:
                     var t = _uint(p, r, end, self.size)
                     r = _lit[',"value":'](p, t.pos, end, self.size)
                     var v = _uint(p, r, end, self.size)
-                    if v.pos < 0 or _lit["}}"](p, v.pos, end, self.size) != end:
+                    if v.pos < 0 or self._not_eol(_lit["}}"](p, v.pos, end, self.size)):
                         return False
                     self._on_let(i.value, n.value, t.value, v.value, b.value)
                     return True
@@ -518,14 +871,14 @@ struct Loader:
                     var st = _uint(p, r, end, self.size)
                     r = _lit[',"typeName":'](p, st.pos, end, self.size)
                     var tn = _uint(p, r, end, self.size)
-                    if tn.pos < 0 or _lit["}}"](p, tn.pos, end, self.size) != end:
+                    if tn.pos < 0 or self._not_eol(_lit["}}"](p, tn.pos, end, self.size)):
                         return False
                     self._on_proj(i.value, tn.value, k.value, st.value)
                     return True
                 r = _lit[',"sort":'](p, i.pos, end, self.size)
                 if r >= 0:
                     var l = _uint(p, r, end, self.size)
-                    if l.pos < 0 or _lit["}"](p, l.pos, end, self.size) != end:
+                    if l.pos < 0 or self._not_eol(_lit["}"](p, l.pos, end, self.size)):
                         return False
                     self._on_sort(i.value, l.value)
                     return True
@@ -552,7 +905,7 @@ struct Loader:
                         j += 1
                     if j >= end or p[unsafe_offset=j] != _QUOTE:
                         return False
-                    if _lit["}}"](p, j + 1, end, self.size) != end:
+                    if self._not_eol(_lit["}}"](p, j + 1, end, self.size)):
                         return False
                     if high and not utf8_valid(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p.unsafe_offset(r), length=j - r)):
                         raise Error("decline: invalid UTF-8 in name")
@@ -563,7 +916,7 @@ struct Loader:
                     var k = _uint(p, r, end, self.size)
                     r = _lit[',"pre":'](p, k.pos, end, self.size)
                     var pre = _uint(p, r, end, self.size)
-                    if pre.pos < 0 or _lit["}}"](p, pre.pos, end, self.size) != end:
+                    if pre.pos < 0 or self._not_eol(_lit["}}"](p, pre.pos, end, self.size)):
                         return False
                     self._on_name_num(i.value, pre.value, k.value)
                     return True
@@ -576,14 +929,14 @@ struct Loader:
                 var r = _lit[',"succ":'](p, i.pos, end, self.size)
                 if r >= 0:
                     var a = _uint(p, r, end, self.size)
-                    if a.pos < 0 or _lit["}"](p, a.pos, end, self.size) != end:
+                    if a.pos < 0 or self._not_eol(_lit["}"](p, a.pos, end, self.size)):
                         return False
                     self._on_level(i.value, L_SUCC, a.value, 0)
                     return True
                 r = _lit[',"param":'](p, i.pos, end, self.size)
                 if r >= 0:
                     var a = _uint(p, r, end, self.size)
-                    if a.pos < 0 or _lit["}"](p, a.pos, end, self.size) != end:
+                    if a.pos < 0 or self._not_eol(_lit["}"](p, a.pos, end, self.size)):
                         return False
                     self._on_level(i.value, L_PARAM, a.value, 0)
                     return True
@@ -597,7 +950,7 @@ struct Loader:
                 var a = _uint(p, r, end, self.size)
                 r = _lit[","](p, a.pos, end, self.size)
                 var b = _uint(p, r, end, self.size)
-                if b.pos < 0 or _lit["]}"](p, b.pos, end, self.size) != end:
+                if b.pos < 0 or self._not_eol(_lit["]}"](p, b.pos, end, self.size)):
                     return False
                 self._on_level(i.value, kind, a.value, b.value)
                 return True
@@ -627,7 +980,7 @@ struct Loader:
                     q = r
             q = _lit[']},"ie":'](p, q, end, self.size)
             var i = _uint(p, q, end, self.size)
-            if i.pos < 0 or _lit["}"](p, i.pos, end, self.size) != end:
+            if i.pos < 0 or self._not_eol(_lit["}"](p, i.pos, end, self.size)):
                 return False
             self._on_const(i.value, n.value)
             return True
@@ -638,7 +991,7 @@ struct Loader:
             var k = _uint(p, q, end, self.size)
             q = _lit[',"ie":'](p, k.pos, end, self.size)
             var i = _uint(p, q, end, self.size)
-            if i.pos < 0 or _lit["}"](p, i.pos, end, self.size) != end:
+            if i.pos < 0 or self._not_eol(_lit["}"](p, i.pos, end, self.size)):
                 return False
             self._on_bvar(i.value, k.value)
             return True
@@ -654,7 +1007,7 @@ struct Loader:
         var n = _uint(p, q, end, self.size)
         q = _lit[',"type":'](p, n.pos, end, self.size)
         var t = _uint(p, q, end, self.size)
-        if t.pos < 0 or _lit["}}"](p, t.pos, end, self.size) != end:
+        if t.pos < 0 or self._not_eol(_lit["}}"](p, t.pos, end, self.size)):
             return False
         self._on_binder(id, kind, n.value, t.value, b.value)
         return True
@@ -671,7 +1024,7 @@ struct Loader:
         var t = _uint(p, q, end, self.size)
         q = _lit['},"ie":'](p, t.pos, end, self.size)
         var i = _uint(p, q, end, self.size)
-        if i.pos < 0 or _lit["}"](p, i.pos, end, self.size) != end:
+        if i.pos < 0 or self._not_eol(_lit["}"](p, i.pos, end, self.size)):
             return False
         self._on_binder(i.value, E_PI, n.value, t.value, b.value)
         return True
@@ -780,6 +1133,7 @@ struct Loader:
             unescape(self.p, sp[0], sp[1], self.scratch)
             var bp = BytePtr(unsafe_from_address=Int(self.scratch.unsafe_ptr()))
             self._on_name_str(id, pre, bp, 0, len(self.scratch))
+            _ = self.scratch[0] if len(self.scratch) > 0 else UInt8(0)
             return
         v = self.doc.field(0, "num")
         if v >= 0:
@@ -872,18 +1226,18 @@ struct Loader:
                 raise Error("Expr.lit strVal invalid")
             var sp = self.doc.string_span(v)
             unescape(self.p, sp[0], sp[1], self.scratch)
-            _bind(self.expr_map, id, self.store.str_lit(self.scratch), "Expr", self.max_id)
+            self._on_str(id)
             return
         v = self.doc.field(0, "mdata")
         if v >= 0:
             var o = self._obj(v)
-            var inner = self._expr(self._req_u(o, "expr"))
+            var inner = self._req_u(o, "expr")
             var data = self._req(o, "data")
             if self.doc.kind[data] != T_OBJ:
                 raise Error("Expr.mdata invalid")
             if self.doc.num_fields(data) != 0:
                 raise Error("decline: non-empty mdata")
-            _bind(self.expr_map, id, inner, "Expr", self.max_id)
+            self._on_mdata(id, inner)
             return
         raise Error("Unknown export object")
 
@@ -929,7 +1283,7 @@ struct Loader:
             j += 2
         while len(limbs) > 0 and limbs[len(limbs) - 1] == 0:
             _ = limbs.pop()
-        _bind(self.expr_map, id, self.store.nat_lit(limbs), "Expr", self.max_id)
+        self._on_nat_limbs(id, limbs)
 
     # ------------------------------------------------------------------
     # declarations
@@ -954,7 +1308,7 @@ struct Loader:
         var o = self._obj(v)
         var d = self._common(o, D_AXIOM)
         d.safety = UNSAFE if self._req_bool(o, "isUnsafe") else SAFE
-        _ = self.env.add(d)
+        self._add_decl(d)
 
     def _decl_def(mut self, v: Int) raises:
         var o = self._obj(v)
@@ -986,14 +1340,14 @@ struct Loader:
         else:
             raise Error("defnInfo invalid")
         self._all(o, d)
-        _ = self.env.add(d)
+        self._add_decl(d)
 
     def _decl_thm(mut self, v: Int) raises:
         var o = self._obj(v)
         var d = self._common(o, D_THM)
         d.value = self._expr(self._req_u(o, "value"))
         self._all(o, d)
-        _ = self.env.add(d)
+        self._add_decl(d)
 
     def _decl_opaque(mut self, v: Int) raises:
         var o = self._obj(v)
@@ -1001,7 +1355,7 @@ struct Loader:
         d.value = self._expr(self._req_u(o, "value"))
         d.safety = UNSAFE if self._req_bool(o, "isUnsafe") else SAFE
         self._all(o, d)
-        _ = self.env.add(d)
+        self._add_decl(d)
 
     def _decl_quot(mut self, v: Int) raises:
         var o = self._obj(v)
@@ -1017,7 +1371,7 @@ struct Loader:
             d.quot_kind = QUOT_IND
         else:
             raise Error("quotInfo invalid")
-        _ = self.env.add(d)
+        self._add_decl(d)
 
     def _small(self, o: Int, key: StaticString) raises -> UInt32:
         var v = self._req_u(o, key)
@@ -1050,7 +1404,7 @@ struct Loader:
             d.is_rec = self._req_bool(t, "isRec")
             d.is_reflexive = self._req_bool(t, "isReflexive")
             d.safety = UNSAFE if self._req_bool(t, "isUnsafe") else SAFE
-            _ = self.env.add(d)
+            self._add_decl(d)
             e = self.doc.array_next(types, e)
         e = self.doc.array_first(ctors)
         while e >= 0:
@@ -1062,7 +1416,7 @@ struct Loader:
             d.n2 = self._small(c, "numParams")
             d.n3 = self._small(c, "numFields")
             d.safety = UNSAFE if self._req_bool(c, "isUnsafe") else SAFE
-            _ = self.env.add(d)
+            self._add_decl(d)
             e = self.doc.array_next(ctors, e)
         e = self.doc.array_first(recs)
         while e >= 0:
@@ -1090,33 +1444,49 @@ struct Loader:
                 n += 1
                 x = self.doc.array_next(rules, x)
             d.list_len = UInt32(n)
-            _ = self.env.add(d)
+            self._add_decl(d)
             e = self.doc.array_next(recs, e)
 
     # ------------------------------------------------------------------
     # driver
 
     def run(mut self) raises:
+        """Parse lines in [start, stop). The sequential parser is given the
+        whole file and skips its first line."""
         var p = self.p
         var size = self.size
-        var pos = _find_nl(p, 0, size)
-        if pos >= size:
-            return
-        pos += 1
-        self.line_no = 1
-        while pos < size:
-            var end = _find_nl(p, pos, size)
+        var pos = self.start
+        var stop = self.stop
+        comptime if not Self.PAR:
+            pos = find_line_end(p, 0, size)
+            if pos >= size:
+                return
+            pos += 1
+            self.line_no = 1
+            stop = size
+        var dropped = pos
+        while pos < stop:
             self.line_no += 1
             self.lines += 1
-            if self._fast(pos, end):
+            var end: Int
+            if pos + 80 <= size and self._fast_app(pos) != 0:
                 self.fast_lines += 1
+                end = self.line_end
+            elif self._fast(pos, size):
+                self.fast_lines += 1
+                end = self.line_end
             else:
+                end = find_line_end(p, pos, size)
                 self._slow(pos, end)
             pos = end + 1
+            comptime if not Self.PAR:
+                if pos - dropped >= _DROP_BYTES:
+                    drop_pages(Int(p) + dropped, pos - dropped)
+                    dropped = pos
 
 
 @always_inline
-def _find_nl(p: BytePtr, pos: Int, size: Int) -> Int:
+def find_line_end(p: BytePtr, pos: Int, size: Int) -> Int:
     """Index of the next newline at or after pos, or size."""
     comptime W = 32
     var i = pos

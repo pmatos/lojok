@@ -1,0 +1,281 @@
+"""Parallel loading.
+
+The file is cut into chunks at line boundaries. Workers parse chunks with
+Parser[True], which writes each expression node at its export id and keeps
+names, levels and declarations with export ids. The main thread then checks
+that the chunks fit together, interns names and levels in file order,
+patches the expression operands that refer to names, levels and literal
+pools, finishes every node in id order and adds the declarations in file
+order.
+
+Any irregularity raises. The caller then reloads the file sequentially into
+a fresh store, so the verdict and its line number never depend on -j.
+"""
+
+from std.atomic import Atomic
+
+from lojok.env import Env, Decl, D_INDUCT, D_CTOR, D_REC
+from lojok.io import BytePtr, drop_pages, monotonic_ns
+from lojok.loader import Parser, Track, find_line_end
+from lojok.store import Store, NONE, N_STR, L_PARAM, L_SUCC
+from lojok.threads import Pool, nap_us
+
+comptime CHUNK_BYTES = 64 * 1024 * 1024
+
+comptime ParPtr = Pointer[Parser[True], MutUntrackedOrigin]
+comptime StorePtr = Pointer[Store, MutUntrackedOrigin]
+
+
+struct LoadStats(Movable):
+    var lines: Int
+    var fast_lines: Int
+    var chunks: Int
+    var phase_ns: List[Int]
+    """total, names and levels, operands, finish, declarations, waiting"""
+
+    def __init__(out self):
+        self.lines = 0
+        self.fast_lines = 0
+        self.chunks = 0
+        self.phase_ns = List[Int]()
+
+
+comptime FlagPtr = Pointer[Int64, MutUntrackedOrigin]
+
+
+@fieldwise_init
+struct _Ctx:
+    var parsers: ParPtr
+    var done: FlagPtr
+    """done[t] becomes 1 once chunk t is parsed (or skipped)."""
+    var abort: FlagPtr
+
+
+def _parse_chunk(ctx: Int, t: Int):
+    var c = Pointer[_Ctx, MutUntrackedOrigin](unsafe_from_address=ctx)
+    var pp = c[].parsers.unsafe_offset(t)
+    if Atomic[Int64].load(c[].abort) != 0:
+        pp[].failed = True
+    else:
+        try:
+            pp[].run()
+        except:
+            pp[].failed = True
+        drop_pages(Int(pp[].p) + pp[].start, pp[].stop - pp[].start)
+    Atomic[Int64].store(c[].done.unsafe_offset(t), 1)
+
+
+def _chain(mut next: UInt64, t: Track) raises:
+    """Check one chunk's track against the ids bound by earlier chunks."""
+    if t.has_pre and t.pre_max >= next:
+        raise Error("fallback")
+    if t.defined:
+        if t.first != next:
+            raise Error("fallback")
+        next = t.next
+
+
+@always_inline
+def _map(m: List[UInt32], id: UInt32) -> UInt32:
+    return m.unsafe_get(Int(id))
+
+
+struct _Commit:
+    """State of the main thread, which commits chunks in file order."""
+
+    var nm: List[UInt32]
+    var lm: List[UInt32]
+    var next_n: UInt64
+    var next_l: UInt64
+    var next_e: UInt64
+    var base: UInt32
+    var lv: List[UInt32]
+    var limbs: List[UInt64]
+
+    def __init__(out self):
+        self.nm = List[UInt32]()
+        self.lm = List[UInt32]()
+        self.nm.append(0)
+        self.lm.append(0)
+        self.next_n = 1
+        self.next_l = 1
+        self.next_e = 0
+        self.base = 0
+        self.lv = List[UInt32]()
+        self.limbs = List[UInt64]()
+
+    def chunk(mut self, mut c: Parser[True], st: StorePtr, mut env: Env, mut stats: LoadStats) raises:
+        if c.failed:
+            raise Error("fallback")
+        _chain(self.next_n, c.tn)
+        _chain(self.next_l, c.tl)
+        var e0 = self.next_e
+        _chain(self.next_e, c.te)
+        stats.lines += c.lines
+        stats.fast_lines += c.fast_lines
+        var t = monotonic_ns()
+        self._names(c, st)
+        stats.phase_ns[1] += monotonic_ns() - t
+        t = monotonic_ns()
+        self._operands(c, st)
+        stats.phase_ns[2] += monotonic_ns() - t
+        t = monotonic_ns()
+        st[].finish_range(Int(e0), Int(self.next_e))
+        st[].count = Int(self.next_e)
+        stats.phase_ns[3] += monotonic_ns() - t
+        t = monotonic_ns()
+        self._decls(c, env)
+        stats.phase_ns[4] += monotonic_ns() - t
+        c = Parser[True](c.p, c.size, st, c.start, c.stop)
+
+    def _names(mut self, c: Parser[True], st: StorePtr) raises:
+        if len(self.nm) < Int(self.next_n):
+            self.nm.resize(Int(self.next_n), NONE)
+        if len(self.lm) < Int(self.next_l):
+            self.lm.resize(Int(self.next_l), NONE)
+        var bp = BytePtr(unsafe_from_address=Int(c.c_name_bytes.unsafe_ptr()))
+        for k in range(len(c.c_name_id)):
+            var parent = _map(self.nm, c.c_name_parent[k])
+            var id: UInt32
+            if c.c_name_kind[k] == N_STR:
+                id = st[].name_str(parent, bp, Int(c.c_name_off[k]), Int(c.c_name_len[k]))
+            else:
+                id = st[].name_num(parent, c.c_name_num[k])
+            self.nm[Int(c.c_name_id[k])] = id
+        for k in range(len(c.c_level_id)):
+            var kind = c.c_level_kind[k]
+            var a: UInt32
+            var b = NONE
+            if kind == L_PARAM:
+                a = _map(self.nm, c.c_level_a[k])
+            elif kind == L_SUCC:
+                a = _map(self.lm, c.c_level_a[k])
+            else:
+                a = _map(self.lm, c.c_level_a[k])
+                b = _map(self.lm, c.c_level_b[k])
+            self.lm[Int(c.c_level_id[k])] = st[].level(kind, a, b)
+
+    def _operands(mut self, c: Parser[True], st: StorePtr) raises:
+        for k in range(len(c.c_fix_sort)):
+            var e = Int(c.c_fix_sort[k])
+            var x = st[].node(UInt32(e))
+            st[].set_node(e, x.info, _map(self.lm, x.a), x.b, x.c)
+        for k in range(len(c.c_fix_const)):
+            var e = Int(c.c_fix_const[k])
+            var x = st[].node(UInt32(e))
+            var o = Int(c.c_lists_off[Int(x.b)])
+            var len_ = Int(c.c_lists_len[Int(x.b)])
+            self.lv.clear()
+            for j in range(len_):
+                self.lv.append(_map(self.lm, c.c_lists[o + j]))
+            st[].set_node(e, x.info, _map(self.nm, x.a), st[].level_list(self.lv), x.c)
+        for k in range(len(c.c_fix_proj)):
+            var e = Int(c.c_fix_proj[k])
+            var x = st[].node(UInt32(e))
+            st[].set_node(e, x.info, x.a, _map(self.nm, x.b), x.c)
+        for k in range(len(c.c_fix_nat)):
+            var e = Int(c.c_fix_nat[k])
+            var x = st[].node(UInt32(e))
+            var o = Int(c.c_nat_off[Int(x.a)])
+            self.limbs.clear()
+            for j in range(Int(c.c_nat_len[Int(x.a)])):
+                self.limbs.append(c.c_nat_limbs[o + j])
+            st[].set_node(e, x.info, st[].nat_pool_add(self.limbs), x.b, x.c)
+        for k in range(len(c.c_fix_str)):
+            var e = Int(c.c_fix_str[k])
+            var x = st[].node(UInt32(e))
+            var o = Int(c.c_str_off[Int(x.a)])
+            var sp = Span[UInt8, ImmUntrackedOrigin](
+                unsafe_ptr=BytePtr(unsafe_from_address=Int(c.c_str_bytes.unsafe_ptr()) + o),
+                length=Int(c.c_str_len[Int(x.a)]),
+            )
+            st[].set_node(e, x.info, st[].str_pool_add(sp), x.b, x.c)
+
+    def _decls(mut self, c: Parser[True], mut env: Env) raises:
+        for k in range(len(c.env.decls)):
+            var d = c.env.decls[k]
+            d.name = _map(self.nm, d.name)
+            var lo = UInt32(len(env.ids))
+            for j in range(Int(d.lparams_len)):
+                env.ids.append(_map(self.nm, c.env.ids[Int(d.lparams_off) + j]))
+            d.lparams_off = lo
+            var ao = UInt32(len(env.ids))
+            for j in range(Int(d.all_len)):
+                env.ids.append(_map(self.nm, c.env.ids[Int(d.all_off) + j]))
+            d.all_off = ao
+            if d.kind == D_INDUCT:
+                var co = UInt32(len(env.ids))
+                for j in range(Int(d.list_len)):
+                    env.ids.append(_map(self.nm, c.env.ids[Int(d.list_off) + j]))
+                d.list_off = co
+            elif d.kind == D_CTOR:
+                d.n0 = _map(self.nm, d.n0)
+            elif d.kind == D_REC:
+                var ro = UInt32(len(env.rules) // 3)
+                for j in range(Int(d.list_len)):
+                    var q = (Int(d.list_off) + j) * 3
+                    env.rules.append(_map(self.nm, c.env.rules[q]))
+                    env.rules.append(c.env.rules[q + 1])
+                    env.rules.append(c.env.rules[q + 2])
+                d.list_off = ro
+            if d.block != NONE:
+                d.block += self.base
+            _ = env.add(d)
+        self.base += c.env.num_blocks
+        env.num_blocks = self.base
+
+
+def load_parallel(
+    p: BytePtr, size: Int, st: StorePtr, threads: Int, chunk_bytes: Int, mut env: Env, mut stats: LoadStats
+) raises:
+    """Parse chunks on `threads` workers while the calling thread commits
+    them in file order."""
+    var first = find_line_end(p, 0, size)
+    if first >= size:
+        return
+    var starts = List[Int]()
+    var pos = first + 1
+    while pos < size:
+        starts.append(pos)
+        var cut = pos + chunk_bytes
+        if cut >= size:
+            break
+        pos = find_line_end(p, cut, size) + 1
+    var n = len(starts)
+    stats.chunks = n
+    if n == 0:
+        return
+    var parsers = List[Parser[True]](capacity=n)
+    for i in range(n):
+        var stop = starts[i + 1] if i + 1 < n else size
+        parsers.append(Parser[True](p, size, st, starts[i], stop))
+    var done = List[Int64](length=n, fill=0)
+    var abort = List[Int64](length=1, fill=0)
+    var ctx = _Ctx(
+        ParPtr(unsafe_from_address=Int(parsers.unsafe_ptr())),
+        FlagPtr(unsafe_from_address=Int(done.unsafe_ptr())),
+        FlagPtr(unsafe_from_address=Int(abort.unsafe_ptr())),
+    )
+    stats.phase_ns = List[Int](length=6, fill=0)
+    var t0 = monotonic_ns()
+    var pool = Pool(n, threads, Int(Pointer(to=ctx)), _parse_chunk)
+    var commit = _Commit()
+    var err = String()
+    for i in range(n):
+        var t = monotonic_ns()
+        while Atomic[Int64].load(ctx.done.unsafe_offset(i)) == 0:
+            nap_us(200)
+        stats.phase_ns[5] += monotonic_ns() - t
+        try:
+            commit.chunk(parsers[i], st, env, stats)
+        except e:
+            err = String(e)
+            Atomic[Int64].store(ctx.abort, 1)
+            break
+    pool.join()
+    stats.phase_ns[0] = monotonic_ns() - t0
+    _ = ctx.parsers  # keeps ctx and the flags alive while workers use them
+    _ = done[0]
+    _ = abort[0]
+    if err.byte_length() > 0:
+        raise Error(err)

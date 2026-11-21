@@ -1,0 +1,5 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"foo"}}
+{"ie":0,"sort":0}
+{"forallE":{"binderInfo":"weird","body":0,"name":0,"type":0},"ie":1}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}

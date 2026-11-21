@@ -1,0 +1,5 @@
+{"meta":{}}
+{"in":1,"str":{"pre":0,"str":"foo"}}
+{"ie":0,"sort":0}
+{"app":{"arg":0,"fn":0,"zz":1},"ie":1}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}
