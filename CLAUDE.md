@@ -62,6 +62,24 @@ These are not negotiable. A false accept is the worst possible outcome.
 - Load the `mojo-syntax` skill before writing Mojo. Pretrained Mojo knowledge is out of date: no `fn`, no `alias`, no `let`, `std.` import prefixes, closures with capture lists.
 - The arena builds the checker in the same job that runs it, so tuning for the build machine's CPU is allowed (gruszka does this). Confirm it in the M0 clean-room build.
 
+## Commands
+
+```sh
+scripts/build.sh                    # build/lojok from main.mojo
+scripts/fetch_tests.sh              # arena tarball -> tests/arena/{good,bad}
+scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: tests/)
+scripts/diff_oracle.py PATH...      # verdicts vs leanchecker nightly-2026-11-14 (cached)
+scripts/cleanroom.sh [ARENA_REV]    # build HEAD in Ubuntu 22.04 + the arena's nix shell
+scripts/arena_baseline.py           # the arena numbers we compete against
+```
+
+## Runtime facts (from the M0 spikes, docs/m0-spikes.md)
+
+- Every Mojo `main()` starts the runtime's worker pool. Run with `MODULAR_THREAD_BUSY_WAIT_US=0`, or idle workers spin and add about 16 M instructions at startup.
+- `max.algorithm.parallelize` workers have small fixed stacks. lojok uses its own pthread pool, created through `external_call` with `abi("C")` worker functions and an explicit stack size.
+- Inside the arena's nix shell the binary links against nix's glibc loader. `scripts/build.sh` adds the RPATH it needs; keep that logic when changing the build.
+- For the nightly's stdlib API, read `Mojo/stdlib/std/` in `github.com/modular/modular` at a commit from the nightly's date. Older local sources differ.
+
 ## Testing and measurement
 
 - The arena tarball (`lean-arena-tests.tar.gz` on the arena site) has 225 small tests under `good/` and `bad/`. It holds only one corner-case test and none of the large corpora. Generate the rest with the arena's `lka.py build-test`. Our own fixtures go under `tests/`.
