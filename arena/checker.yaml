@@ -1,0 +1,13 @@
+# Draft arena entry for lojok. NOT submitted: registering lojok needs an
+# arena PR (adding `mojo` to the language list) that the user must approve.
+# Validate against the arena's schemas/checker.json before submitting.
+description: |
+  **lojok** (Lean + mOJO + Kernel) is a Lean 4 kernel written in Mojo.
+version: "0.0.1"
+language: mojo
+url: https://github.com/pmatos/lojok
+ref: main
+rev: TBD
+threads: 4
+build: bash scripts/arena-build.sh
+run: build/lojok -j 4 "$IN"
