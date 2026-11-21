@@ -84,11 +84,11 @@ This follows the pattern shared by the three instruction leaders. See
 - **Loader.**
   - `mmap` the input and parse it with a scanner specialised for lean4export line shapes. It compares 8-byte words and parses 8 digits at a time.
   - A strict general-JSON fallback handles keys in any order and sparse or out-of-order ids.
-  - Parallel parsing is used only if it pays for its extra instructions.
-  - A walk back from the last expression finds proof-private subterms. These stay unparsed byte ranges until their theorem is checked.
+  - Workers parse 64 MB chunks in parallel, and a commit thread adds them to the store in file order. M1 measured no extra instructions for this.
+  - Proof bodies are loaded eagerly: every theorem must be checked anyway, so lazy bodies would save no instructions (see [docs/m1-loader.md](docs/m1-loader.md)).
 - **Term store.**
-  - Columnar nodes indexed by 32-bit id in one reserved address range, so reading a term is one load.
-  - Each node caches its hash, loose-bvar range, used-bvar mask and flags.
+  - 16-byte nodes indexed by export id in one reserved address range, so reading a term is one load. Expressions are not hash-consed, because lean4export already shares them; names and levels are.
+  - Each node caches its hash, loose-bvar range and flags. A used-bvar mask comes later if the checker needs it.
   - Binder names do not affect identity.
   - Names carry their declaration index and a primitive tag, so lookups do not hash.
   - The store is read-only during checking.
@@ -126,9 +126,15 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M1: Loader and term store
 
-- NDJSON loader for the record types of lean4export 3.1.0: names, levels, expressions, `axiom`, `def`, `thm`, `opaque`, `quot`, `inductive`. It has a fast positional scanner and a strict fallback. Measure whether parallel parsing pays for its instructions.
-- Interning, hash-consing and cached node metadata.
-- Lazy proof bodies.
+**Status:** done on 2026-11-22. Details and measurements are in [docs/m1-loader.md](docs/m1-loader.md).
+
+- [x] NDJSON loader for every record type of lean4export 3.1.0. Window parsers read app, `forallE` and `lam` lines (about 90% of mathlib); other canonical lines have positional fast paths; a strict JSON fallback handles the rest. Malformed input gets the official verdict, checked by 67 fixtures in `tests/loader/`.
+- [x] Parallel parsing pays: `-j 8` costs under 1% more instructions than `-j 1`. Any irregularity makes the parallel load fall back to a sequential reload, so verdicts never depend on `-j`.
+- [x] Interning of names, levels and level lists. Expression hash-consing was measured and dropped: it found no sharing on `init`.
+- [x] Cached node metadata: structural hash, loose-bvar range and flags.
+- Lazy proof bodies: dropped, because they save no instructions.
+- [x] Correctness: `--dump` matches the independent `scripts/ref_loader.py` on all eight corpora (739,167 mathlib declarations) and every small test, sequentially and in parallel. `scripts/compare_jobs.py` finds no difference between `-j 1` and `-j 3` at 1-byte, 300-byte and 64 MB chunks.
+- [x] Mathlib: 39.4 G instructions, 2.8 GB peak RSS, 5.4 s wall with `-j 8` on a heavily loaded machine. That is about 10% of the tier-3 instruction budget and 20% of its wall time.
 - Exit: loads mathlib (5.9 GB) correctly. Load time and memory are recorded, and the loader is fast enough to fit inside speed tier 3.
 
 ### M2: Core type theory
@@ -201,4 +207,4 @@ D3, D4 and D5 are settled by measurement, not by preference (decided 2026-11-21)
 | D2 | Reduction engine: official substitution algorithm, NbE, or both? | Both. Build the reference engine first (M2–M4) for parity and as a test oracle. Then build the NbE engine (M7) and switch to it one feature at a time, with differential testing. All three instruction leaders use NbE. pestka, which substitutes, needs about 3× gruszka's instructions, though the two also differ in language and caching. |
 | D3 | Bignum: own implementation or libgmp through FFI? | Settle by measurement in M3, using the D0 criterion, on real Nat-heavy declarations. M0 showed libgmp links and works in the arena shell, so both options are open. |
 | D4 | Default thread count for the arena entry | Settle by measurement in M6, using the D0 criterion. Start at 4, like the other leaders. |
-| D5 | Pre-pack the input into a binary form (as gruszka does with Susz) or load NDJSON directly? | Settle by measurement in M1, using the D0 criterion. Start with direct loading, since packing counts toward the measured run. |
+| D5 | Pre-pack the input into a binary form (as gruszka does with Susz) or load NDJSON directly? | **Decided in M1: load directly.** A packed form would be produced from the same NDJSON inside the measured run, so it can only add work. Direct loading costs 39.4 G instructions on mathlib. |

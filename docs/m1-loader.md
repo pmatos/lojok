@@ -1,0 +1,184 @@
+# M1: loader and term store
+
+This note records how lojok reads a `lean4export` file, why it is built
+that way, and what it costs. The code is in `lojok/loader.mojo` (parsing),
+`lojok/pload.mojo` (parallel loading), `lojok/store.mojo` (terms) and
+`lojok/env.mojo` (declarations).
+
+## Behaviour on malformed input
+
+lojok must give the official verdict on malformed files too. Each rule
+below was found by running `leanchecker --from-export` from
+`nightly-2026-11-14` on a hand-written file. Those files are now fixtures
+in `tests/loader/`, with the oracle's outcome in a `.yaml` beside each.
+
+| Input | Official | lojok |
+|---|---|---|
+| First line | ignored, whatever it holds (even blank or garbage) | same |
+| Blank line or invalid JSON after the first line | reject | reject |
+| Top-level keys | must be exactly those of one record type | same |
+| Extra keys in nested objects | accepted | same |
+| Duplicate keys in an object | reject | reject |
+| Reference to an undefined name, level or expression | reject ("X not found") | reject |
+| Id bound twice | reject | reject |
+| Name 0 and level 0 | predefined; binding them again rejects | same |
+| `bvar` index of 2^20 - 1 or more | reject (panic), even when unused | reject |
+| Two declarations with one name | reject; names compare by structure, after escapes are decoded | reject |
+| `natVal` | must be a non-empty digit string; leading zeros are fine | same |
+| `mdata` | `data` must be an object | same; non-empty `data` declines |
+| Ids above 2^32 | accepted | decline |
+| Number written with an exponent (`0e0`) | accepted | decline |
+| Number written with a fraction (`0.0`) | reject | decline |
+| Invalid UTF-8 or a lone surrogate in a string | accepted | decline |
+| Unsafe axioms | accepted | accepted (checking decides later) |
+| A second `meta` line | reject ("Unknown export object") | reject |
+
+Errors whose message starts with `decline:` exit 2. Resource failures
+(`resource:`) exit 3. Every other load error is a rejection, with the
+line number.
+
+## Term store
+
+Names, levels and level lists are hash-consed, so their ids compare by
+structure. The duplicate-declaration check and level-parameter handling
+rely on that.
+
+Expressions are not hash-consed. lean4export already shares structure.
+With a global hash-cons table, `init` had 6,137,092 expression nodes, and
+without the table it has exactly the same number, even though the table
+also ignored binder names. On mathlib there are 107,037,712 nodes for
+about 107 M expression lines. The table cost memory and serialised
+loading for no sharing at all, so it was removed. Each exported
+expression is now one node whose id is its export id.
+
+A node is 16 bytes: an info word (kind, flags and loose bound-variable
+range) and three operands. A separate column holds a 32-bit structural
+hash, which does not depend on id assignment. Node memory is reserved
+address space (`file size / 16` nodes), so pages cost memory only once
+they are written.
+
+## Parsing
+
+Most lines are handled by fast paths that only accept the exact
+canonical form lean4export writes. Anything else goes to a strict JSON
+parser, which accepts any key order and implements the rules above.
+
+- App, `forallE` and `lam` lines, about 90% of mathlib, are read from one
+  64- or 128-byte window. One SIMD compare gives a mask of digit bytes,
+  digit runs are found with bit scans, and separators are checked with
+  8-byte compares. Digit runs become integers with SWAR arithmetic.
+- The fast paths find the line end themselves: a record must be followed
+  by a newline or the end of the file. Only lines that reach the strict
+  parser are scanned for their newline first.
+- The sequential loader releases file pages it has parsed every 64 MB,
+  so the mapped file does not count against peak memory.
+
+## Parallel loading
+
+With `-j N` and N > 1, the file is cut into 64 MB chunks at line
+boundaries. N worker threads parse chunks in file order. A worker writes
+each expression node at its export id, and keeps names, levels and
+declarations with their export ids. The main thread commits chunks in
+file order as soon as each one is parsed:
+
+1. It checks that the chunk continues the id sequences of earlier chunks,
+   and that the chunk's references to earlier chunks are to ids already
+   bound.
+2. It interns the chunk's names and levels.
+3. It patches the operands that refer to names, levels and literal pools.
+4. It computes each node's info and hash, in id order, with prefetching.
+5. It adds the chunk's declarations, which runs the duplicate check.
+
+Parallel loading requires ids that are dense and increasing, which is
+what lean4export writes. Anything else, and any error in any chunk or in
+the commit, makes the parallel load fail. lojok then reloads the file
+sequentially into a fresh store. So the verdict, and the line number of a
+load error, never depend on `-j` or on scheduling.
+
+About 35% of operand references point into an earlier chunk, and 85% of
+those reach back more than 10 chunks. Finishing nodes inside the workers
+therefore does not work: 98% of nodes depend on an earlier chunk. That is
+why finishing happens in the commit thread.
+
+The commit thread produces a growing prefix of the environment in file
+order. Later milestones can start checking declarations from that prefix
+while loading continues.
+
+## Verification
+
+- `scripts/ref_loader.py` is an independent loader in Python. It shares
+  no code with lojok. It prints every stored field of every declaration,
+  with the same structural hashes. The output of `lojok --dump` is
+  identical to it on all 252 small tests that load, and on all eight
+  corpora, with both the sequential and the parallel loader:
+
+  | Corpus | Declarations |
+  |---|---|
+  | init | 59,979 |
+  | std | 103,885 |
+  | cedar | 151,772 |
+  | con-leche | 38,246 |
+  | reachability | 4,846 |
+  | cslib | 413,186 |
+  | navier-stokes-euler | 129,845 |
+  | mathlib | 739,167 |
+
+- `scripts/compare_jobs.py` compares the exit code and dump of `-j 1`
+  with `-j 3` at chunk sizes of 1 byte, 300 bytes and 64 MB, on every
+  small test and fixture: 325 files, no differences.
+- `scripts/diff_oracle.py` finds no disagreement with the official
+  checker on `tests/loader` and the arena tests.
+
+## Measurements
+
+Measured on 2026-11-22 on an AMD Ryzen AI 9 HX 370 (24 threads,
+AVX-512) with `MODULAR_THREAD_BUSY_WAIT_US=0`. Instruction counts are
+`instructions:u` over all threads and are reproducible. The machine was
+running other jobs at a load average of about 130, so wall times are upper
+bounds. Remeasure them on an idle machine before quoting them against the
+arena.
+
+| Corpus | Lines | `-j` | Instructions | Wall | Peak RSS |
+|---|---|---|---|---|---|
+| init | 6.5 M | 1 | 2.25 G | 1.9 s | 0.29 GB |
+| init | 6.5 M | 8 | 2.29 G | 1.4 s | 0.40 GB |
+| std | 10.6 M | 1 | 3.83 G | 2.1 s | 0.41 GB |
+| std | 10.6 M | 8 | 3.89 G | 1.9 s | 0.62 GB |
+| mathlib | 112.1 M | 1 | 39.2 G | 32.7 s (14.4 s CPU) | 3.3 GB |
+| mathlib | 112.1 M | 8 | 39.4 G | 5.4 s | 2.8 GB |
+
+Mathlib has 4,273,915 names, 48,247 levels, 107,037,712 expression nodes,
+739,167 declarations and 7,129 inductive blocks. The store takes 2.4 GB.
+
+How mathlib's cost came down during M1 (instructions, `-j 4`):
+
+| Step | Instructions |
+|---|---|
+| First complete loader, with hash-consed expressions | 69.6 G |
+| No expression hash-consing; parallel commit | 70.6 G |
+| App lines read from one window | 45.8 G |
+| `forallE` and `lam` lines too | 42.1 G |
+| Inline finish path for app and binder nodes | 39.3 G |
+
+With `-j 8`, the commit thread is the bottleneck. In the run above, it
+spent 1.8 s interning names and levels and 2.6 s finishing nodes. It
+waited 0.3 s for workers. Parsing is about 210 instructions per line and
+committing about 75 per node. Name interning is cheap in instructions but
+slow in wall time, because each name probes a large table at random. Both
+are the next targets if the load becomes significant next to checking.
+
+Against the tier 3 targets (under 395 G instructions and 26 s on mathlib),
+loading takes about 10% of the instruction budget and about 20% of the
+wall time.
+
+## Decisions
+
+- **D5: load NDJSON directly.** A packed binary form would have to be
+  produced from the same NDJSON inside the measured run, so it can only
+  add work. Direct loading is the only option that does not.
+- **No expression hash-consing**, for the reasons above.
+- **No lazy proof bodies.** Every theorem value must be type-checked, so
+  deferring parsing saves no instructions. It would only lower peak
+  memory, which is already well under the 8 GB target.
+- **Parallel parsing stays.** It adds no instructions (the totals for
+  `-j 1` and `-j 8` are within 1%) and divides the parsing wall time.

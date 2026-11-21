@@ -16,6 +16,7 @@ milestones and the definition of parity.
 | [Roadmap.md](Roadmap.md) | Plan, milestones, exit criteria, open decisions |
 | [docs/prior-art.md](docs/prior-art.md) | How the fastest arena kernels work |
 | [docs/lessons-from-vow.md](docs/lessons-from-vow.md) | What the Vow kernel taught us; read before touching whnf, def-eq or caches |
+| [docs/m1-loader.md](docs/m1-loader.md) | Loader design, malformed-input rules, measurements |
 | `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
 
 ## How the arena scores us
@@ -69,6 +70,8 @@ scripts/build.sh                    # build/lojok from main.mojo
 scripts/fetch_tests.sh              # arena tarball -> tests/arena/{good,bad}
 scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: tests/)
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker nightly-2026-11-14 (cached)
+scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts and dumps, tiny chunks included
+scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`
 scripts/cleanroom.sh [ARENA_REV]    # build HEAD in Ubuntu 22.04 + the arena's nix shell
 scripts/arena_baseline.py           # the arena numbers we compete against
 ```
