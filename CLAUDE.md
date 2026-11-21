@@ -1,0 +1,68 @@
+# lojok
+
+**lojok** (Lean + mOJO + Kernel) is a Lean 4 kernel written in Mojo. It reads
+`lean4export` NDJSON and checks that every declaration is well-typed. The
+repository directory is `mojok`; the project, binary and docs are called lojok.
+
+Goal: the same verdicts as `official-nightly` on every
+[Lean Kernel Arena](https://arena.lean-lang.org) test, at a lower instruction
+count on mathlib than any other checker. See [Roadmap.md](Roadmap.md) for
+milestones and the definition of parity.
+
+## Key documents
+
+| File | Contents |
+|---|---|
+| [Roadmap.md](Roadmap.md) | Plan, milestones, exit criteria, open decisions |
+| [docs/prior-art.md](docs/prior-art.md) | How the fastest arena kernels work |
+| [docs/lessons-from-vow.md](docs/lessons-from-vow.md) | What the Vow kernel taught us; read before touching whnf, def-eq or caches |
+| `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
+
+## How the arena scores us
+
+- Ranking order: bad tests accepted, then good tests rejected, then **mathlib instruction count** (user space, all threads summed), then declines.
+- Wall time only matters for the per-test timeouts. Threads lower wall time but add instructions, so they never help the ranking.
+- Runners have 8 vCPUs, 16 GB RAM and no GPU.
+- Exit codes: `0` accept, `1` reject, `2` decline, anything else is an error. Resource exhaustion must exit `3`, never `1`.
+
+## Soundness rules
+
+These are not negotiable. A false accept is the worst possible outcome.
+
+- The behavioural reference is the kernel source (`src/kernel/`) at the pinned nightly tag, currently `nightly-2026-11-14` from `leanprover/lean4-nightly`. It differs from both v4.35.0 and master. Follow the "Rules for matching nightly's verdicts" in [docs/prior-art.md](docs/prior-art.md).
+- When in doubt, decline (exit 2). Never reject a declaration that you merely failed to check.
+- Before changing whnf, def-eq, inductive or cache code, get the official verdict with `leanchecker --from-export FILE` from the pinned nightly toolchain (`elan toolchain install leanprover/lean4:nightly-2026-11-14`). Released toolchains such as v4.35.0 give different verdicts on 9 corner cases.
+- Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora.
+- Every soundness change runs the full reject suite. A false accept only shows up on input that must be rejected.
+- Treat the input as untrusted. Bounds-check every id, count and offset.
+- Do not add native reduction for anything the official kernel does not accelerate. The official kernel accelerates only Nat and String literals.
+
+## Parallelism rules
+
+- The verdict is the first failing declaration in file order. It must not depend on the thread count or on scheduling.
+- Facts may only flow forward in file order. A cache entry made while checking declaration N may only serve declarations after N, or N itself.
+- The shared environment is immutable once published. Mutable state is per worker.
+- `ulimit -s` only sets the main thread's stack. Worker threads need an explicit stack size.
+- Every parallel feature has a `-j 1` mode, and CI compares verdicts between `-j 1` and `-j N`.
+
+## Toolchain
+
+- Use the pinned public release: `mojo==1.2.0` and `max==26.7.0` from PyPI, installed into the project venv with `uv`. `parallelize` lives in `max.algorithm`, which is why `max` is needed.
+- Do not use `~/.local/bin/mojo`. It is a private source build of Mojo whose language and library differ from the published release, and the arena cannot install it.
+- Load the `mojo-syntax` skill before writing Mojo. Pretrained Mojo knowledge is out of date: no `fn`, no `alias`, no `let`, `std.` import prefixes, closures with capture lists.
+- The arena builds the checker in the same job that runs it, so tuning for the build machine's CPU is allowed (gruszka does this). Confirm it in the M0 clean-room build.
+
+## Testing and measurement
+
+- The arena tarball (`lean-arena-tests.tar.gz` on the arena site) has 225 small tests under `good/` and `bad/`. It holds only one corner-case test and none of the large corpora. Generate the rest with the arena's `lka.py build-test`. Our own fixtures go under `tests/`.
+- The large corpora (`init`, `std`, `mathlib`, ...) are regenerated with `lean4export` and are never committed.
+- Measure instructions with `perf stat -e instructions:u`. Also record wall time, CPU time and max RSS with `/usr/bin/time -v`.
+- Run every checker binary under `ulimit -v 16777216`, which matches the runner's 16 GB.
+- Optimise by measure, change, re-measure. Report the delta after each change.
+- Never compare timings of a run that skipped ahead to a declaration with a full run. Caches start cold in the first.
+
+## Workflow
+
+- Conventional Commits. Commit, push or open PRs only when asked.
+- Issues, PRs or comments on repositories the user does not own (for example `leanprover/lean-kernel-arena`) need explicit permission first. Registering lojok will need an arena PR that adds `mojo` to the language list.
+- Use comments sparingly. Only comment complex code.
