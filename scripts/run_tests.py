@@ -6,7 +6,8 @@
 
 The expected outcome of FILE.ndjson comes from a sibling FILE.yaml
 (`outcome: accept|reject|either`) if present, otherwise from a `good/` or
-`bad/` path component. Exit codes follow the arena: 0 accept, 1 reject,
+`bad/` path component. For `either` tests listed in tests/nightly_either.txt
+the official nightly verdict is expected instead. Exit codes follow the arena: 0 accept, 1 reject,
 2 decline, anything else error. A decline is never counted as wrong,
 except for the tests listed in tests/must_decide.txt (one path per line,
 relative to the repository): those must get the expected verdict, and a
@@ -35,7 +36,28 @@ ENV = {**os.environ, "MODULAR_THREAD_BUSY_WAIT_US": "0"}
 STATUS = {0: "accepted", 1: "rejected", 2: "declined"}
 
 
+def load_either():
+    out = {}
+    f = ROOT / "tests" / "nightly_either.txt"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            line = line.split("#")[0].split()
+            if len(line) == 2:
+                out[line[0]] = line[1]
+    return out
+
+
+EITHER = load_either()
+
+
 def expected(path):
+    exp = _outcome(path)
+    if exp == "either":
+        return EITHER.get(test_key(path), exp)
+    return exp
+
+
+def _outcome(path):
     yaml = path.with_suffix(".yaml")
     if yaml.exists():
         m = re.search(r"^outcome:\s*(\w+)", yaml.read_text(), re.M)
@@ -147,11 +169,11 @@ def main():
             f = futs[fut]
             status, wall, instr, rss, msg = fut.result()
             v = verdict(expected(f), status)
-            rel = str(f.resolve().relative_to(ROOT) if f.resolve().is_relative_to(ROOT) else f)
+            rel = os.path.relpath(f.absolute(), ROOT)
             if rel in must and v != "correct" and v != "WRONG":
                 v = "UNDECIDED"
             counts[v] = counts.get(v, 0) + 1
-            rows.append((str(f.relative_to(ROOT) if f.is_relative_to(ROOT) else f),
+            rows.append((rel,
                          expected(f), status, v, wall, instr, rss, msg, limit[f]))
 
     rows.sort()
