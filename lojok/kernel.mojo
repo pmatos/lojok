@@ -28,7 +28,7 @@ from lojok.expr import (
 )
 from lojok.level import SPtr, mk_succ, mk_imax, is_equivalent, normalizes_to_zero, has_undef_param
 from lojok.nat import (
-    NAT_MAX_SIZE, nat_size_bytes, nat_small, nat_cmp, nat_add, nat_sub, nat_mul, nat_div,
+    nat_max_size, nat_size_bytes, nat_small, nat_cmp, nat_add, nat_sub, nat_mul, nat_div,
     nat_mod, nat_gcd, nat_pow, nat_land, nat_lor, nat_xor, nat_shl, nat_shr, lit_limbs,
     mk_nat_lit,
 )
@@ -111,6 +111,7 @@ struct TypeChecker(Movable):
     var nocache: Int
     var mismatches: Int
     var hits: Int
+    var nat_max: UInt64
     var nat_ops: Int
     """Nat literal operations computed, and how many had an operand or
     result of more than one 64-bit limb (the GMP path)."""
@@ -172,6 +173,7 @@ struct TypeChecker(Movable):
         self.nocache = 0
         self.mismatches = 0
         self.hits = 0
+        self.nat_max = nat_max_size()
         self.nat_ops = 0
         self.nat_big_ops = 0
         self.n_bool_true = intern_name(s, "Bool.true")
@@ -1034,7 +1036,7 @@ struct TypeChecker(Movable):
         return List[UInt64]()
 
     def check_nat_size(self, nbytes: Int) raises:
-        if nbytes > NAT_MAX_SIZE:
+        if UInt64(nbytes) > self.nat_max:
             raise Error("kernel: the kernel refused a `Nat` numeral because its size exceeds the maximum")
 
     def get_count_arg(self, v: List[UInt64], op: String) raises -> UInt64:
@@ -1093,7 +1095,7 @@ struct TypeChecker(Movable):
                 self.check_nat_size(nat_size_bytes(r))
             elif op == 3:
                 var k = self.get_count_arg(v2, "Nat.pow")
-                if nat_cmp(v1, nat_small(1)) > 0 and k != 0 and UInt64(nat_size_bytes(v1)) > UInt64(NAT_MAX_SIZE) // k:
+                if nat_cmp(v1, nat_small(1)) > 0 and k != 0 and UInt64(nat_size_bytes(v1)) > self.nat_max // k:
                     raise Error("kernel: the kernel refused to evaluate `Nat.pow` because the result would exceed the maximum numeral size")
                 r = nat_pow(v1, k)
             elif op == 4:

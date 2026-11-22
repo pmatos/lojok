@@ -1,0 +1,163 @@
+# M3: inductive types, quotients and literals
+
+This note records how lojok checks inductive declarations and the
+quotient, and how it reduces recursors, quotients and literals. It builds
+on [m2-kernel.md](m2-kernel.md). The code is in `lojok/inductive.mojo`
+(the port of `inductive.cpp`), `lojok/quot.mojo` (`quot.cpp`),
+`lojok/nat.mojo` (Nat literal arithmetic), `lojok/names.mojo` and the
+reduction code in `lojok/kernel.mojo`.
+
+## What replay does with inductive types
+
+Replay (`src/Lean/Replay.lean`) never sends a constructor or recursor to
+the kernel. When it reaches an inductive type it:
+
+1. builds one declaration from that type's `all` list, its `numParams`
+   and level parameters, and the `ctors` list of each type in `all`, with
+   each constructor's type looked up by name;
+2. sends it to `environment::add_inductive`, which generates the inductive
+   values, constructors and recursors;
+3. at the very end, compares every exported constructor and recursor with
+   the generated constant of the same name (`checkPostponedConstructors`,
+   `checkPostponedRecursors`). The comparison is the derived `BEq` on
+   `ConstructorVal` and `RecursorVal`: every field, with expressions
+   compared by `Expr.eqv` (binder names and binder info ignored, `let`
+   nondep flags compared).
+
+The exported inductive values are never compared. The official
+environment holds the generated ones, so `numIndices`, `isRec`,
+`isReflexive` and `numNested` in the export do not matter.
+
+LeanChecker removes `Quot.mk`, `Quot.lift` and `Quot.ind` before replay;
+replaying `Quot` adds all four, after checking that `Eq` has the expected
+shape. Afterwards it compares the exported four with the added ones.
+
+## How lojok matches it
+
+An inductive line becomes one block of records. lojok checks the block at
+its first record:
+
+- It builds the declaration the way replay does. When the line and the
+  `all` lists disagree, or a listed constructor is not a safe constructor
+  record of the block, the outcome is unknown. A listed constructor with
+  no record at all is a rejection: replay's `newConstants[n]!` panics and
+  yields a constant whose type is the undeclared `_inhabitedExprDummy`.
+- `add_inductive` follows the official code step by step, including
+  `check_uniform_ind_occs`, nested elimination and restoring, and both
+  extra checks after restoring. Constants generated so far live in
+  `TypeChecker.tmp`, so every lookup sees exactly what the official
+  environment holds at that phase. The caches are cleared at each phase
+  and whenever the level parameters change, because the official code
+  makes a new type checker per call.
+- Each generated constructor and recursor is compared with the exported
+  record of the same name. A difference is a rejection. A matching record
+  is marked verified.
+- The block's inductive records are overwritten with the computed
+  metadata, and the block is marked checked. From then on reading that
+  metadata is trusted; before, a failure that read it is unknown (the M2
+  rule).
+- At the end, every safe constructor, recursor and quotient record that
+  was never matched is a rejection, as in replay's postponed checks,
+  unless its block is unknown and might have generated it.
+
+Two cases need care:
+
+- **Generated but not exported.** The official environment has a
+  generated recursor even when the export omits it, and the same holds
+  for a record that is marked unsafe. lojok has no record to use, so the
+  block's outcome is unknown, and so is any later reference to the name.
+- **Temporary names.** Nested elimination creates auxiliary types named
+  `_nested.I_n`, which leave the environment once the block is added. If
+  one of their names clashes with an exported declaration, the official
+  kernel fails only if replay added that declaration first, which depends
+  on replay's hash order. lojok continues as if there were no clash: the
+  verdict is then reject if anything else fails, and decline otherwise
+  (`TypeChecker.order_clashes`).
+
+`let` nodes now keep their `nondep` flag (`F_NONDEP`), because replay
+compares it. It is the only flag that describes a node itself rather than
+its subterms, so it is not inherited by parents. It is part of the node's
+hash and identity, and `expr_eq` compares it.
+
+## Reduction
+
+- **Recursors**: `inductive_reduce_rec`, with K-like reduction
+  (`to_cnstr_when_K`), structure eta on the major premise
+  (`to_cnstr_when_structure`) and literal majors turned into constructor
+  applications.
+- **Quotients**: `quot_reduce_rec` for `Quot.lift` and `Quot.ind`, enabled
+  once `Quot` is checked.
+- **Nat literals**: `Nat.succ` and the fourteen binary operations, with the
+  official size limits (the `LEAN_NAT_MAX_SIZE` environment variable,
+  parsed as the official kernel does, else 128 MiB; the count argument
+  of `Nat.pow` and `Nat.shiftLeft` must fit in 32 bits). Sizes are counted
+  as the runtime does: 8 bytes per 64-bit limb, at least one.
+- **String literals**: expansion to `String.ofList` of `Char.ofNat`
+  literals, in projections, in conversion and as recursor majors.
+
+### D3: bignum arithmetic
+
+Single-limb values, addition, subtraction, comparison, the bitwise
+operations and shifts are computed in Mojo. Multiplication of values
+above 2^32, division, modulo, gcd and powers of multi-limb values go to
+libgmp through FFI. GMP calls take their `mpz_t` structs from a buffer
+that outlives every call: Mojo may destroy a value right after its last
+use, which freed the structs before the call ran in a first version.
+
+Measured with `--stats` (`nat_ops`, `nat_big_ops`):
+
+| Corpus | Nat operations | With a multi-limb operand |
+|---|---|---|
+| init | 163,291 | 699 |
+| reachability | 75,397 | 0 |
+
+Multi-limb operations are under 0.5% of all Nat operations, so the choice
+of bignum code cannot move the instruction count. D3 is settled: libgmp
+for multi-limb operations, Mojo for the rest.
+
+## Verification
+
+- `tests/must_decide.txt` lists all of `tutorial/`, `bugs/` and `other/`
+  (181 tests) plus the six `tests/loader/meta_*` fixtures. All get the
+  official verdict. The metadata fixtures now accept, as replay does.
+- `tests/inductive/` holds mutations of two tutorial tests with verdicts
+  from the pinned nightly: every compared constructor and recursor field
+  (rejected), `isReflexive` and `numNested` (accepted), a dropped recursor
+  (accepted officially, declined by lojok), a dropped constructor record
+  (rejected) and a wrong `Quot.lift` type (rejected).
+- `scripts/diff_oracle.py` finds no disagreement on the 313 small tests
+  and fixtures, nor on the 31 corner cases.
+- For each bad test whose first official error differs from lojok's, the
+  difference comes from order: replay checks dependencies first and
+  compares recursors last. With `LOJOK_KEEP_GOING=1`, lojok reports every
+  failure; the official failing declaration is among them, or the export
+  carries a recursor that the kernel cannot generate (for example
+  `False.rec` with `k` set, which real exports never have).
+- `--verify-caches` finds no mismatch on any target test or fixture, and
+  `scripts/compare_jobs.py` finds no difference between `-j 1` and `-j 3`
+  on 389 files.
+
+## Corpora
+
+Measured on 2026-11-22 with `-j 4` on a machine shared with other jobs.
+
+| Corpus | Verdict | Checked | Check time | Peak RSS |
+|---|---|---|---|---|
+| init | accepted | 58,544 | 20 s | 0.47 GB |
+| std | accepted | 101,143 | 70 s | 0.58 GB |
+| cedar | accepted | 146,055 | 85 s | 0.61 GB |
+| con-leche | accepted | 36,744 | 190 s | 5.65 GB |
+| reachability | accepted | 4,410 | 24 s | 1.39 GB |
+
+"Checked" counts declarations, inductive blocks and the quotient.
+
+Memory grew on con-leche and reachability, where proofs by evaluation now
+run to the end. On reachability one declaration
+(`Bench.Arena.dag_reachable._proof_1`) builds 17 million scratch nodes.
+Lowering this is M5 work.
+
+## Known gaps
+
+- Six perf tests crash with a stack overflow (`proj-applied-struct*`,
+  `unfold-before-literal*`). The official kernel avoids the deep
+  evaluation that lojok does on them. They are M4 work.

@@ -47,6 +47,9 @@ struct CheckResult(Movable):
     var cache_mismatches: Int
     var nat_ops: Int
     var nat_big_ops: Int
+    var peak_nodes: Int
+    """The most scratch nodes one declaration used, and which one."""
+    var peak_decl: String
 
     def __init__(out self):
         self.verdict = 0
@@ -60,6 +63,8 @@ struct CheckResult(Movable):
         self.cache_mismatches = 0
         self.nat_ops = 0
         self.nat_big_ops = 0
+        self.peak_nodes = 0
+        self.peak_decl = String()
 
 
 def _check_decl(mut tc: TypeChecker, d: Decl) raises:
@@ -290,6 +295,9 @@ def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: Strin
             status = UNKNOWN
             tc.reason = "failure depends on unverified inductive metadata"
         tc.end_block()
+        if s[].count - mark.count > res.peak_nodes:
+            res.peak_nodes = s[].count - mark.count
+            res.peak_decl = s[].name_to_string(d.name)
         env[].ids.resize(ids_len, 0)
         env[].rules.resize(rules_len, 0)
         s[].reset(mark)

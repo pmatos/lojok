@@ -5,13 +5,30 @@ operations are done here, the rest through libgmp.
 """
 
 from std.ffi import external_call, c_int
+from std.os import getenv
 
 from lojok.level import SPtr
 from lojok.store import E_NAT
 
-comptime NAT_MAX_SIZE = 128 * 1024 * 1024
+comptime NAT_MAX_SIZE_DEFAULT = 128 * 1024 * 1024
 """LEAN_NAT_MAX_SIZE_DEFAULT: the largest numeral the kernel accepts, in
 bytes as counted by `nat_size_bytes`."""
+
+
+def nat_max_size() -> UInt64:
+    """read_nat_size_env: LEAN_NAT_MAX_SIZE if it is a plain decimal
+    number (strtoull, which also skips leading blanks and accepts a sign),
+    else the default."""
+    var v = getenv("LEAN_NAT_MAX_SIZE")
+    if v.byte_length() == 0:
+        return NAT_MAX_SIZE_DEFAULT
+    var cs = v.copy()
+    var end = Int(0)
+    var r = external_call["strtoull", UInt64](cs.as_c_string_span().ptr(), Int(Pointer(to=end)), c_int(10))
+    var start = Int(cs.unsafe_ptr())
+    if end == start or end != start + cs.byte_length():
+        return NAT_MAX_SIZE_DEFAULT
+    return r
 
 
 def nat_size_bytes(v: List[UInt64]) -> Int:
