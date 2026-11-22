@@ -60,11 +60,13 @@ def _check_decl(mut tc: TypeChecker, d: Decl) raises:
         raise Error("declaration type mismatch")
 
 
-def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False) raises -> CheckResult:
+def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: String = String()) raises -> CheckResult:
     var res = CheckResult()
     var tc = TypeChecker(s, env, verify)
     for i in range(len(env[].decls)):
         var d = env[].decls[i]
+        if only.byte_length() > 0 and s[].name_to_string(d.name) != only:
+            continue
         if d.safety != SAFE:
             res.skipped += 1
             continue

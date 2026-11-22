@@ -150,6 +150,13 @@ struct Store(Movable):
     var cap: Int
     var count: Int
 
+    # hash-consing of scratch nodes; a slot is live only in the current
+    # generation, so reset() empties the table in O(1)
+    var sc_slots: List[UInt64]
+    var sc_mask: Int
+    var sc_gen: UInt64
+    var sc_count: Int
+
     # literals
     var nat_off: List[UInt32]
     var nat_len: List[UInt32]
@@ -182,6 +189,10 @@ struct Store(Movable):
         self.count = 0
         self.nodes = Pointer[Node, MutUntrackedOrigin].unsafe_dangling()
         self.hashes = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
+        self.sc_slots = List[UInt64](length=1 << 16, fill=0)
+        self.sc_mask = (1 << 16) - 1
+        self.sc_gen = 1
+        self.sc_count = 0
         self.nat_off = List[UInt32]()
         self.nat_len = List[UInt32]()
         self.nat_limbs = List[UInt64]()
@@ -606,21 +617,58 @@ struct Store(Movable):
     # nodes made while checking
 
     def add_node(mut self, kind: UInt32, a: UInt32, b: UInt32, c: UInt32) raises -> UInt32:
-        """Append a finished node above the loaded ones. These nodes are
+        """A finished node above the loaded ones, hash-consed among the
+        nodes made since the last reset(): building the same term twice
+        gives the same id, so caches keyed by id hit. These nodes are
         scratch space: reset() drops them."""
         var e = self.count
         if e >= self.cap:
             raise Error("resource: out of term memory")
         self.nodes[unsafe_offset=e] = Node(kind, a, b, c)
         self.finish(e)
+        var x = self.nodes[unsafe_offset=e]
+        var h = self.hashes[unsafe_offset=e]
+        if 2 * (self.sc_count + 1) > self.sc_mask + 1:
+            self._grow_scratch()
+        var slot = Int(h) & self.sc_mask
+        while True:
+            var v = self.sc_slots.unsafe_get(slot)
+            if (v >> 32) != self.sc_gen:
+                break
+            var id = Int(v & 0xFFFF_FFFF)
+            var y = self.nodes[unsafe_offset=id]
+            if self.hashes[unsafe_offset=id] == h and y.info == x.info and y.a == x.a and y.b == x.b and y.c == x.c:
+                return UInt32(id)
+            slot = (slot + 1) & self.sc_mask
+        self.sc_slots.unsafe_set(slot, (self.sc_gen << 32) | UInt64(e))
+        self.sc_count += 1
         self.count = e + 1
         return UInt32(e)
+
+    def _grow_scratch(mut self):
+        var old = self.sc_slots.copy()
+        var n = (self.sc_mask + 1) * 2
+        self.sc_slots = List[UInt64](length=n, fill=0)
+        self.sc_mask = n - 1
+        for i in range(len(old)):
+            var v = old[i]
+            if (v >> 32) != self.sc_gen:
+                continue
+            var id = Int(v & 0xFFFF_FFFF)
+            var slot = Int(self.hashes[unsafe_offset=id]) & self.sc_mask
+            while (self.sc_slots.unsafe_get(slot) >> 32) == self.sc_gen:
+                slot = (slot + 1) & self.sc_mask
+            self.sc_slots.unsafe_set(slot, v)
 
     def mark(self) -> ScratchMark:
         return ScratchMark(self.count, len(self.nat_off), len(self.nat_limbs), len(self.str_off), len(self.str_bytes))
 
     def reset(mut self, m: ScratchMark):
+        """Drop the scratch nodes made since mark m. Marks are only taken
+        between declarations, so the hash-cons table empties completely."""
         self.count = m.count
+        self.sc_gen += 1
+        self.sc_count = 0
         self.nat_off.resize(m.nat_n, 0)
         self.nat_len.resize(m.nat_n, 0)
         self.nat_limbs.resize(m.nat_limbs, 0)

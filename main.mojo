@@ -28,6 +28,7 @@ def main():
     var check = True
     var verify = False
     var trace = False
+    var only = String()
     var chunk = CHUNK_BYTES
     var i = 1
     while i < len(args):
@@ -52,6 +53,13 @@ def main():
             except:
                 usage()
                 exit(ERROR)
+            i += 2
+            continue
+        if arg == "--only":
+            if i + 1 >= len(args):
+                usage()
+                exit(ERROR)
+            only = String(args[i + 1])
             i += 2
             continue
         if arg == "--stats":
@@ -94,7 +102,7 @@ def main():
         var env = Env()
         try:
             load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls)
-            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace)
+            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace, only)
         except e:
             fallback = String(e)
         try:
@@ -118,7 +126,7 @@ def main():
         exit(REJECT)
     ls.lines = loader.lines
     ls.fast_lines = loader.fast_lines
-    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace)
+    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace, only)
 
 
 struct _CheckJob:
@@ -126,6 +134,7 @@ struct _CheckJob:
     var env: Int
     var verify: Bool
     var trace: Bool
+    var only: String
     var result: CheckResult
     var error: String
 
@@ -134,6 +143,7 @@ struct _CheckJob:
         self.env = env
         self.verify = verify
         self.trace = trace
+        self.only = String()
         self.result = CheckResult()
         self.error = String()
 
@@ -146,6 +156,7 @@ def _run_check(ctx: Int, t: Int):
             Pointer[Env, MutUntrackedOrigin](unsafe_from_address=job[].env),
             job[].verify,
             job[].trace,
+            job[].only,
         )
     except e:
         job[].error = String(e)
@@ -153,7 +164,7 @@ def _run_check(ctx: Int, t: Int):
 
 def finish(
     store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, fallback: String,
-    check: Bool, verify: Bool, trace: Bool,
+    check: Bool, verify: Bool, trace: Bool, only: String,
 ):
     var t1 = monotonic_ns()
     if stats:
@@ -179,6 +190,7 @@ def finish(
         exit(DECLINE)
     # The checker recurses deeply, so it runs on a thread with a large stack.
     var job = _CheckJob(Int(Pointer(to=store)), Int(Pointer(to=env)), verify, trace)
+    job.only = only
     try:
         var pool = Pool(1, 1, Int(Pointer(to=job)), _run_check)
         pool.join()

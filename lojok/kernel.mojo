@@ -569,7 +569,8 @@ struct TypeChecker(Movable):
                 self.hits += 1
                 if self.verify:
                     self.nocache += 1
-                    var want = self._whnf_core_uncached(e, cheap_rec, cheap_proj)
+                    # entries are stored by full (non-cheap) calls only
+                    var want = self._whnf_core_uncached(e, False, False)
                     self.nocache -= 1
                     self._check_hit(hit.value(), want)
                 return hit.value()
