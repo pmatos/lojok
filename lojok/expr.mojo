@@ -8,7 +8,7 @@ equality where the official kernel uses pointer equality (`is_eqp`).
 Structural equality is `expr_eq`.
 """
 
-from std.collections import Dict, Set
+from lojok.memo import Memo, MISS
 
 from lojok.level import SPtr
 from lojok.level import instantiate as level_instantiate
@@ -180,13 +180,13 @@ struct Subst:
         self.rev = rev
 
 
-def _inst(s: SPtr, e: UInt32, offset: UInt32, sub: Subst, mut memo: Dict[UInt64, UInt32]) raises -> UInt32:
+def _inst(s: SPtr, e: UInt32, offset: UInt32, sub: Subst, mut memo: Memo) raises -> UInt32:
     if offset >= s[].lbr(e):
         return e
     var key = _key(e, offset)
     var hit = memo.get(key)
-    if hit:
-        return hit.value()
+    if hit != MISS:
+        return hit
     var k = kind(s, e)
     var x = s[].node(e)
     var r: UInt32
@@ -210,7 +210,7 @@ def _inst(s: SPtr, e: UInt32, offset: UInt32, sub: Subst, mut memo: Dict[UInt64,
         r = _rebuild(s, e, _inst(s, x.a, offset, sub, memo), x.b, x.c)
     else:
         r = e
-    memo[key] = r
+    memo.put(key, r)
     return r
 
 
@@ -218,7 +218,7 @@ def instantiate_n(s: SPtr, e: UInt32, items: List[UInt32], base: Int, n: Int) ra
     """Replace bvar i (i < n) by items[base + i] and lower the others by n."""
     if n == 0 or not has_loose_bvars(s, e):
         return e
-    var memo = Dict[UInt64, UInt32]()
+    var memo = Memo()
     return _inst(s, e, 0, Subst(items, base, n, False), memo)
 
 
@@ -226,7 +226,7 @@ def instantiate_rev_n(s: SPtr, e: UInt32, items: List[UInt32], base: Int, n: Int
     """Replace bvar i (i < n) by items[base + n - 1 - i]."""
     if n == 0 or not has_loose_bvars(s, e):
         return e
-    var memo = Dict[UInt64, UInt32]()
+    var memo = Memo()
     return _inst(s, e, 0, Subst(items, base, n, True), memo)
 
 
@@ -235,7 +235,7 @@ def instantiate1(s: SPtr, e: UInt32, v: UInt32) raises -> UInt32:
         return e
     var items = List[UInt32]()
     items.append(v)
-    var memo = Dict[UInt64, UInt32]()
+    var memo = Memo()
     return _inst(s, e, 0, Subst(items, 0, 1, False), memo)
 
 
@@ -243,13 +243,13 @@ def instantiate_rev(s: SPtr, e: UInt32, items: List[UInt32]) raises -> UInt32:
     return instantiate_rev_n(s, e, items, 0, len(items))
 
 
-def _lift(s: SPtr, e: UInt32, offset: UInt32, d: UInt32, mut memo: Dict[UInt64, UInt32]) raises -> UInt32:
+def _lift(s: SPtr, e: UInt32, offset: UInt32, d: UInt32, mut memo: Memo) raises -> UInt32:
     if offset >= s[].lbr(e):
         return e
     var key = _key(e, offset)
     var hit = memo.get(key)
-    if hit:
-        return hit.value()
+    if hit != MISS:
+        return hit
     var k = kind(s, e)
     var x = s[].node(e)
     var r: UInt32
@@ -268,24 +268,24 @@ def _lift(s: SPtr, e: UInt32, offset: UInt32, d: UInt32, mut memo: Dict[UInt64, 
         r = _rebuild(s, e, _lift(s, x.a, offset, d, memo), x.b, x.c)
     else:
         r = e
-    memo[key] = r
+    memo.put(key, r)
     return r
 
 
 def lift_loose_bvars(s: SPtr, e: UInt32, d: UInt32) raises -> UInt32:
     if d == 0 or not has_loose_bvars(s, e):
         return e
-    var memo = Dict[UInt64, UInt32]()
+    var memo = Memo()
     return _lift(s, e, 0, d, memo)
 
 
-def _lower(s: SPtr, e: UInt32, offset: UInt32, st: UInt32, d: UInt32, mut memo: Dict[UInt64, UInt32]) raises -> UInt32:
+def _lower(s: SPtr, e: UInt32, offset: UInt32, st: UInt32, d: UInt32, mut memo: Memo) raises -> UInt32:
     if st + offset >= s[].lbr(e):
         return e
     var key = _key(e, offset)
     var hit = memo.get(key)
-    if hit:
-        return hit.value()
+    if hit != MISS:
+        return hit
     var k = kind(s, e)
     var x = s[].node(e)
     var r: UInt32
@@ -304,7 +304,7 @@ def _lower(s: SPtr, e: UInt32, offset: UInt32, st: UInt32, d: UInt32, mut memo: 
         r = _rebuild(s, e, _lower(s, x.a, offset, st, d, memo), x.b, x.c)
     else:
         r = e
-    memo[key] = r
+    memo.put(key, r)
     return r
 
 
@@ -312,17 +312,17 @@ def lower_loose_bvars(s: SPtr, e: UInt32, st: UInt32, d: UInt32) raises -> UInt3
     """Lower loose bvars with index >= st by d."""
     if st >= s[].lbr(e) or d == 0:
         return e
-    var memo = Dict[UInt64, UInt32]()
+    var memo = Memo()
     return _lower(s, e, 0, st, d, memo)
 
 
-def _has_bvar(s: SPtr, e: UInt32, i: UInt32, mut memo: Dict[UInt64, Bool]) -> Bool:
+def _has_bvar(s: SPtr, e: UInt32, i: UInt32, mut memo: Memo) -> Bool:
     if i >= s[].lbr(e):
         return False
     var key = _key(e, i)
     var hit = memo.get(key)
-    if hit:
-        return hit.value()
+    if hit != MISS:
+        return hit == 1
     var k = kind(s, e)
     var x = s[].node(e)
     var r = False
@@ -336,22 +336,22 @@ def _has_bvar(s: SPtr, e: UInt32, i: UInt32, mut memo: Dict[UInt64, Bool]) -> Bo
         r = _has_bvar(s, x.a, i, memo) or _has_bvar(s, x.b, i, memo) or _has_bvar(s, x.c, i + 1, memo)
     elif k == E_PROJ:
         r = _has_bvar(s, x.a, i, memo)
-    memo[key] = r
+    memo.put(key, UInt32(1) if r else UInt32(0))
     return r
 
 
 def has_loose_bvar(s: SPtr, e: UInt32, i: UInt32) -> Bool:
-    var memo = Dict[UInt64, Bool]()
+    var memo = Memo()
     return _has_bvar(s, e, i, memo)
 
 
-def _abstract(s: SPtr, e: UInt32, offset: UInt32, fvars: List[UInt32], n: Int, mut memo: Dict[UInt64, UInt32]) raises -> UInt32:
+def _abstract(s: SPtr, e: UInt32, offset: UInt32, fvars: List[UInt32], n: Int, mut memo: Memo) raises -> UInt32:
     if not has_fvar(s, e):
         return e
     var key = _key(e, offset)
     var hit = memo.get(key)
-    if hit:
-        return hit.value()
+    if hit != MISS:
+        return hit
     var k = kind(s, e)
     var x = s[].node(e)
     var r = e
@@ -375,7 +375,7 @@ def _abstract(s: SPtr, e: UInt32, offset: UInt32, fvars: List[UInt32], n: Int, m
         )
     elif k == E_PROJ:
         r = _rebuild(s, e, _abstract(s, x.a, offset, fvars, n, memo), x.b, x.c)
-    memo[key] = r
+    memo.put(key, r)
     return r
 
 
@@ -383,7 +383,7 @@ def abstract(s: SPtr, e: UInt32, fvars: List[UInt32], n: Int) raises -> UInt32:
     """Replace fvars[i] (i < n) by bvar (n - 1 - i), counted from depth 0."""
     if n == 0 or not has_fvar(s, e):
         return e
-    var memo = Dict[UInt64, UInt32]()
+    var memo = Memo()
     return _abstract(s, e, 0, fvars, n, memo)
 
 
@@ -395,13 +395,13 @@ def level_list_items(s: SPtr, ll: UInt32, mut out: List[UInt32]):
 
 
 def _inst_lp(
-    s: SPtr, e: UInt32, ps: List[UInt32], ls: List[UInt32], mut memo: Dict[UInt32, UInt32]
+    s: SPtr, e: UInt32, ps: List[UInt32], ls: List[UInt32], mut memo: Memo
 ) raises -> UInt32:
     if not has_lparam(s, e):
         return e
-    var hit = memo.get(e)
-    if hit:
-        return hit.value()
+    var hit = memo.get(UInt64(e))
+    if hit != MISS:
+        return hit
     var k = kind(s, e)
     var x = s[].node(e)
     var r = e
@@ -430,14 +430,14 @@ def _inst_lp(
         )
     elif k == E_PROJ:
         r = _rebuild(s, e, _inst_lp(s, x.a, ps, ls, memo), x.b, x.c)
-    memo[e] = r
+    memo.put(UInt64(e), r)
     return r
 
 
 def instantiate_lparams(s: SPtr, e: UInt32, ps: List[UInt32], ls: List[UInt32]) raises -> UInt32:
     if not has_lparam(s, e):
         return e
-    var memo = Dict[UInt32, UInt32]()
+    var memo = Memo()
     return _inst_lp(s, e, ps, ls, memo)
 
 
@@ -465,7 +465,7 @@ def cheap_beta_reduce(s: SPtr, e: UInt32) raises -> UInt32:
 # structural equality
 
 
-def _eq(s: SPtr, a: UInt32, b: UInt32, mut memo: Set[UInt64]) raises -> Bool:
+def _eq(s: SPtr, a: UInt32, b: UInt32, mut memo: Memo) raises -> Bool:
     if a == b:
         return True
     if s[].hash(a) != s[].hash(b):
@@ -482,7 +482,7 @@ def _eq(s: SPtr, a: UInt32, b: UInt32, mut memo: Set[UInt64]) raises -> Bool:
     if k == E_NAT or k == E_STR:
         return s[].lit_eq(a, b)
     var key = (UInt64(min(a, b)) << 32) | UInt64(max(a, b))
-    if key in memo:
+    if memo.get(key) != MISS:
         return True
     var r: Bool
     if k == E_APP or k == E_LAM or k == E_PI:
@@ -497,7 +497,7 @@ def _eq(s: SPtr, a: UInt32, b: UInt32, mut memo: Set[UInt64]) raises -> Bool:
     else:
         raise Error("corrupt expression node")
     if r:
-        memo.add(key)
+        memo.put(key, 1)
     return r
 
 
@@ -508,7 +508,7 @@ def expr_eq(s: SPtr, a: UInt32, b: UInt32) raises -> Bool:
         return True
     if s[].hash(a) != s[].hash(b):
         return False
-    var memo = Set[UInt64]()
+    var memo = Memo()
     return _eq(s, a, b, memo)
 
 
