@@ -16,7 +16,7 @@ comptime SCRATCH_NODES = 1 << 28
 
 
 def usage():
-    print("usage: lojok [-j N] [--stats] [--dump] [--no-check] [--verify-caches] FILE.ndjson")
+    print("usage: lojok [-j N] [--stats] [--dump] [--no-check] [--verify-caches] [--verify-sample N] [--verify-shallow N] FILE.ndjson")
 
 
 def main():
@@ -27,6 +27,8 @@ def main():
     var dump = False
     var check = True
     var verify = False
+    var verify_every = 1
+    var shallow = False
     var trace = False
     var only = String()
     var chunk = CHUNK_BYTES
@@ -53,6 +55,22 @@ def main():
             except:
                 usage()
                 exit(ERROR)
+            i += 2
+            continue
+        if arg == "--verify-sample" or arg == "--verify-shallow":
+            if i + 1 >= len(args):
+                usage()
+                exit(ERROR)
+            try:
+                verify_every = Int(String(args[i + 1]))
+            except:
+                usage()
+                exit(ERROR)
+            if verify_every < 1:
+                usage()
+                exit(ERROR)
+            verify = True
+            shallow = arg == "--verify-shallow"
             i += 2
             continue
         if arg == "--only":
@@ -102,7 +120,7 @@ def main():
         var env = Env()
         try:
             load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls)
-            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace, only)
+            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, shallow)
         except e:
             fallback = String(e)
         try:
@@ -126,7 +144,7 @@ def main():
         exit(REJECT)
     ls.lines = loader.lines
     ls.fast_lines = loader.fast_lines
-    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace, only)
+    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, shallow)
 
 
 struct _CheckJob:
@@ -135,6 +153,8 @@ struct _CheckJob:
     var verify: Bool
     var trace: Bool
     var only: String
+    var verify_every: Int
+    var shallow: Bool
     var result: CheckResult
     var error: String
     var done: Bool
@@ -146,6 +166,8 @@ struct _CheckJob:
         self.verify = verify
         self.trace = trace
         self.only = String()
+        self.verify_every = 1
+        self.shallow = False
         self.result = CheckResult()
         self.error = String()
         self.done = False
@@ -160,6 +182,8 @@ def _run_check(ctx: Int, t: Int):
             job[].verify,
             job[].trace,
             job[].only,
+            job[].verify_every,
+            job[].shallow,
         )
         job[].done = True
     except e:
@@ -168,7 +192,7 @@ def _run_check(ctx: Int, t: Int):
 
 def finish(
     store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, fallback: String,
-    check: Bool, verify: Bool, trace: Bool, only: String,
+    check: Bool, verify: Bool, trace: Bool, only: String, verify_every: Int, shallow: Bool,
 ):
     var t1 = monotonic_ns()
     if stats:
@@ -195,6 +219,8 @@ def finish(
     # The checker recurses deeply, so it runs on a thread with a large stack.
     var job = _CheckJob(Int(Pointer(to=store)), Int(Pointer(to=env)), verify, trace)
     job.only = only
+    job.verify_every = verify_every
+    job.shallow = shallow
     try:
         var pool = Pool(1, 1, Int(Pointer(to=job)), _run_check, CHECKER_STACK_BYTES)
         pool.join()

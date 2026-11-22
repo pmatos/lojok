@@ -233,7 +233,10 @@ def _is_quot_part(tc: TypeChecker, d: Decl) -> Bool:
     return d.name == tc.n_quot_mk or d.name == tc.n_quot_lift or d.name == tc.n_quot_ind
 
 
-def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: String = String()) raises -> CheckResult:
+def check_env(
+    s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: String = String(),
+    verify_every: Int = 1, shallow: Bool = False,
+) raises -> CheckResult:
     var res = CheckResult()
     var n = len(env[].decls)
     env[].block_ok = List[Bool](length=Int(env[].num_blocks), fill=False)
@@ -246,6 +249,8 @@ def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: Strin
     var blocks_only = getenv("LOJOK_BLOCKS_ONLY").byte_length() > 0
     var failures = 0
     var tc = TypeChecker(s, env, verify)
+    tc.verify_every = verify_every
+    tc.shallow = shallow
     var i = 0
     while i < n:
         var d = env[].decls[i]

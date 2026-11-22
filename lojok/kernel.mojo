@@ -10,6 +10,11 @@ Caches are keyed by node id, where the official kernel keys them by
 structural equality. Every cached function is pure for a given declaration,
 so this only lowers the hit rate. With `verify` set, every cache hit is
 recomputed without caches and compared; `mismatches` counts differences.
+With `verify_every` = N, only every Nth hit is recomputed. With `shallow`,
+the recomputation bypasses that entry alone: the entries it reaches serve as
+usual and are not verified themselves. That checks each entry against one
+step of computation, but misses entries that are wrong together with all the
+entries below them, which only a full recomputation finds.
 """
 
 from std.collections import Dict, Set
@@ -108,6 +113,10 @@ struct TypeChecker(Movable):
     var failure: Set[UInt64]
     var eager: Bool
     var verify: Bool
+    var verify_every: Int
+    var shallow: Bool
+    var vdepth: Int
+    var vseen: Int
     var nocache: Int
     var mismatches: Int
     var hits: Int
@@ -170,6 +179,10 @@ struct TypeChecker(Movable):
         self.failure = Set[UInt64]()
         self.eager = False
         self.verify = verify
+        self.verify_every = 1
+        self.shallow = False
+        self.vdepth = 0
+        self.vseen = 0
         self.nocache = 0
         self.mismatches = 0
         self.hits = 0
@@ -394,6 +407,24 @@ struct TypeChecker(Movable):
     def _caching(self) -> Bool:
         return self.nocache == 0
 
+    def _verify_hit(mut self) -> Bool:
+        if not self.verify or self.vdepth > 0:
+            return False
+        self.vseen += 1
+        return self.vseen % self.verify_every == 0
+
+    def _begin_verify(mut self):
+        if self.shallow:
+            self.vdepth += 1
+        else:
+            self.nocache += 1
+
+    def _end_verify(mut self):
+        if self.shallow:
+            self.vdepth -= 1
+        else:
+            self.nocache -= 1
+
     def _check_hit(mut self, got: UInt32, want: UInt32) raises:
         if not expr_eq(self.s, got, want):
             self.mismatches += 1
@@ -408,12 +439,12 @@ struct TypeChecker(Movable):
         if not self._caching() or not self._pair(t, s) in self.failure:
             return False
         self.hits += 1
-        if self.verify:
-            self.nocache += 1
+        if self._verify_hit():
+            self._begin_verify()
             var ft = get_app_fn(self.s, t)
             var fs = get_app_fn(self.s, s)
             var r = self.is_def_eq_levels(self.s[].b(ft), self.s[].b(fs)) and self.is_def_eq_args(t, s)
-            self.nocache -= 1
+            self._end_verify()
             if r:
                 self.mismatches += 1
         return True
@@ -426,10 +457,14 @@ struct TypeChecker(Movable):
         if not self._caching() or not self._pair(t, s) in self.success:
             return False
         self.hits += 1
-        if self.verify:
-            self.nocache += 1
+        if self._verify_hit():
+            var p = self._pair(t, s)
+            self._begin_verify()
+            # the recomputation must not find this entry
+            self.success.discard(p)
             var r = self.is_def_eq_core(t, s)
-            self.nocache -= 1
+            self.success.add(p)
+            self._end_verify()
             if not r:
                 self.mismatches += 1
         return True
@@ -618,10 +653,10 @@ struct TypeChecker(Movable):
             var hit = self.infer_only_cache.get(e) if infer_only else self.infer_check_cache.get(e)
             if hit:
                 self.hits += 1
-                if self.verify:
-                    self.nocache += 1
+                if self._verify_hit():
+                    self._begin_verify()
                     var want = self._infer_uncached(e, infer_only)
-                    self.nocache -= 1
+                    self._end_verify()
                     self._check_hit(hit.value(), want)
                 return hit.value()
         var r = self._infer_uncached(e, infer_only)
@@ -948,11 +983,11 @@ struct TypeChecker(Movable):
             var hit = self.whnf_core_cache.get(e)
             if hit:
                 self.hits += 1
-                if self.verify:
-                    self.nocache += 1
+                if self._verify_hit():
+                    self._begin_verify()
                     # entries are stored by full (non-cheap) calls only
                     var want = self._whnf_core_uncached(e, False, False)
-                    self.nocache -= 1
+                    self._end_verify()
                     self._check_hit(hit.value(), want)
                 return hit.value()
         var r = self._whnf_core_uncached(e, cheap_rec, cheap_proj)
@@ -1016,7 +1051,7 @@ struct TypeChecker(Movable):
                 var hit = self.unfold_cache.get(e)
                 if hit:
                     self.hits += 1
-                    if self.verify:
+                    if self._verify_hit():
                         self._check_hit(hit.value(), self.inst_value_lparams(d, ll))
                     return hit.value()
             var r = self.inst_value_lparams(d, ll)
@@ -1143,10 +1178,10 @@ struct TypeChecker(Movable):
             var hit = self.whnf_cache.get(e)
             if hit:
                 self.hits += 1
-                if self.verify:
-                    self.nocache += 1
+                if self._verify_hit():
+                    self._begin_verify()
                     var want = self._whnf_uncached(e)
-                    self.nocache -= 1
+                    self._end_verify()
                     self._check_hit(hit.value(), want)
                 return hit.value()
         var r = self._whnf_uncached(e)

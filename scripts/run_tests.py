@@ -13,6 +13,9 @@ relative to the repository): those must get the expected verdict, and a
 decline there counts as UNDECIDED. That list grows with each milestone.
 The checker runs with MODULAR_THREAD_BUSY_WAIT_US=0, as in the arena entry.
 Peak RSS is recorded; the arena runner has 16 GB of RAM.
+With --arena-timeouts each test gets the `timeout:` of its arena spec
+(LOJOK_ARENA, default ~/dev/lean-kernel-arena), and --timeout only applies
+to tests without one; the tests closest to their limit are listed.
 Exits 1 if any verdict is wrong or any run errored.
 """
 
@@ -44,6 +47,25 @@ def expected(path):
     if "bad" in parts:
         return "reject"
     return None
+
+
+def arena_timeouts():
+    arena = pathlib.Path(os.environ.get("LOJOK_ARENA", pathlib.Path.home() / "dev" / "lean-kernel-arena"))
+    out = {}
+    for y in (arena / "tests").rglob("*.yaml"):
+        m = re.search(r"^timeout:\s*([0-9.]+)", y.read_text(), re.M)
+        if m:
+            out[str(y.relative_to(arena / "tests").with_suffix(""))] = float(m.group(1))
+    return out
+
+
+def test_key(path):
+    parts = path.parts
+    for root in ("good", "bad", "generated"):
+        if root in parts:
+            i = len(parts) - 1 - parts[::-1].index(root)
+            return str(pathlib.Path(*parts[i + 1:]).with_suffix(""))
+    return path.stem
 
 
 def run_one(checker, extra, path, timeout, perf):
@@ -94,6 +116,8 @@ def main():
     ap.add_argument("--perf", action="store_true",
                     help="count user-space instructions with perf")
     ap.add_argument("--args", default="", help="extra checker arguments")
+    ap.add_argument("--arena-timeouts", action="store_true",
+                    help="use each test's timeout from its arena spec")
     ap.add_argument("--verbose", "-v", action="store_true")
     ap.add_argument("dirs", nargs="*", default=[ROOT / "tests"],
                     help="test files or directories")
@@ -112,10 +136,12 @@ def main():
     if not files:
         sys.exit("no .ndjson files found")
     extra = a.args.split()
+    limits = arena_timeouts() if a.arena_timeouts else {}
+    limit = {f: limits.get(test_key(f), a.timeout) for f in files}
     counts = {}
     rows = []
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-        futs = {pool.submit(run_one, a.checker, extra, f, a.timeout, a.perf): f
+        futs = {pool.submit(run_one, a.checker, extra, f, limit[f], a.perf): f
                 for f in files}
         for fut in concurrent.futures.as_completed(futs):
             f = futs[fut]
@@ -126,15 +152,19 @@ def main():
                 v = "UNDECIDED"
             counts[v] = counts.get(v, 0) + 1
             rows.append((str(f.relative_to(ROOT) if f.is_relative_to(ROOT) else f),
-                         expected(f), status, v, wall, instr, rss, msg))
+                         expected(f), status, v, wall, instr, rss, msg, limit[f]))
 
     rows.sort()
-    for name, exp, status, v, wall, instr, rss, msg in rows:
+    for name, exp, status, v, wall, instr, rss, msg, _ in rows:
         if a.verbose or v in ("WRONG", "UNDECIDED", "error", "timeout", "unknown"):
             extra_info = f" {instr / 1e6:.1f}M instr" if instr else ""
             extra_info += f" {rss / 2**20:.0f}MiB" if rss else ""
             print(f"{v:8} {name}  expected={exp} got={status} "
                   f"{wall:.2f}s{extra_info}  {msg}")
+    if a.arena_timeouts:
+        print("\nclosest to their timeout:")
+        for r in sorted(rows, key=lambda r: r[4] / r[8], reverse=True)[:8]:
+            print(f"  {r[4] / r[8]:5.0%}  {r[4]:7.1f}s of {r[8]:.0f}s  {r[0]}")
     total_instr = sum(r[5] or 0 for r in rows)
     peak = max(rows, key=lambda r: r[6] or 0)
     print(f"\npeak RSS {(peak[6] or 0) / 2**20:.0f}MiB on {peak[0]}")
