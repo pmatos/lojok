@@ -121,7 +121,9 @@ caches and compares the results; any mismatch exits 3.
 - No test or fixture gets a wrong verdict, with `-j 1` or `-j 4`, and
   `scripts/diff_oracle.py` finds no disagreement with the official checker
   on the 350 small tests and fixtures.
-- `--verify-caches` finds no mismatch on any small test, or on init. The perf test
+- `--verify-caches` covers the inference, whnf, whnf_core, unfold,
+  success and failure caches. It finds no mismatch on any small test, on
+  init (5.0 M hits) or on std (9.6 M hits). The perf test
   `app-lam` cannot finish in that mode, because recomputing every hit
   without caches is exponential there.
 
@@ -146,7 +148,8 @@ type, constructor, recursor and quotient, which are not checked yet.
 No declaration fails on any corpus, which matches the official verdict
 (all eight are accepted). No corpus has a reference to a later
 declaration, so checking in file order costs nothing. `--verify-caches`
-on init recomputed all 5.0 M cache hits without a mismatch.
+on init and std recomputed all 5.0 M and 9.6 M cache hits without a
+mismatch. The other corpora have not been verified this way yet.
 
 The reference engine is far from the speed targets: it rebuilds terms by
 substitution, as the official kernel does. Speed comes from the fast

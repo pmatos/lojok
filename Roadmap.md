@@ -146,7 +146,8 @@ Each milestone ends with its exit criteria met and measured.
 - [x] `infer`, `whnf` (beta, delta, zeta, projection) and def-eq with lazy delta reduction, ported from the official `type_checker.cpp` in its order, including proof irrelevance, function eta, struct eta and extended unit-like eta.
 - [x] Declaration checks for axioms, definitions, theorems and opaques, with duplicate and universe-parameter checks. They follow the official replay: unsafe and partial constants are never checked and count as absent, and a self-reference fails.
 - [x] Each declaration ends ok, failed or unknown. Anything not ported yet (recursor and quotient reduction, the Nat and String literal extensions, inductive declarations) makes it unknown, which can only lead to a decline.
-- [x] `--verify-caches` recomputes every cache hit; no mismatch on any small test or on init.
+- [x] `--verify-caches` recomputes every cache hit; no mismatch on any small test, on init or on std.
+- [x] A failure counts only if it is an error the official kernel throws and did not read inductive metadata that replay never verifies (`numIndices`, `isRec`). Other errors exit 3.
 - [x] No declaration fails on any of the eight corpora (714,712 checked on mathlib), and none references a later declaration.
 - Exit: the tutorial tests up to inductive types pass. All 37 that need no inductive types get the official verdict, and `tests/must_decide.txt` keeps it that way.
 
