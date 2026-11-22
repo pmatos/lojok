@@ -45,6 +45,8 @@ struct CheckResult(Movable):
     var unverified_failures: Int
     var cache_hits: Int
     var cache_mismatches: Int
+    var nat_ops: Int
+    var nat_big_ops: Int
 
     def __init__(out self):
         self.verdict = 0
@@ -56,6 +58,8 @@ struct CheckResult(Movable):
         self.unverified_failures = 0
         self.cache_hits = 0
         self.cache_mismatches = 0
+        self.nat_ops = 0
+        self.nat_big_ops = 0
 
 
 def _check_decl(mut tc: TypeChecker, d: Decl) raises:
@@ -299,6 +303,8 @@ def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: Strin
             res.skipped += next - i
         else:
             res.checked += 1
+        res.nat_ops = tc.nat_ops
+        res.nat_big_ops = tc.nat_big_ops
         res.cache_hits += tc.hits
         res.cache_mismatches += tc.mismatches
         tc.hits = 0

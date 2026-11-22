@@ -111,6 +111,10 @@ struct TypeChecker(Movable):
     var nocache: Int
     var mismatches: Int
     var hits: Int
+    var nat_ops: Int
+    """Nat literal operations computed, and how many had an operand or
+    result of more than one 64-bit limb (the GMP path)."""
+    var nat_big_ops: Int
     # names the kernel treats specially
     var n_bool_true: UInt32
     var n_eager: UInt32
@@ -168,6 +172,8 @@ struct TypeChecker(Movable):
         self.nocache = 0
         self.mismatches = 0
         self.hits = 0
+        self.nat_ops = 0
+        self.nat_big_ops = 0
         self.n_bool_true = intern_name(s, "Bool.true")
         self.n_eager = intern_name(s, "eagerReduce")
         self.n_nat_zero = intern_name(s, "Nat.zero")
@@ -1068,6 +1074,9 @@ struct TypeChecker(Movable):
                 return NONE
             var v1 = self.nat_val(arg1)
             var v2 = self.nat_val(arg2)
+            self.nat_ops += 1
+            if len(v1) > 1 or len(v2) > 1:
+                self.nat_big_ops += 1
             if op == 7 or op == 8:
                 var c = nat_cmp(v1, v2)
                 var t = (c == 0) if op == 7 else (c <= 0)

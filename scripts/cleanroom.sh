@@ -10,6 +10,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 git -C "$root" archive --format=tar HEAD | tar -x -C "$work"
 cp "$root/tests/arena/good/tutorial/001_basicDef.ndjson" "$work/smoke.ndjson"
+cp "$root/tests/arena/good/tutorial/081_listRecReduction.ndjson" "$work/smoke2.ndjson"
 docker run --rm -v "$work:/src:ro" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash -euc '
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq && apt-get install -y -qq curl git xz-utils ca-certificates >/dev/null
@@ -25,8 +26,9 @@ docker run --rm -v "$work:/src:ro" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash
     set +e; build/lojok -j 4 smoke.ndjson; rc=\$?; set -e
     echo cleanroom-exit=\$rc
     test \$rc -eq 0  # 001_basicDef must be accepted
-    PATH=/work/.tools:\$PATH MOJO_FLAGS=\"-Xlinker -lgmp\" bash scripts/build.sh build/gmp_spike spikes/gmp_spike.mojo
-    build/gmp_spike
+    set +e; build/lojok -j 4 smoke2.ndjson; rc=\$?; set -e
+    echo cleanroom-exit2=\$rc
+    test \$rc -eq 0  # inductive types, recursors and libgmp must work
   "
 '
 echo "clean-room build OK"
