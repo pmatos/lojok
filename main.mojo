@@ -1,16 +1,22 @@
 from std.sys import argv, exit
 
 from lojok.dump import dump_decls
-from lojok.exit_codes import REJECT, DECLINE, ERROR
+from lojok.check import CheckResult, check_env
+from lojok.exit_codes import ACCEPT, REJECT, DECLINE, ERROR
 from lojok.io import MappedFile, max_rss_bytes, monotonic_ns
 from lojok.env import Env
 from lojok.loader import Parser
 from lojok.pload import CHUNK_BYTES, LoadStats, load_parallel
 from lojok.store import Store
+from lojok.threads import Pool
+
+# Room for terms built while checking, above the loaded ones. It is
+# reserved address space; only the pages used cost memory.
+comptime SCRATCH_NODES = 1 << 28
 
 
 def usage():
-    print("usage: lojok [-j N] [--stats] [--dump] FILE.ndjson")
+    print("usage: lojok [-j N] [--stats] [--dump] [--no-check] [--verify-caches] FILE.ndjson")
 
 
 def main():
@@ -19,6 +25,9 @@ def main():
     var workers = 1
     var stats = False
     var dump = False
+    var check = True
+    var verify = False
+    var trace = False
     var chunk = CHUNK_BYTES
     var i = 1
     while i < len(args):
@@ -49,6 +58,12 @@ def main():
             stats = True
         elif arg == "--dump":
             dump = True
+        elif arg == "--no-check":
+            check = False
+        elif arg == "--verify-caches":
+            verify = True
+        elif arg == "--trace":
+            trace = True
         elif path.byte_length() > 0 or arg.startswith("-"):
             usage()
             exit(ERROR)
@@ -68,7 +83,7 @@ def main():
         exit(ERROR)
     var store: Store
     try:
-        store = Store(file.size // 16 + 1024)
+        store = Store(file.size // 16 + 1024 + SCRATCH_NODES)
     except e:
         print("error:", e)
         exit(ERROR)
@@ -79,11 +94,11 @@ def main():
         var env = Env()
         try:
             load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls)
-            finish(store, env, ls, t0, stats, dump, fallback)
+            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace)
         except e:
             fallback = String(e)
         try:
-            store = Store(file.size // 16 + 1024)
+            store = Store(file.size // 16 + 1024 + SCRATCH_NODES)
         except e:
             print("error:", e)
             exit(ERROR)
@@ -103,10 +118,43 @@ def main():
         exit(REJECT)
     ls.lines = loader.lines
     ls.fast_lines = loader.fast_lines
-    finish(store, loader.env, ls, t0, stats, dump, fallback)
+    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace)
 
 
-def finish(store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, fallback: String):
+struct _CheckJob:
+    var store: Int
+    var env: Int
+    var verify: Bool
+    var trace: Bool
+    var result: CheckResult
+    var error: String
+
+    def __init__(out self, store: Int, env: Int, verify: Bool, trace: Bool):
+        self.store = store
+        self.env = env
+        self.verify = verify
+        self.trace = trace
+        self.result = CheckResult()
+        self.error = String()
+
+
+def _run_check(ctx: Int, t: Int):
+    var job = Pointer[_CheckJob, MutUntrackedOrigin](unsafe_from_address=ctx)
+    try:
+        job[].result = check_env(
+            Pointer[Store, MutUntrackedOrigin](unsafe_from_address=job[].store),
+            Pointer[Env, MutUntrackedOrigin](unsafe_from_address=job[].env),
+            job[].verify,
+            job[].trace,
+        )
+    except e:
+        job[].error = String(e)
+
+
+def finish(
+    store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, fallback: String,
+    check: Bool, verify: Bool, trace: Bool,
+):
     var t1 = monotonic_ns()
     if stats:
         if fallback.byte_length() > 0:
@@ -124,5 +172,35 @@ def finish(store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bo
             print("commit_cpu_ms", ls.commit_cpu_ns // 1_000_000)
     if dump:
         dump_decls(store, env)
-    print("declined: checking is not implemented yet")
-    exit(DECLINE)
+        print("declined: checking skipped with --dump")
+        exit(DECLINE)
+    if not check:
+        print("declined: checking skipped with --no-check")
+        exit(DECLINE)
+    # The checker recurses deeply, so it runs on a thread with a large stack.
+    var job = _CheckJob(Int(Pointer(to=store)), Int(Pointer(to=env)), verify, trace)
+    try:
+        var pool = Pool(1, 1, Int(Pointer(to=job)), _run_check)
+        pool.join()
+    except e:
+        print("error:", e)
+        exit(ERROR)
+    var t2 = monotonic_ns()
+    if job.error.byte_length() > 0:
+        print("error:", job.error)
+        exit(ERROR)
+    ref r = job.result
+    if stats:
+        print("checked", r.checked, "unknown", r.unknown, "skipped", r.skipped, "forward_refs", r.forward_refs)
+        print("cache_hits", r.cache_hits, "cache_mismatches", r.cache_mismatches, "check_ms", (t2 - t1) // 1_000_000)
+    if verify and r.cache_mismatches > 0:
+        print("error: cache verification found", r.cache_mismatches, "mismatches")
+        exit(ERROR)
+    if r.verdict == 1:
+        print("rejected:", r.message)
+        exit(REJECT)
+    if r.verdict == 2:
+        print("declined:", r.message)
+        exit(DECLINE)
+    print("accepted")
+    exit(ACCEPT)

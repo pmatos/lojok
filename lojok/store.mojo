@@ -46,6 +46,9 @@ comptime E_NAT: UInt32 = 7
 comptime E_STR: UInt32 = 8
 comptime E_PROJ: UInt32 = 9
 comptime E_COPY: UInt32 = 10
+# A free variable made by the type checker; `a` is its index in the
+# checker's local context. Never in a loaded term.
+comptime E_FVAR: UInt32 = 11
 """Transient: a node equal to node `a`, made by parallel loading for mdata.
 finish() replaces it with a copy of node `a`."""
 
@@ -69,6 +72,15 @@ def fold(h: UInt64) -> UInt32:
     var x = h ^ (h >> 32)
     x *= 0xD6E8FEB86659FD93
     return UInt32((x ^ (x >> 32)) & 0xFFFF_FFFF)
+
+
+@fieldwise_init
+struct ScratchMark(TrivialRegisterPassable):
+    var count: Int
+    var nat_n: Int
+    var nat_limbs: Int
+    var str_n: Int
+    var str_bytes: Int
 
 
 @fieldwise_init
@@ -527,6 +539,9 @@ struct Store(Movable):
         elif k == E_BVAR:
             h = mix(h, UInt64(n.a))
             lbr = n.a + 1
+        elif k == E_FVAR:
+            h = mix(h, UInt64(n.a))
+            flags = F_FVAR
         elif k == E_SORT:
             h = mix(h, UInt64(self.l_hash.unsafe_get(Int(n.a))))
             if self.l_has_param.unsafe_get(Int(n.a)):
@@ -586,6 +601,58 @@ struct Store(Movable):
                 prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=hbase + Int(x.a) * 4))
                 prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=hbase + Int(x.b) * 4))
             self.finish(e)
+
+    # ------------------------------------------------------------------
+    # nodes made while checking
+
+    def add_node(mut self, kind: UInt32, a: UInt32, b: UInt32, c: UInt32) raises -> UInt32:
+        """Append a finished node above the loaded ones. These nodes are
+        scratch space: reset() drops them."""
+        var e = self.count
+        if e >= self.cap:
+            raise Error("resource: out of term memory")
+        self.nodes[unsafe_offset=e] = Node(kind, a, b, c)
+        self.finish(e)
+        self.count = e + 1
+        return UInt32(e)
+
+    def mark(self) -> ScratchMark:
+        return ScratchMark(self.count, len(self.nat_off), len(self.nat_limbs), len(self.str_off), len(self.str_bytes))
+
+    def reset(mut self, m: ScratchMark):
+        self.count = m.count
+        self.nat_off.resize(m.nat_n, 0)
+        self.nat_len.resize(m.nat_n, 0)
+        self.nat_limbs.resize(m.nat_limbs, 0)
+        self.str_off.resize(m.str_n, 0)
+        self.str_len.resize(m.str_n, 0)
+        self.str_bytes.resize(m.str_bytes, 0)
+
+    def lit_eq(self, x: UInt32, y: UInt32) -> Bool:
+        """Equality of two literal nodes of the same kind."""
+        var nx = self.node(x)
+        var ny = self.node(y)
+        if (nx.info & 0xF) == E_NAT:
+            if nx.b == 0 or ny.b == 0:
+                return nx.b == ny.b and nx.a == ny.a
+            var ox = Int(self.nat_off[Int(nx.a)])
+            var oy = Int(self.nat_off[Int(ny.a)])
+            var n = Int(self.nat_len[Int(nx.a)])
+            if n != Int(self.nat_len[Int(ny.a)]):
+                return False
+            for i in range(n):
+                if self.nat_limbs[ox + i] != self.nat_limbs[oy + i]:
+                    return False
+            return True
+        var ox = Int(self.str_off[Int(nx.a)])
+        var oy = Int(self.str_off[Int(ny.a)])
+        var n = Int(self.str_len[Int(nx.a)])
+        if n != Int(self.str_len[Int(ny.a)]):
+            return False
+        for i in range(n):
+            if self.str_bytes[ox + i] != self.str_bytes[oy + i]:
+                return False
+        return True
 
     def nat_pool_add(mut self, limbs: List[UInt64]) -> UInt32:
         var k = UInt32(len(self.nat_off))

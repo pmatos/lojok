@@ -1,0 +1,291 @@
+"""Universe levels, ported from the official kernel's `level.cpp`.
+
+Levels are interned in the Store, so two level ids are equal exactly when
+the levels are structurally equal (the official `operator==`). The loader
+interns exported levels as they are. Levels built here use the official
+simplifying constructors `mk_max` and `mk_imax`.
+
+The normalisation order compares parameters by name id instead of by name.
+Normal forms are only ever compared with each other, so any fixed total
+order gives the same equivalences.
+"""
+
+from lojok.store import Store, NONE, L_ZERO, L_SUCC, L_MAX, L_IMAX, L_PARAM
+
+comptime SPtr = Pointer[Store, MutUntrackedOrigin]
+
+
+@fieldwise_init
+struct Offset(TrivialRegisterPassable):
+    var base: UInt32
+    var k: Int
+
+
+@always_inline
+def lkind(s: SPtr, l: UInt32) -> UInt8:
+    return s[].l_kind.unsafe_get(Int(l))
+
+
+@always_inline
+def la(s: SPtr, l: UInt32) -> UInt32:
+    return s[].l_a.unsafe_get(Int(l))
+
+
+@always_inline
+def lb(s: SPtr, l: UInt32) -> UInt32:
+    return s[].l_b.unsafe_get(Int(l))
+
+
+@always_inline
+def has_param(s: SPtr, l: UInt32) -> Bool:
+    return s[].l_has_param.unsafe_get(Int(l))
+
+
+def mk_succ(s: SPtr, l: UInt32) -> UInt32:
+    return s[].level(L_SUCC, l, NONE)
+
+
+def mk_succ_n(s: SPtr, l: UInt32, k: Int) -> UInt32:
+    var r = l
+    for _ in range(k):
+        r = mk_succ(s, r)
+    return r
+
+
+def mk_param(s: SPtr, name: UInt32) -> UInt32:
+    return s[].level(L_PARAM, name, NONE)
+
+
+def is_explicit(s: SPtr, l: UInt32) -> Bool:
+    var x = l
+    while lkind(s, x) == L_SUCC:
+        x = la(s, x)
+    return lkind(s, x) == L_ZERO
+
+
+def to_offset(s: SPtr, l: UInt32) -> Offset:
+    var x = l
+    var k = 0
+    while lkind(s, x) == L_SUCC:
+        x = la(s, x)
+        k += 1
+    return Offset(x, k)
+
+
+def mk_max(s: SPtr, l1: UInt32, l2: UInt32) -> UInt32:
+    if is_explicit(s, l1) and is_explicit(s, l2):
+        return l1 if to_offset(s, l1).k >= to_offset(s, l2).k else l2
+    if l1 == l2:
+        return l1
+    if l1 == 0:
+        return l2
+    if l2 == 0:
+        return l1
+    if lkind(s, l2) == L_MAX and (la(s, l2) == l1 or lb(s, l2) == l1):
+        return l2
+    if lkind(s, l1) == L_MAX and (la(s, l1) == l2 or lb(s, l1) == l2):
+        return l1
+    var p1 = to_offset(s, l1)
+    var p2 = to_offset(s, l2)
+    if p1.base == p2.base:
+        return l1 if p1.k > p2.k else l2
+    return s[].level(L_MAX, l1, l2)
+
+
+def is_one(s: SPtr, l: UInt32) -> Bool:
+    return lkind(s, l) == L_SUCC and la(s, l) == 0
+
+
+def mk_imax(s: SPtr, l1: UInt32, l2: UInt32) -> UInt32:
+    if is_not_zero(s, l2):
+        return mk_max(s, l1, l2)
+    if l2 == 0:
+        return l2
+    if l1 == 0 or is_one(s, l1):
+        return l2
+    if l1 == l2:
+        return l1
+    return s[].level(L_IMAX, l1, l2)
+
+
+def is_not_zero(s: SPtr, l: UInt32) -> Bool:
+    var k = lkind(s, l)
+    if k == L_SUCC:
+        return True
+    if k == L_MAX:
+        return is_not_zero(s, la(s, l)) or is_not_zero(s, lb(s, l))
+    if k == L_IMAX:
+        return is_not_zero(s, lb(s, l))
+    return False
+
+
+def normalizes_to_zero(s: SPtr, l: UInt32) -> Bool:
+    var k = lkind(s, l)
+    if k == L_ZERO:
+        return True
+    if k == L_MAX:
+        return normalizes_to_zero(s, la(s, l)) and normalizes_to_zero(s, lb(s, l))
+    if k == L_IMAX:
+        return normalizes_to_zero(s, lb(s, l))
+    return False
+
+
+def _norm_lt(s: SPtr, a: UInt32, b: UInt32) -> Bool:
+    if a == b:
+        return False
+    var p1 = to_offset(s, a)
+    var p2 = to_offset(s, b)
+    var l1 = p1.base
+    var l2 = p2.base
+    if l1 != l2:
+        var k1 = lkind(s, l1)
+        var k2 = lkind(s, l2)
+        if k1 != k2:
+            return k1 < k2
+        if k1 == L_PARAM:
+            return la(s, l1) < la(s, l2)
+        if la(s, l1) != la(s, l2):
+            return _norm_lt(s, la(s, l1), la(s, l2))
+        return _norm_lt(s, lb(s, l1), lb(s, l2))
+    return p1.k < p2.k
+
+
+def _push_max_args(s: SPtr, l: UInt32, mut out: List[UInt32]):
+    if lkind(s, l) == L_MAX:
+        _push_max_args(s, la(s, l), out)
+        _push_max_args(s, lb(s, l), out)
+    else:
+        out.append(l)
+
+
+def _mk_max_list(s: SPtr, args: List[UInt32]) -> UInt32:
+    var n = len(args)
+    if n == 1:
+        return args[0]
+    var r = mk_max(s, args[n - 2], args[n - 1])
+    var i = n - 2
+    while i > 0:
+        i -= 1
+        r = mk_max(s, args[i], r)
+    return r
+
+
+def normalize(s: SPtr, l: UInt32) -> UInt32:
+    var p = to_offset(s, l)
+    var r = p.base
+    var k = lkind(s, r)
+    if k == L_ZERO or k == L_PARAM:
+        return l
+    if k == L_IMAX:
+        var l1 = normalize(s, la(s, r))
+        var l2 = normalize(s, lb(s, r))
+        return mk_succ_n(s, mk_imax(s, l1, l2), p.k)
+    var todo = List[UInt32]()
+    var args = List[UInt32]()
+    _push_max_args(s, r, todo)
+    for i in range(len(todo)):
+        _push_max_args(s, normalize(s, todo[i]), args)
+    # insertion sort: argument lists are short
+    for i in range(1, len(args)):
+        var x = args[i]
+        var j = i
+        while j > 0 and _norm_lt(s, x, args[j - 1]):
+            args[j] = args[j - 1]
+            j -= 1
+        args[j] = x
+    var rargs = List[UInt32]()
+    var i = 0
+    if is_explicit(s, args[i]):
+        while i + 1 < len(args) and is_explicit(s, args[i + 1]):
+            i += 1
+        var kk = to_offset(s, args[i]).k
+        var j = i + 1
+        while j < len(args):
+            if to_offset(s, args[j]).k >= kk:
+                break
+            j += 1
+        if j < len(args):
+            i += 1
+    rargs.append(args[i])
+    var p_prev = to_offset(s, args[i])
+    i += 1
+    while i < len(args):
+        var p_curr = to_offset(s, args[i])
+        if p_prev.base == p_curr.base:
+            if p_prev.k < p_curr.k:
+                p_prev = p_curr
+                rargs[len(rargs) - 1] = args[i]
+        else:
+            p_prev = p_curr
+            rargs.append(args[i])
+        i += 1
+    for q in range(len(rargs)):
+        rargs[q] = mk_succ_n(s, rargs[q], p.k)
+    return _mk_max_list(s, rargs)
+
+
+def is_equivalent(s: SPtr, a: UInt32, b: UInt32) -> Bool:
+    return a == b or normalize(s, a) == normalize(s, b)
+
+
+def _is_geq_core(s: SPtr, l1: UInt32, l2: UInt32) -> Bool:
+    if l1 == l2 or l2 == 0:
+        return True
+    if lkind(s, l2) == L_MAX:
+        return is_geq(s, l1, la(s, l2)) and is_geq(s, l1, lb(s, l2))
+    if lkind(s, l1) == L_MAX and (is_geq(s, la(s, l1), l2) or is_geq(s, lb(s, l1), l2)):
+        return True
+    if lkind(s, l2) == L_IMAX:
+        return is_geq(s, l1, la(s, l2)) and is_geq(s, l1, lb(s, l2))
+    if lkind(s, l1) == L_IMAX:
+        return is_geq(s, lb(s, l1), l2)
+    var p1 = to_offset(s, l1)
+    var p2 = to_offset(s, l2)
+    if p1.base == p2.base or p2.base == 0:
+        return p1.k >= p2.k
+    if p1.k == p2.k and p1.k > 0:
+        return is_geq(s, p1.base, p2.base)
+    return False
+
+
+def is_geq(s: SPtr, l1: UInt32, l2: UInt32) -> Bool:
+    return _is_geq_core(s, normalize(s, l1), normalize(s, l2))
+
+
+def instantiate(s: SPtr, l: UInt32, ps: List[UInt32], ls: List[UInt32]) -> UInt32:
+    """Replace level parameters (name ids in `ps`) by the levels in `ls`."""
+    if not has_param(s, l):
+        return l
+    var k = lkind(s, l)
+    if k == L_PARAM:
+        var n = la(s, l)
+        for i in range(min(len(ps), len(ls))):
+            if ps[i] == n:
+                return ls[i]
+        return l
+    if k == L_SUCC:
+        var a = instantiate(s, la(s, l), ps, ls)
+        return l if a == la(s, l) else mk_succ(s, a)
+    var a = instantiate(s, la(s, l), ps, ls)
+    var b = instantiate(s, lb(s, l), ps, ls)
+    if a == la(s, l) and b == lb(s, l):
+        return l
+    if k == L_MAX:
+        return mk_max(s, a, b)
+    return mk_imax(s, a, b)
+
+
+def has_undef_param(s: SPtr, l: UInt32, ps: List[UInt32]) -> Bool:
+    """Whether `l` mentions a parameter whose name is not in `ps`."""
+    if not has_param(s, l):
+        return False
+    var k = lkind(s, l)
+    if k == L_PARAM:
+        var n = la(s, l)
+        for i in range(len(ps)):
+            if ps[i] == n:
+                return False
+        return True
+    if k == L_SUCC:
+        return has_undef_param(s, la(s, l), ps)
+    return has_undef_param(s, la(s, l), ps) or has_undef_param(s, lb(s, l), ps)

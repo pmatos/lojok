@@ -7,7 +7,10 @@
 The expected outcome of FILE.ndjson comes from a sibling FILE.yaml
 (`outcome: accept|reject|either`) if present, otherwise from a `good/` or
 `bad/` path component. Exit codes follow the arena: 0 accept, 1 reject,
-2 decline, anything else error. A decline is never counted as wrong.
+2 decline, anything else error. A decline is never counted as wrong,
+except for the tests listed in tests/must_decide.txt (one path per line,
+relative to the repository): those must get the expected verdict, and a
+decline there counts as UNDECIDED. That list grows with each milestone.
 The checker runs with MODULAR_THREAD_BUSY_WAIT_US=0, as in the arena entry.
 Peak RSS is recorded; the arena runner has 16 GB of RAM.
 Exits 1 if any verdict is wrong or any run errored.
@@ -95,6 +98,13 @@ def main():
     ap.add_argument("dirs", nargs="*", default=[ROOT / "tests"],
                     help="test files or directories")
     a = ap.parse_args()
+    must = set()
+    must_file = ROOT / "tests" / "must_decide.txt"
+    if must_file.exists():
+        for line in must_file.read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if line:
+                must.add(line)
 
     files = []
     for d in map(pathlib.Path, a.dirs):
@@ -111,13 +121,16 @@ def main():
             f = futs[fut]
             status, wall, instr, rss, msg = fut.result()
             v = verdict(expected(f), status)
+            rel = str(f.resolve().relative_to(ROOT) if f.resolve().is_relative_to(ROOT) else f)
+            if rel in must and v != "correct" and v != "WRONG":
+                v = "UNDECIDED"
             counts[v] = counts.get(v, 0) + 1
             rows.append((str(f.relative_to(ROOT) if f.is_relative_to(ROOT) else f),
                          expected(f), status, v, wall, instr, rss, msg))
 
     rows.sort()
     for name, exp, status, v, wall, instr, rss, msg in rows:
-        if a.verbose or v in ("WRONG", "error", "timeout", "unknown"):
+        if a.verbose or v in ("WRONG", "UNDECIDED", "error", "timeout", "unknown"):
             extra_info = f" {instr / 1e6:.1f}M instr" if instr else ""
             extra_info += f" {rss / 2**20:.0f}MiB" if rss else ""
             print(f"{v:8} {name}  expected={exp} got={status} "
@@ -129,7 +142,7 @@ def main():
           ", ".join(f"{k} {n}" for k, n in sorted(counts.items())))
     if a.perf:
         print(f"total instructions: {total_instr / 1e9:.3f}G")
-    bad = counts.get("WRONG", 0) + counts.get("error", 0) + counts.get("timeout", 0)
+    bad = sum(counts.get(k, 0) for k in ("WRONG", "UNDECIDED", "error", "timeout"))
     sys.exit(1 if bad else 0)
 
 
