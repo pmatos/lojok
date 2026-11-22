@@ -153,10 +153,16 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M3: Inductives and the rest of the theory
 
-- Inductive families, mutual and nested inductives, positivity, universe constraints, recursor generation and comparison with the exported recursor, iota, K-like reduction.
-- Quotients, projections, structure eta, unit-like eta, proof irrelevance.
-- Nat and String literal extensions with every official Nat operation in bignum arithmetic.
-- Exit: all of `tutorial/`, `bugs/` and `other/` pass.
+**Status:** done on 2026-11-22. Details are in [docs/m3-inductive.md](docs/m3-inductive.md).
+
+- [x] Inductive families, mutual and nested inductives, positivity, universe constraints, recursor generation and checking, ported from the official `inductive.cpp`. Generated constructors and recursors are compared with the exported ones as replay does, and unmatched records fail like replay's postponed checks.
+- [x] The computed `numIndices`, `isRec`, `isReflexive` and `numNested` replace the exported values, so the `meta_*` fixtures now accept.
+- [x] Quotients: `add_quot`, the `Eq` check and LeanChecker's post-check.
+- [x] Iota, K-like reduction, structure eta on the major premise, quotient reduction.
+- [x] Nat and String literal extensions, with every official Nat operation and the official size limits. D3 settled: libgmp for multi-limb operations, which are under 0.5% of Nat operations.
+- [x] The loader keeps the `let` nondep flag, which replay compares.
+- [x] Mutation fixtures in `tests/inductive/`; no disagreement with the official checker on the small tests, the fixtures and the 31 corner cases.
+- Exit: all of `tutorial/`, `bugs/` and `other/` pass. All 181 get the official verdict, and `tests/must_decide.txt` keeps it that way.
 
 ### M4: Parity
 
@@ -212,6 +218,6 @@ D3, D4 and D5 are settled by measurement, not by preference (decided 2026-11-21)
 | D0 | What does "fastest" mean: arena rank (mathlib instructions, where threads cannot help), wall time (where threads help), or both? | **Decided 2026-11-21: both.** Instructions decide the rank. Wall time is what users feel and where threads and Mojo help. Report both for every measurement. |
 | D1 | Must `either` tests match official-nightly, or is any verdict fine? | **Decided 2026-11-21: match nightly**, pinned to one nightly tag (now `nightly-2026-11-14`) and re-checked whenever the arena bumps it. No other fast kernel does this. |
 | D2 | Reduction engine: official substitution algorithm, NbE, or both? | Both. Build the reference engine first (M2–M4) for parity and as a test oracle. Then build the NbE engine (M7) and switch to it one feature at a time, with differential testing. All three instruction leaders use NbE. pestka, which substitutes, needs about 3× gruszka's instructions, though the two also differ in language and caching. |
-| D3 | Bignum: own implementation or libgmp through FFI? | Settle by measurement in M3, using the D0 criterion, on real Nat-heavy declarations. M0 showed libgmp links and works in the arena shell, so both options are open. |
+| D3 | Bignum: own implementation or libgmp through FFI? | **Decided in M3: libgmp for multi-limb multiplication, division, modulo, gcd and powers; Mojo for single-limb values, addition, subtraction, comparison, bitwise operations and shifts.** On init, 699 of 163,291 Nat operations have a multi-limb operand, so the choice cannot move the instruction count. |
 | D4 | Default thread count for the arena entry | Settle by measurement in M6, using the D0 criterion. Start at 4, like the other leaders. |
 | D5 | Pre-pack the input into a binary form (as gruszka does with Susz) or load NDJSON directly? | **Decided in M1: load directly.** A packed form would be produced from the same NDJSON inside the measured run, so it can only add work. Direct loading costs 39.4 G instructions on mathlib. |
