@@ -123,12 +123,12 @@ def main():
                     a = o["app"]
                     eh.set(i, fold(mix(mix(mix(0xB0, 3), eh[a["fn"]]), eh[a["arg"]])))
                     f, x = a["fn"], a["arg"]
-                    info(i, max(lb[f], lb[x]), fl[f] | fl[x], f, x)
+                    info(i, max(lb[f], lb[x]), (fl[f] | fl[x]) & 3, f, x)
                 elif "lam" in o or "forallE" in o:
                     k, b = (4, o["lam"]) if "lam" in o else (5, o["forallE"])
                     eh.set(i, fold(mix(mix(mix(0xB0, k), eh[b["type"]]), eh[b["body"]])))
                     t, y = b["type"], b["body"]
-                    info(i, max(lb[t], max(lb[y] - 1, 0)), fl[t] | fl[y], t, y)
+                    info(i, max(lb[t], max(lb[y] - 1, 0)), (fl[t] | fl[y]) & 3, t, y)
                 elif "const" in o:
                     c = o["const"]
                     h = mix(mix(0xB0, 2), nh[c["name"]])
@@ -143,14 +143,19 @@ def main():
                 elif "letE" in o:
                     l = o["letE"]
                     h = mix(mix(0xB0, 6), eh[l["type"]])
-                    eh.set(i, fold(mix(mix(h, eh[l["value"]]), eh[l["body"]])))
+                    h = mix(mix(h, eh[l["value"]]), eh[l["body"]])
+                    # nondep is the let's own flag (4) and is not inherited
+                    nd = 4 if l["nondep"] else 0
+                    if nd:
+                        h = mix(h, 1)
+                    eh.set(i, fold(h))
                     t, v, y = l["type"], l["value"], l["body"]
-                    info(i, max(lb[t], lb[v], max(lb[y] - 1, 0)), fl[t] | fl[v] | fl[y], t, v, y)
+                    info(i, max(lb[t], lb[v], max(lb[y] - 1, 0)), ((fl[t] | fl[v] | fl[y]) & 3) | nd, t, v, y)
                 elif "proj" in o:
                     p = o["proj"]
                     h = mix(mix(0xB0, 9), nh[p["typeName"]])
                     eh.set(i, fold(mix(mix(h, p["idx"]), eh[p["struct"]])))
-                    info(i, lb[p["struct"]], fl[p["struct"]], p["struct"])
+                    info(i, lb[p["struct"]], fl[p["struct"]] & 3, p["struct"])
                 elif "natVal" in o:
                     limbs = nat_limbs(o["natVal"])
                     h = mix(mix(0xB0, 7), len(limbs))

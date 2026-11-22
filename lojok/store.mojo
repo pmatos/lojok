@@ -54,6 +54,11 @@ finish() replaces it with a copy of node `a`."""
 
 comptime F_LPARAM: UInt32 = 1
 comptime F_FVAR: UInt32 = 2
+comptime F_NONDEP: UInt32 = 4
+"""Set on a `let` node whose `nondep` field is true. Unlike the other
+flags it describes the node itself and does not propagate to parents."""
+comptime F_INHERITED: UInt32 = F_LPARAM | F_FVAR
+comptime NONDEP_INFO: UInt32 = F_NONDEP << 4
 
 comptime MAX_LBR = (1 << 20) - 1
 comptime _KIND_BITS = 4
@@ -514,7 +519,7 @@ struct Store(Movable):
             var lb = xb.info & HI
             if k != E_APP:
                 lb = lb - (1 << _LBR_SHIFT) if lb != 0 else UInt32(0)
-            var info = k | ((xa.info | xb.info) & 0x7F0) | max(la, lb)
+            var info = k | ((xa.info | xb.info) & (F_INHERITED << _FLAG_SHIFT)) | max(la, lb)
             comptime H_APP = mix(0xB0, UInt64(E_APP))
             comptime H_LAM = mix(0xB0, UInt64(E_LAM))
             comptime H_PI = mix(0xB0, UInt64(E_PI))
@@ -541,11 +546,11 @@ struct Store(Movable):
         var lbr = UInt32(0)
         if k == E_APP:
             h = mix(mix(h, UInt64(self.hash(n.a))), UInt64(self.hash(n.b)))
-            flags = self.flags(n.a) | self.flags(n.b)
+            flags = (self.flags(n.a) & F_INHERITED) | (self.flags(n.b) & F_INHERITED)
             lbr = max(self.lbr(n.a), self.lbr(n.b))
         elif k == E_LAM or k == E_PI:
             h = mix(mix(h, UInt64(self.hash(n.a))), UInt64(self.hash(n.b)))
-            flags = self.flags(n.a) | self.flags(n.b)
+            flags = (self.flags(n.a) & F_INHERITED) | (self.flags(n.b) & F_INHERITED)
             lbr = max(self.lbr(n.a), self._under(n.b))
         elif k == E_BVAR:
             h = mix(h, UInt64(n.a))
@@ -564,12 +569,15 @@ struct Store(Movable):
         elif k == E_LET:
             h = mix(h, UInt64(self.hash(n.a)))
             h = mix(mix(h, UInt64(self.hash(n.b))), UInt64(self.hash(n.c)))
-            flags = self.flags(n.a) | self.flags(n.b) | self.flags(n.c)
+            flags = (self.flags(n.a) & F_INHERITED) | (self.flags(n.b) & F_INHERITED) | (self.flags(n.c) & F_INHERITED)
             lbr = max(max(self.lbr(n.a), self.lbr(n.b)), self._under(n.c))
+            if (n.info & NONDEP_INFO) != 0:
+                flags |= F_NONDEP
+                h = mix(h, 1)
         elif k == E_PROJ:
             h = mix(h, UInt64(self.n_hash.unsafe_get(Int(n.b))))
             h = mix(mix(h, UInt64(n.c)), UInt64(self.hash(n.a)))
-            flags = self.flags(n.a)
+            flags = (self.flags(n.a) & F_INHERITED)
             lbr = self.lbr(n.a)
         elif k == E_NAT:
             if n.b == 0:

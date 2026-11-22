@@ -82,6 +82,9 @@ struct Env(Movable):
     var block_ok: List[Bool]
     """Set for an inductive block once lojok has checked it. Its inductive
     records then hold the metadata the official kernel computes."""
+    var verified: List[Bool]
+    """Set for a constructor, recursor or quotient record once it has been
+    found equal to the constant the kernel generates."""
 
     def __init__(out self):
         self.decls = List[Decl]()
@@ -90,6 +93,7 @@ struct Env(Movable):
         self.by_name = List[UInt32]()
         self.num_blocks = 0
         self.block_ok = List[Bool]()
+        self.verified = List[Bool]()
 
     def add(mut self, var d: Decl) raises -> UInt32:
         """Append a declaration. Raises if its name is already declared."""

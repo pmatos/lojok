@@ -13,7 +13,7 @@ from std.collections import Dict, Set
 from lojok.level import SPtr
 from lojok.level import instantiate as level_instantiate
 from lojok.store import (
-    NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR,
+    NONE, NONDEP_INFO, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR,
     E_PROJ, E_FVAR, F_LPARAM, F_FVAR,
 )
 
@@ -56,8 +56,12 @@ def mk_binder(s: SPtr, k: UInt32, ty: UInt32, body: UInt32) raises -> UInt32:
     return s[].add_node(k, ty, body, 0)
 
 
-def mk_let(s: SPtr, ty: UInt32, val: UInt32, body: UInt32) raises -> UInt32:
-    return s[].add_node(E_LET, ty, val, body)
+def mk_let(s: SPtr, ty: UInt32, val: UInt32, body: UInt32, nondep: Bool = False) raises -> UInt32:
+    return s[].add_node(E_LET | (NONDEP_INFO if nondep else 0), ty, val, body)
+
+
+def let_nondep(s: SPtr, e: UInt32) -> Bool:
+    return (s[].node(e).info & NONDEP_INFO) != 0
 
 
 def mk_sort(s: SPtr, l: UInt32) raises -> UInt32:
@@ -153,7 +157,10 @@ def _rebuild(s: SPtr, e: UInt32, a: UInt32, b: UInt32, c: UInt32) raises -> UInt
     var x = s[].node(e)
     if x.a == a and x.b == b and x.c == c:
         return e
-    return s[].add_node(x.info & 0xF, a, b, c)
+    var k = x.info & 0xF
+    if k == E_LET:
+        k |= x.info & NONDEP_INFO
+    return s[].add_node(k, a, b, c)
 
 
 struct Subst:
@@ -481,7 +488,10 @@ def _eq(s: SPtr, a: UInt32, b: UInt32, mut memo: Set[UInt64]) raises -> Bool:
     if k == E_APP or k == E_LAM or k == E_PI:
         r = _eq(s, xa.a, xb.a, memo) and _eq(s, xa.b, xb.b, memo)
     elif k == E_LET:
-        r = _eq(s, xa.a, xb.a, memo) and _eq(s, xa.b, xb.b, memo) and _eq(s, xa.c, xb.c, memo)
+        r = (
+            (xa.info & NONDEP_INFO) == (xb.info & NONDEP_INFO)
+            and _eq(s, xa.a, xb.a, memo) and _eq(s, xa.b, xb.b, memo) and _eq(s, xa.c, xb.c, memo)
+        )
     elif k == E_PROJ:
         r = xa.b == xb.b and xa.c == xb.c and _eq(s, xa.a, xb.a, memo)
     else:

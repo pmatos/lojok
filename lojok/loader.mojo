@@ -28,7 +28,7 @@ comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.store import (
     Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
-    E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_PROJ, E_COPY, MAX_LBR,
+    E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
 )
 
 comptime _NL = UInt8(10)
@@ -627,12 +627,12 @@ struct Parser[PAR: Bool](Movable):
         var b = self._expr(body)
         _ = self._put(id, kind, t, b, 0)
 
-    def _on_let(mut self, id: UInt64, name: UInt64, ty: UInt64, val: UInt64, body: UInt64) raises:
+    def _on_let(mut self, id: UInt64, name: UInt64, ty: UInt64, val: UInt64, body: UInt64, nondep: Bool) raises:
         _ = self._name(name)
         var t = self._expr(ty)
         var v = self._expr(val)
         var b = self._expr(body)
-        _ = self._put(id, E_LET, t, v, b)
+        _ = self._put(id, E_LET | (NONDEP_INFO if nondep else 0), t, v, b)
 
     def _on_proj(mut self, id: UInt64, type_name: UInt64, idx: UInt64, s: UInt64) raises:
         var tn = self._name(type_name)
@@ -982,15 +982,17 @@ struct Parser[PAR: Bool](Movable):
                     var n = _uint(p, r, end, self.size)
                     r = _lit[',"nondep":'](p, n.pos, end, self.size)
                     var r2 = _lit["false"](p, r, end, self.size)
+                    var nondep = False
                     if r2 < 0:
                         r2 = _lit["true"](p, r, end, self.size)
+                        nondep = True
                     r = _lit[',"type":'](p, r2, end, self.size)
                     var t = _uint(p, r, end, self.size)
                     r = _lit[',"value":'](p, t.pos, end, self.size)
                     var v = _uint(p, r, end, self.size)
                     if v.pos < 0 or self._not_eol(_lit["}}"](p, v.pos, end, self.size)):
                         return False
-                    self._on_let(i.value, n.value, t.value, v.value, b.value)
+                    self._on_let(i.value, n.value, t.value, v.value, b.value, nondep)
                     return True
                 r = _lit[',"proj":{"idx":'](p, i.pos, end, self.size)
                 if r >= 0:
@@ -1339,8 +1341,10 @@ struct Parser[PAR: Bool](Movable):
         v = self.doc.field(0, "letE")
         if v >= 0:
             var o = self._obj(v)
-            _ = self._req_bool(o, "nondep")
-            return self._on_let(id, self._req_u(o, "name"), self._req_u(o, "type"), self._req_u(o, "value"), self._req_u(o, "body"))
+            var nondep = self._req_bool(o, "nondep")
+            return self._on_let(
+                id, self._req_u(o, "name"), self._req_u(o, "type"), self._req_u(o, "value"), self._req_u(o, "body"), nondep
+            )
         v = self.doc.field(0, "proj")
         if v >= 0:
             var o = self._obj(v)

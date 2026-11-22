@@ -81,6 +81,13 @@ struct TypeChecker(Movable):
     var tmp_by_name: Dict[UInt32, Int]
     var quot_init: Bool
     """Set once the `Quot` declaration has been checked."""
+    var order_clashes: Int
+    """Clashes between a temporary `_nested` name and a declaration. The
+    official kernel fails on one only if replay added that declaration
+    first, so the verdict can be reject or what lojok finds otherwise."""
+    var missing_generated: Set[UInt32]
+    """Constants the official kernel generated for a checked block that the
+    export does not contain. A reference to one is undecidable here."""
     var quot_index: UInt32
     var unknown: Bool
     var reason: String
@@ -123,6 +130,12 @@ struct TypeChecker(Movable):
     var n_quot_lift: UInt32
     var n_quot_ind: UInt32
     var n_eq: UInt32
+    var n_nested: UInt32
+    var n_inhabited_dummy: UInt32
+    var n_out_param: UInt32
+    var n_semi_out_param: UInt32
+    var n_opt_param: UInt32
+    var n_auto_param: UInt32
     var ll_zero: UInt32
 
     def __init__(out self, s: SPtr, env: EPtr, verify: Bool) raises:
@@ -133,6 +146,8 @@ struct TypeChecker(Movable):
         self.tmp = List[Decl]()
         self.tmp_by_name = Dict[UInt32, Int]()
         self.quot_init = False
+        self.missing_generated = Set[UInt32]()
+        self.order_clashes = 0
         self.unknown = False
         self.reason = String()
         self.read_unverified = False
@@ -176,6 +191,12 @@ struct TypeChecker(Movable):
         self.n_quot_lift = intern_name(s, "Quot.lift")
         self.n_quot_ind = intern_name(s, "Quot.ind")
         self.n_eq = intern_name(s, "Eq")
+        self.n_nested = intern_name(s, "_nested")
+        self.n_inhabited_dummy = intern_name(s, "_inhabitedExprDummy")
+        self.n_out_param = intern_name(s, "outParam")
+        self.n_semi_out_param = intern_name(s, "semiOutParam")
+        self.n_opt_param = intern_name(s, "optParam")
+        self.n_auto_param = intern_name(s, "autoParam")
         var zero = List[UInt32]()
         zero.append(0)
         self.ll_zero = s[].level_list(zero)
@@ -197,6 +218,12 @@ struct TypeChecker(Movable):
         self.fv_val.clear()
         self.eager = False
         self.clear_caches()
+
+    def end_block(mut self):
+        """Drop the generated constants: they live in scratch memory."""
+        self.tmp.clear()
+        self.tmp_by_name = Dict[UInt32, Int]()
+        self.cur_block = NONE
 
     def clear_caches(mut self):
         """A new official type checker: the inductive check makes one per
@@ -232,11 +259,11 @@ struct TypeChecker(Movable):
             if t:
                 return TMP_BIT + UInt32(t.value())
         var i = self.env[].lookup(name)
-        if i == NONE:
+        if i == NONE or self.env[].decls[Int(i)].safety != SAFE:
+            if name in self.missing_generated:
+                self.unsupported("reference to a generated constant the export lacks")
             return NONE
         var d = self.env[].decls[Int(i)]
-        if d.safety != SAFE:
-            return NONE
         if i == self.cur or (self.cur_block != NONE and d.block == self.cur_block):
             return NONE
         if d.kind == D_QUOT and d.quot_kind != QUOT_TYPE and not self.quot_init:
@@ -479,7 +506,6 @@ struct TypeChecker(Movable):
                 if not ok:
                     raise Error("kernel: application type mismatch")
             elif not self.is_def_eq(a_type, d_type):
-                print("DBG app mismatch\n  arg  ", show(self.s, self.s[].b(e), 12), "\n  atype", show(self.s, a_type, 12), "\n  dtype", show(self.s, d_type, 12))
                 raise Error("kernel: application type mismatch")
             return instantiate1(self.s, self.s[].b(f_type), self.s[].b(e))
         var args = List[UInt32]()
