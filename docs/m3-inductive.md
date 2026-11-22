@@ -66,6 +66,16 @@ Two cases need care:
   generated recursor even when the export omits it, and the same holds
   for a record that is marked unsafe. lojok has no record to use, so the
   block's outcome is unknown, and so is any later reference to the name.
+- **Records of other blocks.** A generated name that matches a
+  constructor or recursor record of another block is taken only if some
+  block generates it, which lojok knows only for earlier checked blocks.
+  Otherwise the outcome is unknown.
+- **The three quotient names.** LeanChecker removes the records named
+  `Quot.mk`, `Quot.lift` and `Quot.ind` whatever their kind or safety, and
+  its post-check requires each to equal the kernel's constant. lojok keys
+  this on the name too: such a record is never checked by itself, the
+  name is absent until `Quot` is checked, and an unmatched record is a
+  rejection. The `tests/inductive/quot_name_*` fixtures cover it.
 - **Temporary names.** Nested elimination creates auxiliary types named
   `_nested.I_n`, which leave the environment once the block is added. If
   one of their names clashes with an exported declaration, the official
@@ -158,6 +168,8 @@ Lowering this is M5 work.
 
 ## Known gaps
 
-- Six perf tests crash with a stack overflow (`proj-applied-struct*`,
-  `unfold-before-literal*`). The official kernel avoids the deep
-  evaluation that lojok does on them. They are M4 work.
+- Six perf tests that declined in M2 now crash with SIGSEGV
+  (`proj-applied-struct*`, `unfold-before-literal*`), after 15 to 35 s
+  and about 1.2 GB. The cause is not diagnosed yet; deep recursion is the
+  first suspect. A crash is an error, not a decline, so this is the first
+  M4 item.

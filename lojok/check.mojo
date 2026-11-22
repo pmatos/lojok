@@ -254,12 +254,13 @@ def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: Strin
         if only.byte_length() > 0 and s[].name_to_string(d.name) != only:
             i = next
             continue
-        if not is_block and d.safety != SAFE:
-            res.skipped += 1
+        if _is_quot_part(tc, d):
+            # LeanChecker removes these names from replay; the quotient
+            # post-check compares them when `Quot` is checked
             i = next
             continue
-        if d.kind == D_QUOT and _is_quot_part(tc, d):
-            # compared when `Quot` itself is checked
+        if not is_block and d.safety != SAFE:
+            res.skipped += 1
             i = next
             continue
         if trace:
@@ -336,15 +337,21 @@ def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: Strin
         # replay's postponed checks and the quotient post-check
         for j in range(n):
             var d = env[].decls[j]
-            var generated = d.kind == D_CTOR or d.kind == D_REC or (d.kind == D_QUOT and _is_quot_part(tc, d))
-            if not generated or d.safety != SAFE or env[].verified[j]:
+            var quot_part = _is_quot_part(tc, d)
+            if env[].verified[j]:
                 continue
-            # a record of a block whose generated constants are all known
-            # is an orphan even if the block's outcome is unknown
-            var st = quot_status if d.kind == D_QUOT else Int(block_status[Int(d.block)])
-            var complete = d.kind != D_QUOT and env[].block_ok[Int(d.block)]
-            if st == UNKNOWN and not complete:
-                continue
+            if quot_part:
+                # whatever its kind or safety, it must equal the kernel's
+                if quot_status == UNKNOWN:
+                    continue
+            else:
+                if (d.kind != D_CTOR and d.kind != D_REC) or d.safety != SAFE:
+                    continue
+                # a record of a block whose generated constants are all
+                # known is an orphan even if the block's outcome is unknown
+                var st = Int(block_status[Int(d.block)])
+                if st == UNKNOWN and not env[].block_ok[Int(d.block)]:
+                    continue
             res.verdict = 1
             res.message = "'" + s[].name_to_string(d.name) + "': no such constant was generated"
             res.forward_refs = tc.forward_refs

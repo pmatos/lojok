@@ -191,6 +191,10 @@ def check_name(mut tc: TypeChecker, n: UInt32) raises:
                 # declaration first: reject, or carry on as if it did not.
                 tc.order_clashes += 1
                 return
+            if (d.kind == D_CTOR or d.kind == D_REC) and not tc.env[].verified[Int(i)]:
+                # replay never adds such a record itself; the name is taken
+                # only if another block generates it
+                tc.unsupported("a generated name matches a record of another block")
             raise _kerr("already declared '" + tc.s[].name_to_string(n) + "'")
 
 

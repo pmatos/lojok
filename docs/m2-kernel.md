@@ -60,9 +60,9 @@ Two rules keep that condition true:
   constructors and recursors it generates with the export. It never
   compares an inductive's `numIndices` or `isRec`, yet projections and the
   structure test used by struct eta and unit-like eta read them. A failure
-  in a check that read either field ends unknown. The `tests/loader/meta_*`
-  fixtures flip these fields in valid tests: the oracle still accepts them,
-  and lojok declines. M3 computes these fields itself and lifts the rule.
+  in a check that read either field of a block lojok has not checked ends
+  unknown. Since M3, a checked block's records hold the computed values,
+  so the rule only matters when a block's own check was unknown.
 - **Only kernel errors fail.** A declaration fails only on an error that
   the official kernel throws (messages prefixed `kernel:` in the code).
   Any other error is resource exhaustion or a bug in lojok, and exits 3.
@@ -73,15 +73,10 @@ reject, so finishing its check would only cost time. On `init`, finishing
 them ran out of term memory on `ListSlice.toList_mkSlice_rci`, which keeps
 unfolding without recursor reduction.
 
-Not ported yet, so these reach `unsupported`:
-
-- recursor and quotient reduction (any application headed by a recursor or
-  `Quot.lift`/`Quot.ind` that `whnf_core` tries to reduce);
-- the Nat literal extension (`Nat.succ` and the binary operations in
-  `reduce_nat`, and `is_nat_succ` on literals of 2^32 or more);
-- the String literal extension (projections of string literals and
-  `String.ofList` expansion);
-- inductive types, constructors, recursors and quotients as declarations.
+In M2, recursor and quotient reduction, the Nat and String literal
+extensions and inductive declarations were not ported yet and reached
+`unsupported`. M3 ported all of them; see
+[m3-inductive.md](m3-inductive.md).
 
 Ported in full: levels (`normalize`, `is_equivalent`, `is_geq`, the
 simplifying `mk_max` and `mk_imax`), inference for every expression kind,

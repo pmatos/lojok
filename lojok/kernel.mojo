@@ -208,7 +208,12 @@ struct TypeChecker(Movable):
         var zero = List[UInt32]()
         zero.append(0)
         self.ll_zero = s[].level_list(zero)
+        # only a quotient record named `Quot` adds the quotient
         self.quot_index = env[].lookup(self.n_quot)
+        if self.quot_index != NONE:
+            var q = env[].decls[Int(self.quot_index)]
+            if q.kind != D_QUOT or q.quot_kind != QUOT_TYPE:
+                self.quot_index = NONE
 
     def begin(mut self, cur: UInt32, lps: List[UInt32], block: UInt32 = NONE):
         """Start a declaration. Caches belong to one declaration, as in the
@@ -267,6 +272,17 @@ struct TypeChecker(Movable):
             if t:
                 return TMP_BIT + UInt32(t.value())
         var i = self.env[].lookup(name)
+        if name == self.n_quot_mk or name == self.n_quot_lift or name == self.n_quot_ind:
+            # LeanChecker removes these three names, whatever their records
+            # are; adding `Quot` adds them all and checks them against the
+            # export (check_quot)
+            if self.quot_init:
+                return i
+            if self.quot_index == NONE:
+                return NONE
+            if self.quot_index > self.cur:
+                self.forward_refs += 1
+            self.unsupported("quotient constant used before `Quot` is checked")
         if i == NONE or self.env[].decls[Int(i)].safety != SAFE:
             if name in self.missing_generated:
                 self.unsupported("reference to a generated constant the export lacks")
@@ -274,11 +290,6 @@ struct TypeChecker(Movable):
         var d = self.env[].decls[Int(i)]
         if i == self.cur or (self.cur_block != NONE and d.block == self.cur_block):
             return NONE
-        if d.kind == D_QUOT and d.quot_kind != QUOT_TYPE and not self.quot_init:
-            # LeanChecker removes these three; adding `Quot` adds them all
-            if self.quot_index == NONE:
-                return NONE
-            self.unsupported("quotient constant used before `Quot` is checked")
         if i > self.cur:
             self.forward_refs += 1
             self.unsupported("reference to a later declaration")
