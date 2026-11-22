@@ -1,13 +1,13 @@
 """A textual dump of every declaration, for checking the loader against
 scripts/ref_loader.py. One line per declaration:
 
-    KIND NAME lps=[NAMES] type=HASH [value=HASH] [kind-specific fields]
+    KIND NAME lps=[NAMES] type=HASH [value=HASH] [kind-specific fields] ih=DIGESTS
 
 Hashes are the store's structural hashes in hex.
 """
 
 from lojok.env import Env, D_DEF, D_THM, D_OPAQUE, D_INDUCT, D_CTOR, D_REC, D_QUOT
-from lojok.store import Store, NONE
+from lojok.store import Store, NONE, E_APP, E_LAM, E_PI, E_LET, E_PROJ, mix, fold
 
 def _kind(k: UInt8) -> String:
     if k == 0:
@@ -44,7 +44,26 @@ def _b(v: Bool) -> String:
     return "1" if v else "0"
 
 
+def _info_digests(store: Store) -> List[UInt32]:
+    """A hash per node that also covers the flags and loose bound-variable
+    range of every node below it, so the dump checks the info words too."""
+    var ih = List[UInt32](length=store.num_exprs(), fill=0)
+    for e in range(store.num_exprs()):
+        var x = store.node(UInt32(e))
+        var k = x.info & 0xF
+        var h = mix(UInt64(store.hash(UInt32(e))), UInt64(x.info >> 4))
+        if k == E_APP or k == E_LAM or k == E_PI:
+            h = mix(mix(h, UInt64(ih[Int(x.a)])), UInt64(ih[Int(x.b)]))
+        elif k == E_LET:
+            h = mix(mix(mix(h, UInt64(ih[Int(x.a)])), UInt64(ih[Int(x.b)])), UInt64(ih[Int(x.c)]))
+        elif k == E_PROJ:
+            h = mix(h, UInt64(ih[Int(x.a)]))
+        ih[e] = fold(h)
+    return ih^
+
+
 def dump_decls(store: Store, env: Env):
+    var ih = _info_digests(store)
     for i in range(len(env.decls)):
         var d = env.decls[i]
         var k = d.kind
@@ -77,6 +96,9 @@ def dump_decls(store: Store, env: Env):
                 if r > 0:
                     line += ","
                 line += store.name_to_string(env.rules[o]) + "/" + String(env.rules[o + 1])
-                line += "/" + _hx(store.hash(env.rules[o + 2]))
+                line += "/" + _hx(store.hash(env.rules[o + 2])) + "/" + _hx(ih[Int(env.rules[o + 2])])
             line += "]"
+        line += " ih=" + _hx(ih[Int(d.type)])
+        if d.value != NONE:
+            line += "/" + _hx(ih[Int(d.value)])
         print(line)

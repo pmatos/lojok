@@ -65,6 +65,17 @@ def nat_limbs(s):
 
 def main():
     nh, lh, eh = Tab(), Tab(), Tab()
+    lp = Tab()  # level has a parameter
+    lp.set(0, 0)
+    lb, fl, ih = Tab(), Tab(), Tab()  # loose bvar range, flags, info digest per expression
+
+    def info(i, lbr, flags, *kids):
+        lb.set(i, lbr)
+        fl.set(i, flags)
+        h = mix(eh[i], flags | (lbr << 7))
+        for k in kids:
+            h = mix(h, ih[k])
+        ih.set(i, fold(h))
     names = {0: None}
     nh.set(0, fold(mix(0, 0x4E414D45)))
     lh.set(0, fold(mix(0, 0x4C564C30)))
@@ -94,7 +105,10 @@ def main():
             line += f" safety={safety}"
         if all_:
             line += f" all={names_of(d['all'])}"
-        out.write(line + extra + "\n")
+        line += extra + f" ih={hex(ih[d['type']])}"
+        if "value" in d:
+            line += f"/{hex(ih[d['value']])}"
+        out.write(line + "\n")
 
     def unsafe(d):
         return 1 if d["isUnsafe"] else 0
@@ -108,39 +122,55 @@ def main():
                 if "app" in o:
                     a = o["app"]
                     eh.set(i, fold(mix(mix(mix(0xB0, 3), eh[a["fn"]]), eh[a["arg"]])))
+                    f, x = a["fn"], a["arg"]
+                    info(i, max(lb[f], lb[x]), fl[f] | fl[x], f, x)
                 elif "lam" in o or "forallE" in o:
                     k, b = (4, o["lam"]) if "lam" in o else (5, o["forallE"])
                     eh.set(i, fold(mix(mix(mix(0xB0, k), eh[b["type"]]), eh[b["body"]])))
+                    t, y = b["type"], b["body"]
+                    info(i, max(lb[t], max(lb[y] - 1, 0)), fl[t] | fl[y], t, y)
                 elif "const" in o:
                     c = o["const"]
                     h = mix(mix(0xB0, 2), nh[c["name"]])
                     eh.set(i, fold(mix(h, level_list_hash(lh, c["us"]))))
+                    info(i, 0, 1 if any(lp[u] for u in c["us"]) else 0)
                 elif "bvar" in o:
                     eh.set(i, fold(mix(mix(0xB0, 0), o["bvar"])))
+                    info(i, o["bvar"] + 1, 0)
                 elif "sort" in o:
                     eh.set(i, fold(mix(mix(0xB0, 1), lh[o["sort"]])))
+                    info(i, 0, lp[o["sort"]])
                 elif "letE" in o:
                     l = o["letE"]
                     h = mix(mix(0xB0, 6), eh[l["type"]])
                     eh.set(i, fold(mix(mix(h, eh[l["value"]]), eh[l["body"]])))
+                    t, v, y = l["type"], l["value"], l["body"]
+                    info(i, max(lb[t], lb[v], max(lb[y] - 1, 0)), fl[t] | fl[v] | fl[y], t, v, y)
                 elif "proj" in o:
                     p = o["proj"]
                     h = mix(mix(0xB0, 9), nh[p["typeName"]])
                     eh.set(i, fold(mix(mix(h, p["idx"]), eh[p["struct"]])))
+                    info(i, lb[p["struct"]], fl[p["struct"]], p["struct"])
                 elif "natVal" in o:
                     limbs = nat_limbs(o["natVal"])
                     h = mix(mix(0xB0, 7), len(limbs))
                     for x in limbs:
                         h = mix(h, x)
                     eh.set(i, fold(h))
+                    info(i, 0, 0)
                 elif "strVal" in o:
                     b = o["strVal"].encode("utf-8")
                     h = mix(mix(0xB0, 8), len(b))
                     for x in b:
                         h = mix(h, x)
                     eh.set(i, fold(h))
+                    info(i, 0, 0)
                 elif "mdata" in o:
-                    eh.set(i, eh[o["mdata"]["expr"]])
+                    x = o["mdata"]["expr"]
+                    eh.set(i, eh[x])
+                    lb.set(i, lb[x])
+                    fl.set(i, fl[x])
+                    ih.set(i, ih[x])
             elif "in" in o:
                 i = o["in"]
                 if "str" in o:
@@ -161,11 +191,14 @@ def main():
                 i = o["il"]
                 if "succ" in o:
                     lh.set(i, fold(mix(mix(1 + 0x100, 0), lh[o["succ"]])))
+                    lp.set(i, lp[o["succ"]])
                 elif "max" in o or "imax" in o:
                     k, (a, b) = (2, o["max"]) if "max" in o else (3, o["imax"])
                     lh.set(i, fold(mix(mix(mix(k + 0x100, 0), lh[a]), lh[b])))
+                    lp.set(i, lp[a] | lp[b])
                 else:
                     lh.set(i, fold(mix(mix(4 + 0x100, 0), nh[o["param"]])))
+                    lp.set(i, 1)
             elif "axiom" in o:
                 emit(0, o["axiom"], unsafe(o["axiom"]))
             elif "def" in o:
@@ -192,7 +225,9 @@ def main():
                          f" induct={name_str(c['induct'])} cidx={c['cidx']}"
                          f" params={c['numParams']} fields={c['numFields']}")
                 for r in ind["recs"]:
-                    rules = ",".join(f"{name_str(x['ctor'])}/{x['nfields']}/{hex(eh[x['rhs']])}" for x in r["rules"])
+                    rules = ",".join(
+                        f"{name_str(x['ctor'])}/{x['nfields']}/{hex(eh[x['rhs']])}/{hex(ih[x['rhs']])}" for x in r["rules"]
+                    )
                     emit(7, r, unsafe(r), True,
                          f" params={r['numParams']} indices={r['numIndices']} motives={r['numMotives']}"
                          f" minors={r['numMinors']} k={b01(r['k'])} rules=[{rules}]")

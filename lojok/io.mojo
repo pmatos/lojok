@@ -61,6 +61,13 @@ def monotonic_ns() -> Int:
     return ts[0] * 1_000_000_000 + ts[1]
 
 
+def thread_cpu_ns() -> Int:
+    """CPU time used by the calling thread."""
+    var ts = Array[Int, 2](fill=0)
+    _ = external_call["clock_gettime", c_int](c_int(3), ts.unsafe_ptr())
+    return ts[0] * 1_000_000_000 + ts[1]
+
+
 comptime _PROT_RW = 3
 comptime _MAP_ANON_NORESERVE = 0x02 | 0x20 | 0x4000
 comptime _MADV_DONTNEED = 4

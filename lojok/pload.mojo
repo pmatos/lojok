@@ -15,7 +15,7 @@ a fresh store, so the verdict and its line number never depend on -j.
 from std.atomic import Atomic
 
 from lojok.env import Env, Decl, D_INDUCT, D_CTOR, D_REC
-from lojok.io import BytePtr, drop_pages, monotonic_ns
+from lojok.io import BytePtr, drop_pages, monotonic_ns, thread_cpu_ns
 from lojok.loader import Parser, Track, find_line_end
 from lojok.store import Store, NONE, N_STR, L_PARAM, L_SUCC
 from lojok.threads import Pool, nap_us
@@ -30,6 +30,7 @@ struct LoadStats(Movable):
     var lines: Int
     var fast_lines: Int
     var chunks: Int
+    var commit_cpu_ns: Int
     var phase_ns: List[Int]
     """total, names and levels, operands, finish, declarations, waiting"""
 
@@ -37,6 +38,7 @@ struct LoadStats(Movable):
         self.lines = 0
         self.fast_lines = 0
         self.chunks = 0
+        self.commit_cpu_ns = 0
         self.phase_ns = List[Int]()
 
 
@@ -261,6 +263,7 @@ def load_parallel(
     var pool = Pool(n, threads, Int(Pointer(to=ctx)), _parse_chunk)
     var commit = _Commit()
     var err = String()
+    var c0 = thread_cpu_ns()
     for i in range(n):
         var t = monotonic_ns()
         while Atomic[Int64].load(ctx.done.unsafe_offset(i)) == 0:
@@ -272,6 +275,7 @@ def load_parallel(
             err = String(e)
             Atomic[Int64].store(ctx.abort, 1)
             break
+    stats.commit_cpu_ns = thread_cpu_ns() - c0
     pool.join()
     stats.phase_ns[0] = monotonic_ns() - t0
     _ = ctx.parsers  # keeps ctx and the flags alive while workers use them

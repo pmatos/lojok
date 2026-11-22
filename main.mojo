@@ -121,6 +121,7 @@ def finish(store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bo
             for i in range(len(ls.phase_ns)):
                 line += " " + String(ls.phase_ns[i] // 1_000_000)
             print(line, "(total names operands finish decls waiting)")
+            print("commit_cpu_ms", ls.commit_cpu_ns // 1_000_000)
     if dump:
         dump_decls(store, env)
     print("declined: checking is not implemented yet")
