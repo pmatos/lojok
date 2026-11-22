@@ -45,6 +45,8 @@ struct CheckResult(Movable):
     var unverified_failures: Int
     var cache_hits: Int
     var cache_mismatches: Int
+    var cache_verified: Int
+    var cache_abandoned: Int
     var nat_ops: Int
     var nat_big_ops: Int
     var peak_nodes: Int
@@ -61,6 +63,8 @@ struct CheckResult(Movable):
         self.unverified_failures = 0
         self.cache_hits = 0
         self.cache_mismatches = 0
+        self.cache_verified = 0
+        self.cache_abandoned = 0
         self.nat_ops = 0
         self.nat_big_ops = 0
         self.peak_nodes = 0
@@ -235,7 +239,7 @@ def _is_quot_part(tc: TypeChecker, d: Decl) -> Bool:
 
 def check_env(
     s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: String = String(),
-    verify_every: Int = 1, shallow: Bool = False,
+    verify_every: Int = 1, shallow: Bool = False, verify_budget: Int = 0,
 ) raises -> CheckResult:
     var res = CheckResult()
     var n = len(env[].decls)
@@ -251,6 +255,7 @@ def check_env(
     var tc = TypeChecker(s, env, verify)
     tc.verify_every = verify_every
     tc.shallow = shallow
+    tc.verify_budget = verify_budget
     var i = 0
     while i < n:
         var d = env[].decls[i]
@@ -327,6 +332,10 @@ def check_env(
         res.nat_big_ops = tc.nat_big_ops
         res.cache_hits += tc.hits
         res.cache_mismatches += tc.mismatches
+        res.cache_verified += tc.verified
+        tc.verified = 0
+        res.cache_abandoned += tc.abandoned
+        tc.abandoned = 0
         tc.hits = 0
         tc.mismatches = 0
         if status == FAILED:
