@@ -74,6 +74,7 @@ scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: te
 build/lojok --verify-caches FILE    # recompute every cache hit; exits 3 on a mismatch
 build/lojok --trace FILE            # print each declaration as it is checked
 LOJOK_KEEP_GOING=1 build/lojok FILE # report every failing declaration, not just the first
+LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quotient
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker nightly-2026-11-14 (cached)
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts and dumps, tiny chunks included
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`

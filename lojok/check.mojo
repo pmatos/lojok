@@ -242,6 +242,8 @@ def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: Strin
     var quot_status = PENDING
     # debugging aid: report every failure instead of stopping at the first
     var keep_going = getenv("LOJOK_KEEP_GOING").byte_length() > 0
+    # debugging aid: check only inductive blocks and the quotient
+    var blocks_only = getenv("LOJOK_BLOCKS_ONLY").byte_length() > 0
     var failures = 0
     var tc = TypeChecker(s, env, verify)
     var i = 0
@@ -260,6 +262,10 @@ def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: Strin
             i = next
             continue
         if not is_block and d.safety != SAFE:
+            res.skipped += 1
+            i = next
+            continue
+        if blocks_only and not is_block and d.kind != D_QUOT:
             res.skipped += 1
             i = next
             continue

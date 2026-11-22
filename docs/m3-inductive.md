@@ -149,6 +149,12 @@ for multi-limb operations, Mojo for the rest.
 
 ## Corpora
 
+`LOJOK_BLOCKS_ONLY=1` checks only the inductive blocks and the quotient.
+With it, all 7,129 inductive blocks of mathlib and the quotient generate
+exactly the exported constructors and recursors (7.6 s), and no record is
+left unmatched; the same holds for the 1,614 blocks of
+navier-stokes-euler.
+
 Measured on 2026-11-22 with `-j 4` on a machine shared with other jobs.
 
 | Corpus | Verdict | Checked | Check time | Peak RSS |
