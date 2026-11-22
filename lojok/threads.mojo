@@ -6,6 +6,9 @@ from std.ffi import external_call, c_int
 from std.memory import Layout, Allocation, alloc, dealloc
 
 comptime WORKER_STACK_BYTES = 256 * 1024 * 1024
+comptime CHECKER_STACK_BYTES = 4096 * 1024 * 1024
+"""The checker recurses as deeply as the terms it reduces: six perf tests
+need more than 256 MiB. Only touched pages cost memory."""
 
 comptime TaskFn = def(Int, Int) thin -> None
 """A task body: (context address, task index)."""
@@ -42,7 +45,7 @@ struct Pool(Movable):
     var tids: Allocation[UInt64]
     var started: Int
 
-    def __init__(out self, count: Int, threads: Int, ctx: Int, body: TaskFn) raises:
+    def __init__(out self, count: Int, threads: Int, ctx: Int, body: TaskFn, stack_bytes: Int = WORKER_STACK_BYTES) raises:
         self.job = alloc(Layout[_Job](length=1))
         self.job.unsafe_ptr().unsafe_write(_Job(count, ctx, body))
         var n = max(min(threads, count), 1)
@@ -51,7 +54,7 @@ struct Pool(Movable):
         var attr_a = alloc(Layout[UInt8](length=64))
         var attr = attr_a.unsafe_ptr()
         _ = external_call["pthread_attr_init", c_int](attr)
-        _ = external_call["pthread_attr_setstacksize", c_int](attr, WORKER_STACK_BYTES)
+        _ = external_call["pthread_attr_setstacksize", c_int](attr, stack_bytes)
         var jp = Int(self.job.unsafe_ptr())
         for t in range(n):
             if external_call["pthread_create", c_int](self.tids.unsafe_ptr().unsafe_offset(t), attr, _worker, jp) != 0:
@@ -59,6 +62,8 @@ struct Pool(Movable):
             self.started += 1
         _ = external_call["pthread_attr_destroy", c_int](attr)
         dealloc(attr_a^)
+        if self.started == 0:
+            raise Error("resource: cannot start a thread")
         if self.started == 0:
             raise Error("resource: cannot start worker threads")
 

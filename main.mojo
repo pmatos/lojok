@@ -8,7 +8,7 @@ from lojok.env import Env
 from lojok.loader import Parser
 from lojok.pload import CHUNK_BYTES, LoadStats, load_parallel
 from lojok.store import Store
-from lojok.threads import Pool
+from lojok.threads import Pool, CHECKER_STACK_BYTES
 
 # Room for terms built while checking, above the loaded ones. It is
 # reserved address space; only the pages used cost memory.
@@ -137,6 +137,8 @@ struct _CheckJob:
     var only: String
     var result: CheckResult
     var error: String
+    var done: Bool
+    """Set when check_env returned; the default result must never be read."""
 
     def __init__(out self, store: Int, env: Int, verify: Bool, trace: Bool):
         self.store = store
@@ -146,6 +148,7 @@ struct _CheckJob:
         self.only = String()
         self.result = CheckResult()
         self.error = String()
+        self.done = False
 
 
 def _run_check(ctx: Int, t: Int):
@@ -158,6 +161,7 @@ def _run_check(ctx: Int, t: Int):
             job[].trace,
             job[].only,
         )
+        job[].done = True
     except e:
         job[].error = String(e)
 
@@ -192,7 +196,7 @@ def finish(
     var job = _CheckJob(Int(Pointer(to=store)), Int(Pointer(to=env)), verify, trace)
     job.only = only
     try:
-        var pool = Pool(1, 1, Int(Pointer(to=job)), _run_check)
+        var pool = Pool(1, 1, Int(Pointer(to=job)), _run_check, CHECKER_STACK_BYTES)
         pool.join()
     except e:
         print("error:", e)
@@ -200,6 +204,9 @@ def finish(
     var t2 = monotonic_ns()
     if job.error.byte_length() > 0:
         print("error:", job.error)
+        exit(ERROR)
+    if not job.done:
+        print("error: the checker did not run")
         exit(ERROR)
     ref r = job.result
     if stats:

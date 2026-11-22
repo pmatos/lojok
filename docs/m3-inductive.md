@@ -172,10 +172,13 @@ run to the end. On reachability one declaration
 (`Bench.Arena.dag_reachable._proof_1`) builds 17 million scratch nodes.
 Lowering this is M5 work.
 
-## Known gaps
+## Stack depth
 
-- Six perf tests that declined in M2 now crash with SIGSEGV
-  (`proj-applied-struct*`, `unfold-before-literal*`), after 15 to 35 s
-  and about 1.2 GB. The cause is not diagnosed yet; deep recursion is the
-  first suspect. A crash is an error, not a decline, so this is the first
-  M4 item.
+Six perf tests (`proj-applied-struct*`, `unfold-before-literal*`) that
+declined in M2 crashed with SIGSEGV once recursors reduced: the checker
+recursed past its 256 MiB stack. With a 4 GiB stack all six get the
+expected verdict in at most 25 s. Only the checker thread gets that stack
+(`CHECKER_STACK_BYTES`); only touched pages cost memory. A thread that
+cannot be started is now a resource error (exit 3), and lojok never
+reports a result unless the checker ran: before, the default result was
+an accept.
