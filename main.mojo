@@ -203,7 +203,8 @@ def finish(
         exit(ERROR)
     ref r = job.result
     if stats:
-        print("checked", r.checked, "unknown", r.unknown, "skipped", r.skipped, "forward_refs", r.forward_refs)
+        print("checked", r.checked, "unknown", r.unknown, "skipped", r.skipped, "forward_refs", r.forward_refs,
+              "unverified_failures", r.unverified_failures)
         print("cache_hits", r.cache_hits, "cache_mismatches", r.cache_mismatches, "check_ms", (t2 - t1) // 1_000_000)
     if verify and r.cache_mismatches > 0:
         print("error: cache verification found", r.cache_mismatches, "mismatches")

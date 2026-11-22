@@ -65,6 +65,9 @@ struct TypeChecker(Movable):
     """Index of the declaration being checked."""
     var unknown: Bool
     var reason: String
+    var read_unverified: Bool
+    """Set when the check read inductive metadata that replay never
+    verifies (numIndices, isRec). A failure after that is not trusted."""
     var forward_refs: Int
     var lps: List[UInt32]
     var check_lps: Bool
@@ -96,6 +99,7 @@ struct TypeChecker(Movable):
         self.cur = 0
         self.unknown = False
         self.reason = String()
+        self.read_unverified = False
         self.forward_refs = 0
         self.lps = List[UInt32]()
         self.check_lps = False
@@ -131,6 +135,7 @@ struct TypeChecker(Movable):
         self.cur = cur
         self.unknown = False
         self.reason = String()
+        self.read_unverified = False
         self.lps = lps.copy()
         self.check_lps = False
         self.fv_type.clear()
@@ -178,7 +183,7 @@ struct TypeChecker(Movable):
     def get_const(mut self, name: UInt32) raises -> Decl:
         var i = self.find_const(name)
         if i == NONE:
-            raise Error("unknown constant '" + self.s[].name_to_string(name) + "'")
+            raise Error("kernel: unknown constant '" + self.s[].name_to_string(name) + "'")
         return self.env[].decls[Int(i)]
 
     def decl_lparams(self, d: Decl) -> List[UInt32]:
@@ -207,7 +212,10 @@ struct TypeChecker(Movable):
 
     def is_non_rec_structure(mut self, name: UInt32) raises -> Bool:
         var d = self.get_const(name)
-        return d.kind == D_INDUCT and d.list_len == 1 and d.n1 == 0 and not d.is_rec
+        if d.kind != D_INDUCT or d.list_len != 1:
+            return False
+        self.read_unverified = True
+        return d.n1 == 0 and not d.is_rec
 
     # ------------------------------------------------------------------
     # local context
@@ -257,8 +265,21 @@ struct TypeChecker(Movable):
     def _pair(self, t: UInt32, s: UInt32) -> UInt64:
         return (UInt64(min(t, s)) << 32) | UInt64(max(t, s))
 
-    def failed_before(self, t: UInt32, s: UInt32) -> Bool:
-        return self._caching() and self._pair(t, s) in self.failure
+    def failed_before(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        """Used only by the same-definition shortcut in lazy delta, so a hit
+        stands for a failed is_def_eq_levels/is_def_eq_args on the pair."""
+        if not self._caching() or not self._pair(t, s) in self.failure:
+            return False
+        self.hits += 1
+        if self.verify:
+            self.nocache += 1
+            var ft = get_app_fn(self.s, t)
+            var fs = get_app_fn(self.s, s)
+            var r = self.is_def_eq_levels(self.s[].b(ft), self.s[].b(fs)) and self.is_def_eq_args(t, s)
+            self.nocache -= 1
+            if r:
+                self.mismatches += 1
+        return True
 
     def cache_failure(mut self, t: UInt32, s: UInt32):
         if self._caching():
@@ -289,7 +310,7 @@ struct TypeChecker(Movable):
         var ne = self.whnf(e)
         if kind(self.s, ne) == E_SORT:
             return ne
-        raise Error("type expected")
+        raise Error("kernel: type expected")
 
     def ensure_pi_core(mut self, e: UInt32) raises -> UInt32:
         if kind(self.s, e) == E_PI:
@@ -297,11 +318,11 @@ struct TypeChecker(Movable):
         var ne = self.whnf(e)
         if kind(self.s, ne) == E_PI:
             return ne
-        raise Error("function expected")
+        raise Error("kernel: function expected")
 
     def check_level(mut self, l: UInt32) raises:
         if self.check_lps and has_undef_param(self.s, l, self.lps):
-            raise Error("invalid reference to undefined universe level parameter")
+            raise Error("kernel: invalid reference to undefined universe level parameter")
 
     def infer_fvar(mut self, e: UInt32) raises -> UInt32:
         return self.fv_type[Int(self.s[].a(e))]
@@ -310,7 +331,7 @@ struct TypeChecker(Movable):
         var d = self.get_const(self.s[].a(e))
         var ll = self.s[].b(e)
         if Int(d.lparams_len) != self.num_levels(ll):
-            raise Error("incorrect number of universe levels parameters")
+            raise Error("kernel: incorrect number of universe levels parameters")
         if not infer_only:
             # get_const already treats unsafe and partial constants as absent
             var ls = self.levels(ll)
@@ -365,9 +386,9 @@ struct TypeChecker(Movable):
                 var ok = self.is_def_eq(a_type, d_type)
                 self.eager = saved
                 if not ok:
-                    raise Error("application type mismatch")
+                    raise Error("kernel: application type mismatch")
             elif not self.is_def_eq(a_type, d_type):
-                raise Error("application type mismatch")
+                raise Error("kernel: application type mismatch")
             return instantiate1(self.s, self.s[].b(f_type), self.s[].b(e))
         var args = List[UInt32]()
         var f = get_app_args(self.s, e, args)
@@ -394,7 +415,7 @@ struct TypeChecker(Movable):
                 _ = self.ensure_sort_core(self.infer_type_core(ty, infer_only))
                 var val_type = self.infer_type_core(val, infer_only)
                 if not self.is_def_eq(val_type, ty):
-                    raise Error("let value type mismatch")
+                    raise Error("kernel: let value type mismatch")
             fvars.append(self.mk_local(ty, val))
             e = self.s[].c(e)
         var r = self.infer_type_core(instantiate_rev(self.s, e, fvars), infer_only)
@@ -409,39 +430,42 @@ struct TypeChecker(Movable):
         var args = List[UInt32]()
         var I = get_app_args(self.s, ty, args)
         if kind(self.s, I) != E_CONST:
-            raise Error("invalid projection")
+            raise Error("kernel: invalid projection")
         var I_name = self.s[].a(I)
         if I_name != sname:
-            raise Error("invalid projection")
+            raise Error("kernel: invalid projection")
         var I_info = self.get_const(I_name)
         if I_info.kind != D_INDUCT:
-            raise Error("invalid projection")
-        if I_info.list_len != 1 or len(args) != Int(I_info.n0 + I_info.n1):
-            raise Error("invalid projection")
+            raise Error("kernel: invalid projection")
+        if I_info.list_len != 1:
+            raise Error("kernel: invalid projection")
+        self.read_unverified = True
+        if len(args) != Int(I_info.n0 + I_info.n1):
+            raise Error("kernel: invalid projection")
         var c_info = self.get_const(self.env[].ids[Int(I_info.list_off)])
         var r = self.inst_type_lparams(c_info, self.s[].b(I))
         for i in range(Int(I_info.n0)):
             r = self.whnf(r)
             if kind(self.s, r) != E_PI:
-                raise Error("invalid projection")
+                raise Error("kernel: invalid projection")
             r = instantiate1(self.s, self.s[].b(r), args[i])
         var is_prop_type = self.is_prop(ty)
         for i in range(idx):
             r = self.whnf(r)
             if kind(self.s, r) != E_PI:
-                raise Error("invalid projection")
+                raise Error("kernel: invalid projection")
             if has_loose_bvars(self.s, self.s[].b(r)):
                 if is_prop_type and not self.is_prop(self.s[].a(r)):
-                    raise Error("invalid projection")
+                    raise Error("kernel: invalid projection")
                 r = instantiate1(self.s, self.s[].b(r), mk_proj(self.s, I_name, UInt32(i), struct_))
             else:
                 r = self.s[].b(r)
         r = self.whnf(r)
         if kind(self.s, r) != E_PI:
-            raise Error("invalid projection")
+            raise Error("kernel: invalid projection")
         r = self.s[].a(r)
         if is_prop_type and not self.is_prop(r):
-            raise Error("invalid projection")
+            raise Error("kernel: invalid projection")
         return r
 
     def infer_lit(mut self, e: UInt32) raises -> UInt32:
@@ -450,7 +474,7 @@ struct TypeChecker(Movable):
 
     def infer_type_core(mut self, e: UInt32, infer_only: Bool) raises -> UInt32:
         if has_loose_bvars(self.s, e):
-            raise Error("type checker does not support loose bound variables")
+            raise Error("kernel: type checker does not support loose bound variables")
         if self._caching():
             var hit = self.infer_only_cache.get(e) if infer_only else self.infer_check_cache.get(e)
             if hit:

@@ -37,3 +37,6 @@ tests/arena/bad/tutorial/012_nonPropThm.ndjson
 tests/arena/bad/tutorial/014_selfProof.ndjson
 tests/arena/bad/tutorial/019_tut06_bad01.ndjson
 tests/arena/bad/tutorial/132_dup_defs.ndjson
+# M2: replay's skip rule (unsafe and partial constants are absent)
+tests/arena/bad/tutorial/140_falseFromUnsafe.ndjson
+tests/arena/bad/tutorial/141_falseFromPartial.ndjson

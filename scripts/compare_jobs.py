@@ -3,9 +3,10 @@
 
     scripts/compare_jobs.py [--threads N] [--chunk BYTES ...] [PATH ...]
 
-For every .ndjson file under PATH (default: tests/, files up to 50 MiB), runs `lojok --dump`
-with one thread and with N threads at each chunk size, and compares exit
-codes and output. Tiny chunk sizes put chunk boundaries everywhere, so they
+For every .ndjson file under PATH (default: tests/, files up to 50 MiB), runs lojok
+with one thread and with N threads at each chunk size, and compares the exit
+code and the dump (`--dump`), then the exit code and verdict line of a full
+check. Tiny chunk sizes put chunk boundaries everywhere, so they
 exercise the parallel loader's merge on small files.
 """
 
@@ -19,19 +20,23 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def run(checker, args, path):
+def run(checker, args, path, dump):
     env = dict(os.environ, MODULAR_THREAD_BUSY_WAIT_US="0")
-    p = subprocess.run([str(checker), *args, "--dump", str(path)], capture_output=True, env=env, timeout=600)
-    return p.returncode, p.stdout
+    cmd = [str(checker), *args] + (["--dump"] if dump else []) + [str(path)]
+    p = subprocess.run(cmd, capture_output=True, env=env, timeout=600)
+    out = p.stdout if dump else (p.stdout.strip().splitlines()[-1:] or [b""])[0]
+    return p.returncode, out
 
 
 def compare(checker, threads, chunks, path):
-    ref = run(checker, [], path)
     bad = []
-    for c in chunks:
-        got = run(checker, ["-j", str(threads), "--chunk", str(c)], path)
-        if got != ref:
-            bad.append(f"{path}: -j {threads} --chunk {c} gives exit {got[0]}, -j 1 gives exit {ref[0]}")
+    for dump in (True, False):
+        ref = run(checker, [], path, dump)
+        for c in chunks:
+            got = run(checker, ["-j", str(threads), "--chunk", str(c)], path, dump)
+            if got != ref:
+                what = "dump" if dump else "verdict"
+                bad.append(f"{path}: {what} with -j {threads} --chunk {c} gives exit {got[0]}, -j 1 gives exit {ref[0]}")
     return bad
 
 
