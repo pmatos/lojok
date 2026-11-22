@@ -1,0 +1,145 @@
+# M2: the reference type checker
+
+This note records how lojok checks axioms, definitions and theorems, and
+which official behaviours it follows. The code is in `lojok/level.mojo`
+(universe levels), `lojok/expr.mojo` (terms), `lojok/kernel.mojo` (the type
+checker) and `lojok/check.mojo` (checking an environment).
+
+## What the official checker does
+
+`leanchecker --from-export` does not check declarations in file order. It
+calls `Lean.Kernel.Environment.replay` (`src/Lean/Replay.lean`), which:
+
+- never checks unsafe or partial constants, and never adds them to the
+  environment, so a checked declaration that uses one fails with "unknown
+  constant";
+- checks every other constant after the constants it uses, recursively, so
+  a dependency cycle fails with "unknown constant" where it closes (a
+  theorem that uses itself, as in `014_selfProof`);
+- does not check constructors and recursors directly: it compares them with
+  the ones generated when their inductive type is added;
+- removes `Quot.mk`, `Quot.lift` and `Quot.ind`, adds `Quot`, and compares
+  all four with the export afterwards.
+
+Each declaration is checked by `environment.cpp` (`add_axiom`,
+`add_definition`, `add_theorem`, `add_opaque`) with a fresh type checker,
+so every cache lives for one declaration only.
+
+## How lojok matches it
+
+lojok checks declarations in file order against the whole loaded
+environment, with these rules (`TypeChecker.find_const`):
+
+- An unsafe or partial constant is absent. It is never checked, and a
+  lookup of it fails, as in replay.
+- The declaration being checked is absent while it is checked, so a
+  self-reference fails.
+- A constant declared later in the file is present, because replay would
+  have checked it first. lojok has not checked it yet, so the reference
+  makes the outcome unknown. lean4export writes declarations in dependency
+  order: init, std and the other corpora have no such references.
+
+Every declaration that replay checks ends in one of three states:
+
+| State | Meaning |
+|---|---|
+| ok | the check passed and used only ported code |
+| failed | the check failed and used only ported code, so the official kernel fails too |
+| unknown | the check reached code that is not ported yet, or the declaration is a kind lojok does not check yet |
+
+The verdict is reject if any declaration failed, decline if any is unknown,
+and accept otherwise. A failure is trustworthy even when the declarations
+it depends on are unknown: if one of them is invalid, the official kernel
+rejects that one instead, and the verdict is reject either way.
+
+`TypeChecker.unsupported` marks the current declaration unknown and stops
+checking it at once. An unknown declaration cannot become accept or
+reject, so finishing its check would only cost time. On `init`, finishing
+them ran out of term memory on `ListSlice.toList_mkSlice_rci`, which keeps
+unfolding without recursor reduction.
+
+Not ported yet, so these reach `unsupported`:
+
+- recursor and quotient reduction (any application headed by a recursor or
+  `Quot.lift`/`Quot.ind` that `whnf_core` tries to reduce);
+- the Nat literal extension (`Nat.succ` and the binary operations in
+  `reduce_nat`, and `is_nat_succ` on literals of 2^32 or more);
+- the String literal extension (projections of string literals and
+  `String.ofList` expansion);
+- inductive types, constructors, recursors and quotients as declarations.
+
+Ported in full: levels (`normalize`, `is_equivalent`, `is_geq`, the
+simplifying `mk_max` and `mk_imax`), inference for every expression kind,
+`whnf_core` and `whnf`, lazy delta reduction with nightly's hint order and
+same-definition argument shortcut, the conversion order including proof
+irrelevance before cheap `whnf_core`, function eta, structure eta with
+padding, extended unit-like eta, and projections.
+
+## Terms
+
+The checker builds terms in a scratch region of the store, above the
+loaded nodes, and resets it after each declaration. Scratch nodes have the
+same layout and metadata as loaded ones, plus an `fvar` kind, and they
+are hash-consed among themselves (see below). The region is reserved
+address space for 2^28 nodes. Running out exits 3.
+
+Expressions are not hash-consed, so a node id is a pointer, not a value.
+lojok uses id equality only where the official kernel uses pointer
+equality (`is_eqp`), and `expr_eq` (structural, ignoring binder names and
+binder info, with a hash early-out) where it uses `==`. Functions that
+change nothing return their input id.
+
+Caches are keyed by node id; the official kernel keys them by structural
+equality. Every cached function is pure within a declaration, so this
+only lowers the hit rate. `--verify-caches` recomputes every hit without
+caches and compares the results; any mismatch exits 3.
+
+## Verification
+
+- `tests/must_decide.txt` lists the 37 tutorial tests that need no
+  inductive types. `scripts/run_tests.py` now fails if any of them
+  declines. All 37 get the official verdict: 29 accepted, 8 rejected.
+- No test or fixture gets a wrong verdict, with `-j 1` or `-j 4`, and
+  `scripts/diff_oracle.py` finds no disagreement with the official checker
+  on the 350 small tests and fixtures.
+- `--verify-caches` finds no mismatch on any small test, or on init. The perf test
+  `app-lam` cannot finish in that mode, because recomputing every hit
+  without caches is exponential there.
+
+## Corpora
+
+Measured on 2026-11-22 with `-j 4`, on a machine busy with other jobs
+(load average 40 to 70), so the times are upper bounds. "Checked" counts
+the declarations that replay checks. "Unknown" includes every inductive
+type, constructor, recursor and quotient, which are not checked yet.
+
+| Corpus | Checked | Unknown | Failed | Forward refs | Check time | Peak RSS |
+|---|---|---|---|---|---|---|
+| init | 57,938 | 18,791 | 0 | 0 | 13 s | 0.48 GB |
+| std | 100,096 | 32,574 | 0 | 0 | 34 s | 0.58 GB |
+| cedar | 144,098 | 50,084 | 0 | 0 | 42 s | 0.64 GB |
+| con-leche | 36,274 | 20,358 | 0 | 0 | 21 s | 0.60 GB |
+| reachability | 4,224 | 1,692 | 0 | 0 | 0.6 s | 0.19 GB |
+| cslib | 397,608 | 85,675 | 0 | 0 | 442 s | 1.26 GB |
+| navier-stokes-euler | 124,850 | 48,726 | 0 | 0 | 346 s | 0.91 GB |
+| mathlib | 714,712 | 151,782 | 0 | 0 | 932 s | 2.93 GB |
+
+No declaration fails on any corpus, which matches the official verdict
+(all eight are accepted). No corpus has a reference to a later
+declaration, so checking in file order costs nothing. `--verify-caches`
+on init recomputed all 5.0 M cache hits without a mismatch.
+
+The reference engine is far from the speed targets: it rebuilds terms by
+substitution, as the official kernel does. Speed comes from the fast
+engine in later milestones.
+
+### Hash-consing checker terms
+
+The first corpus runs ran out of term memory on cslib, navier-stokes-euler
+and mathlib. On cslib it happened in `AdjoinRoot.instGroupWithZero._proof_7`.
+The caches missed because every instantiation built a fresh copy of the
+same term, while the official kernel's structural keys would have hit.
+Scratch nodes are now hash-consed among themselves, so building the same
+term twice gives the same id. That declaration now checks in 90 ms. A
+generation counter empties the table at each reset, so the reset stays
+O(1).

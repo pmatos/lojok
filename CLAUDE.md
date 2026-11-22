@@ -17,6 +17,7 @@ milestones and the definition of parity.
 | [docs/prior-art.md](docs/prior-art.md) | How the fastest arena kernels work |
 | [docs/lessons-from-vow.md](docs/lessons-from-vow.md) | What the Vow kernel taught us; read before touching whnf, def-eq or caches |
 | [docs/m1-loader.md](docs/m1-loader.md) | Loader design, malformed-input rules, measurements |
+| [docs/m2-kernel.md](docs/m2-kernel.md) | Type checker: replay rules, the three outcomes, what is not ported yet |
 | `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
 
 ## How the arena scores us
@@ -68,7 +69,9 @@ These are not negotiable. A false accept is the worst possible outcome.
 ```sh
 scripts/build.sh                    # build/lojok from main.mojo
 scripts/fetch_tests.sh              # arena tarball -> tests/arena/{good,bad}
-scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: tests/)
+scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: tests/); tests/must_decide.txt must not decline
+build/lojok --verify-caches FILE    # recompute every cache hit; exits 3 on a mismatch
+build/lojok --trace FILE            # print each declaration as it is checked
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker nightly-2026-11-14 (cached)
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts and dumps, tiny chunks included
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`

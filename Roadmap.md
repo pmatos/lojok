@@ -140,10 +140,15 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M2: Core type theory
 
-- Levels: normalisation, equivalence and `≤` as in the official kernel.
-- `infer`, `whnf` (beta, delta, zeta, projection) and def-eq with lazy delta reduction.
-- Declaration checks for axioms, definitions, theorems and opaques, with duplicate and universe-parameter checks.
-- Exit: the tutorial tests up to inductive types pass.
+**Status:** done on 2026-11-22. Details are in [docs/m2-kernel.md](docs/m2-kernel.md).
+
+- [x] Levels: normalisation, equivalence and `≥`, ported from the official `level.cpp`.
+- [x] `infer`, `whnf` (beta, delta, zeta, projection) and def-eq with lazy delta reduction, ported from the official `type_checker.cpp` in its order, including proof irrelevance, function eta, struct eta and extended unit-like eta.
+- [x] Declaration checks for axioms, definitions, theorems and opaques, with duplicate and universe-parameter checks. They follow the official replay: unsafe and partial constants are never checked and count as absent, and a self-reference fails.
+- [x] Each declaration ends ok, failed or unknown. Anything not ported yet (recursor and quotient reduction, the Nat and String literal extensions, inductive declarations) makes it unknown, which can only lead to a decline.
+- [x] `--verify-caches` recomputes every cache hit; no mismatch on any small test or on init.
+- [x] No declaration fails on any of the eight corpora (714,712 checked on mathlib), and none references a later declaration.
+- Exit: the tutorial tests up to inductive types pass. All 37 that need no inductive types get the official verdict, and `tests/must_decide.txt` keeps it that way.
 
 ### M3: Inductives and the rest of the theory
 
