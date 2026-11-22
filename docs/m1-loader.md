@@ -108,9 +108,12 @@ while loading continues.
 
 - `scripts/ref_loader.py` is an independent loader in Python. It shares
   no code with lojok. It prints every stored field of every declaration,
-  with the same structural hashes. The output of `lojok --dump` is
-  identical to it on all 252 small tests that load, and on all eight
-  corpora, with both the sequential and the parallel loader:
+  with the same structural hashes. It also prints a second digest per
+  term that mixes in the flags and loose bound-variable range of every
+  node below it, so the info words are checked too. The output of
+  `lojok --dump` is identical to it on every small test and fixture that
+  loads, and on all eight corpora, with both the sequential and the
+  parallel loader:
 
   | Corpus | Declarations |
   |---|---|
@@ -125,7 +128,14 @@ while loading continues.
 
 - `scripts/compare_jobs.py` compares the exit code and dump of `-j 1`
   with `-j 3` at chunk sizes of 1 byte, 300 bytes and 64 MB, on every
-  small test and fixture: 325 files, no differences.
+  small test and fixture: 352 files, no differences.
+- The `tests/loader/win_*` fixtures put malformed app, `forallE` and
+  `lam` lines where the window parsers see them, with enough valid lines
+  after them: leading zeros, negative numbers, fractions, exponents, long
+  ids, CRLF, bad binder info, trailing bytes, other key orders and
+  whitespace. lojok's verdict agrees with the oracle on each of them.
+- A build for AVX2 only (`--target-cpu x86-64-v3`, no 512-bit
+  instructions) gives byte-identical dumps on every small test.
 - `scripts/diff_oracle.py` finds no disagreement with the official
   checker on `tests/loader` and the arena tests.
 
@@ -134,8 +144,8 @@ while loading continues.
 Measured on 2026-11-22 on an AMD Ryzen AI 9 HX 370 (24 threads,
 AVX-512) with `MODULAR_THREAD_BUSY_WAIT_US=0`. Instruction counts are
 `instructions:u` over all threads and are reproducible. The machine was
-running other jobs at a load average of about 130, so wall times are upper
-bounds. Remeasure them on an idle machine before quoting them against the
+running other jobs at a load average between 40 and 130, so wall times
+are upper bounds. Remeasure them on an idle machine before quoting them against the
 arena.
 
 | Corpus | Lines | `-j` | Instructions | Wall | Peak RSS |
@@ -145,7 +155,11 @@ arena.
 | std | 10.6 M | 1 | 3.83 G | 2.1 s | 0.41 GB |
 | std | 10.6 M | 8 | 3.89 G | 1.9 s | 0.62 GB |
 | mathlib | 112.1 M | 1 | 39.2 G | 32.7 s (14.4 s CPU) | 3.3 GB |
-| mathlib | 112.1 M | 8 | 39.4 G | 5.4 s | 2.8 GB |
+| mathlib | 112.1 M | 4 | 39.3 G | 3.2 s | 2.7 GB |
+| mathlib | 112.1 M | 8 | 39.4 G | 3.6 s | 2.8 GB |
+
+The arena runners may not have AVX-512. Built for AVX2 only, mathlib
+takes 41.8 G instructions with `-j 4`.
 
 Mathlib has 4,273,915 names, 48,247 levels, 107,037,712 expression nodes,
 739,167 declarations and 7,129 inductive blocks. The store takes 2.4 GB.
@@ -160,16 +174,18 @@ How mathlib's cost came down during M1 (instructions, `-j 4`):
 | `forallE` and `lam` lines too | 42.1 G |
 | Inline finish path for app and binder nodes | 39.3 G |
 
-With `-j 8`, the commit thread is the bottleneck. In the run above, it
-spent 1.8 s interning names and levels and 2.6 s finishing nodes. It
-waited 0.3 s for workers. Parsing is about 210 instructions per line and
+With more than one worker, the commit thread is the bottleneck. With
+`-j 4` it used 2.7 s of CPU: 1.0 s interning names and levels, 1.6 s
+finishing nodes, and the rest patching operands and adding declarations.
+It waited 0.1 s for workers. Its CPU time bounds the load's wall time
+from below, whatever the machine load, so `-j 8` does not help. Parsing is about 210 instructions per line and
 committing about 75 per node. Name interning is cheap in instructions but
 slow in wall time, because each name probes a large table at random. Both
 are the next targets if the load becomes significant next to checking.
 
 Against the tier 3 targets (under 395 G instructions and 26 s on mathlib),
-loading takes about 10% of the instruction budget and about 20% of the
-wall time.
+loading takes about 10% of the instruction budget (11% without AVX-512)
+and, provisionally, about 12% of the wall time.
 
 ## Decisions
 
@@ -181,4 +197,5 @@ wall time.
   deferring parsing saves no instructions. It would only lower peak
   memory, which is already well under the 8 GB target.
 - **Parallel parsing stays.** It adds no instructions (the totals for
-  `-j 1` and `-j 8` are within 1%) and divides the parsing wall time.
+  `-j 1` and `-j 8` are within 1%) and cuts mathlib's load from 14.4 s of
+  CPU to 3.2 s of wall time with `-j 4`.

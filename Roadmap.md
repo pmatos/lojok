@@ -128,13 +128,14 @@ Each milestone ends with its exit criteria met and measured.
 
 **Status:** done on 2026-11-22. Details and measurements are in [docs/m1-loader.md](docs/m1-loader.md).
 
-- [x] NDJSON loader for every record type of lean4export 3.1.0. Window parsers read app, `forallE` and `lam` lines (about 90% of mathlib); other canonical lines have positional fast paths; a strict JSON fallback handles the rest. Malformed input gets the official verdict, checked by 67 fixtures in `tests/loader/`.
+- [x] NDJSON loader for every record type of lean4export 3.1.0. Window parsers read app, `forallE` and `lam` lines (about 90% of mathlib); other canonical lines have positional fast paths; a strict JSON fallback handles the rest. Malformed input gets the official verdict, checked by 94 fixtures in `tests/loader/`.
 - [x] Parallel parsing pays: `-j 8` costs under 1% more instructions than `-j 1`. Any irregularity makes the parallel load fall back to a sequential reload, so verdicts never depend on `-j`.
 - [x] Interning of names, levels and level lists. Expression hash-consing was measured and dropped: it found no sharing on `init`.
 - [x] Cached node metadata: structural hash, loose-bvar range and flags.
 - Lazy proof bodies: dropped, because they save no instructions.
-- [x] Correctness: `--dump` matches the independent `scripts/ref_loader.py` on all eight corpora (739,167 mathlib declarations) and every small test, sequentially and in parallel. `scripts/compare_jobs.py` finds no difference between `-j 1` and `-j 3` at 1-byte, 300-byte and 64 MB chunks.
-- [x] Mathlib: 39.4 G instructions, 2.8 GB peak RSS, 5.4 s wall with `-j 8` on a heavily loaded machine. That is about 10% of the tier-3 instruction budget and 20% of its wall time.
+- [x] Correctness: `--dump` matches the independent `scripts/ref_loader.py` on all eight corpora (739,167 mathlib declarations) and every small test, sequentially and in parallel. The dump covers every stored field, every hash and every node's flags and loose-bvar range. `scripts/compare_jobs.py` finds no difference between `-j 1` and `-j 3` at 1-byte, 300-byte and 64 MB chunks.
+- [x] Mathlib instructions and memory: 39.3 G instructions with `-j 4` (41.8 G built for AVX2 only) and 2.7 GB peak RSS. That is about 10% of the tier-3 instruction budget.
+- Mathlib wall time, provisional: 3.2 s with `-j 4`, measured on a machine busy with other jobs. The commit thread's 2.7 s of CPU bounds it from below. Remeasure on an idle machine.
 - Exit: loads mathlib (5.9 GB) correctly. Load time and memory are recorded, and the loader is fast enough to fit inside speed tier 3.
 
 ### M2: Core type theory
