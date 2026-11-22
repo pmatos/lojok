@@ -24,7 +24,7 @@ docker run --rm -v "$work:/src:ro" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash
     readelf -d build/lojok | grep -E \"RPATH|RUNPATH\" || true
     set +e; build/lojok -j 4 smoke.ndjson; rc=\$?; set -e
     echo cleanroom-exit=\$rc
-    test \$rc -eq 2
+    test \$rc -eq 0  # 001_basicDef must be accepted
     PATH=/work/.tools:\$PATH MOJO_FLAGS=\"-Xlinker -lgmp\" bash scripts/build.sh build/gmp_spike spikes/gmp_spike.mojo
     build/gmp_spike
   "

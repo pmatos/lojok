@@ -49,8 +49,23 @@ Every declaration that replay checks ends in one of three states:
 
 The verdict is reject if any declaration failed, decline if any is unknown,
 and accept otherwise. A failure is trustworthy even when the declarations
-it depends on are unknown: if one of them is invalid, the official kernel
+it depends on are unknown, as long as it only read data that replay
+verifies: if one of those declarations is invalid, the official kernel
 rejects that one instead, and the verdict is reject either way.
+
+Two rules keep that condition true:
+
+- **Unverified metadata.** Replay rebuilds each inductive type from its
+  level parameters, `numParams` and constructor types, and compares the
+  constructors and recursors it generates with the export. It never
+  compares an inductive's `numIndices` or `isRec`, yet projections and the
+  structure test used by struct eta and unit-like eta read them. A failure
+  in a check that read either field ends unknown. The `tests/loader/meta_*`
+  fixtures flip these fields in valid tests: the oracle still accepts them,
+  and lojok declines. M3 computes these fields itself and lifts the rule.
+- **Only kernel errors fail.** A declaration fails only on an error that
+  the official kernel throws (messages prefixed `kernel:` in the code).
+  Any other error is resource exhaustion or a bug in lojok, and exits 3.
 
 `TypeChecker.unsupported` marks the current declaration unknown and stops
 checking it at once. An unknown declaration cannot become accept or
@@ -97,8 +112,12 @@ caches and compares the results; any mismatch exits 3.
 ## Verification
 
 - `tests/must_decide.txt` lists the 37 tutorial tests that need no
-  inductive types. `scripts/run_tests.py` now fails if any of them
-  declines. All 37 get the official verdict: 29 accepted, 8 rejected.
+  inductive types, plus `140_falseFromUnsafe` and `141_falseFromPartial`,
+  which test the skip rule (both reject with "unknown constant").
+  `scripts/run_tests.py` fails if any of them declines. All 39 get the
+  official verdict.
+- `scripts/compare_jobs.py` compares dumps and full-check verdicts between
+  `-j 1` and `-j 3` at tiny chunk sizes: no difference on 352 files.
 - No test or fixture gets a wrong verdict, with `-j 1` or `-j 4`, and
   `scripts/diff_oracle.py` finds no disagreement with the official checker
   on the 350 small tests and fixtures.
