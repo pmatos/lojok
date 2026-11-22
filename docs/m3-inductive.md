@@ -120,6 +120,8 @@ Measured with `--stats` (`nat_ops`, `nat_big_ops`):
 |---|---|---|
 | init | 163,291 | 699 |
 | reachability | 75,397 | 0 |
+| navier-stokes-euler | 250,797 | 12 |
+| mathlib | 1,118,546 | 3,128 |
 
 Multi-limb operations are under 0.5% of all Nat operations, so the choice
 of bignum code cannot move the instruction count. D3 is settled: libgmp
@@ -143,8 +145,12 @@ for multi-limb operations, Mojo for the rest.
   failure; the official failing declaration is among them, or the export
   carries a recursor that the kernel cannot generate (for example
   `False.rec` with `k` set, which real exports never have).
-- `--verify-caches` finds no mismatch on any target test or fixture, and
-  `scripts/compare_jobs.py` finds no difference between `-j 1` and `-j 3`
+- `--verify-caches` finds no mismatch on any target test or fixture. On
+  init it did not finish within 50 minutes: with recursors reducing,
+  recomputing every hit without caches is far more expensive than in M2.
+  Verifying the corpora needs a cheaper mode (for example sampling hits),
+  left for M4.
+- `scripts/compare_jobs.py` finds no difference between `-j 1` and `-j 3`
   on 389 files.
 
 ## Corpora
@@ -164,6 +170,13 @@ Measured on 2026-11-22 with `-j 4` on a machine shared with other jobs.
 | cedar | accepted | 146,055 | 85 s | 0.61 GB |
 | con-leche | accepted | 36,744 | 190 s | 5.65 GB |
 | reachability | accepted | 4,410 | 24 s | 1.39 GB |
+| cslib | accepted | 401,982 | 299 s | 1.81 GB |
+| navier-stokes-euler | accepted | 126,465 | 689 s | 0.85 GB |
+| mathlib | accepted | 721,842 | 1,956 s | 5.22 GB |
+
+All eight corpora are accepted, as officially. On mathlib the largest
+declaration (`CategoryTheory.instIsIsoIndCoimageImageComparison`) builds
+35 million scratch nodes.
 
 "Checked" counts declarations, inductive blocks and the quotient.
 

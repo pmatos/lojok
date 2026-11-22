@@ -162,6 +162,7 @@ Each milestone ends with its exit criteria met and measured.
 - [x] Nat and String literal extensions, with every official Nat operation and the official size limits. D3 settled: libgmp for multi-limb operations, which are under 0.5% of Nat operations.
 - [x] The loader keeps the `let` nondep flag, which replay compares.
 - [x] Mutation fixtures in `tests/inductive/`; no disagreement with the official checker on the small tests, the fixtures and the 31 corner cases.
+- [x] All eight corpora are accepted (721,842 declarations, blocks and the quotient checked on mathlib, 33 min, 5.2 GB).
 - Exit: all of `tutorial/`, `bugs/` and `other/` pass. All 181 get the official verdict, and `tests/must_decide.txt` keeps it that way.
 
 ### M4: Parity
