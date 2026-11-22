@@ -64,6 +64,7 @@ def _check_decl(mut tc: TypeChecker, d: Decl) raises:
 
 def check_env(s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: String = String()) raises -> CheckResult:
     var res = CheckResult()
+    env[].block_ok = List[Bool](length=Int(env[].num_blocks), fill=False)
     var tc = TypeChecker(s, env, verify)
     for i in range(len(env[].decls)):
         var d = env[].decls[i]

@@ -500,3 +500,35 @@ def expr_eq(s: SPtr, a: UInt32, b: UInt32) raises -> Bool:
         return False
     var memo = Set[UInt64]()
     return _eq(s, a, b, memo)
+
+
+def show(s: SPtr, e: UInt32, depth: Int = 8) -> String:
+    """A compact rendering of `e` for debugging."""
+    if depth == 0:
+        return "…"
+    var k = kind(s, e)
+    if k == E_BVAR:
+        return "#" + String(s[].a(e))
+    if k == E_FVAR:
+        return "%" + String(s[].a(e))
+    if k == E_SORT:
+        return "Sort(" + String(s[].a(e)) + ")"
+    if k == E_CONST:
+        return s[].name_to_string(s[].a(e))
+    if k == E_APP:
+        return "(" + show(s, s[].a(e), depth - 1) + " " + show(s, s[].b(e), depth - 1) + ")"
+    if k == E_LAM:
+        return "(λ " + show(s, s[].a(e), depth - 1) + ", " + show(s, s[].b(e), depth - 1) + ")"
+    if k == E_PI:
+        return "(Π " + show(s, s[].a(e), depth - 1) + ", " + show(s, s[].b(e), depth - 1) + ")"
+    if k == E_LET:
+        return "(let " + show(s, s[].b(e), depth - 1) + "; " + show(s, s[].c(e), depth - 1) + ")"
+    if k == E_NAT:
+        if s[].b(e) == 0:
+            return String(s[].a(e))
+        return "<bignat>"
+    if k == E_STR:
+        return "<str>"
+    if k == E_PROJ:
+        return show(s, s[].a(e), depth - 1) + "." + String(s[].c(e))
+    return "?"

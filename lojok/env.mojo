@@ -79,6 +79,9 @@ struct Env(Movable):
     var by_name: List[UInt32]
     """Declaration index for each name id, or NONE."""
     var num_blocks: UInt32
+    var block_ok: List[Bool]
+    """Set for an inductive block once lojok has checked it. Its inductive
+    records then hold the metadata the official kernel computes."""
 
     def __init__(out self):
         self.decls = List[Decl]()
@@ -86,6 +89,7 @@ struct Env(Movable):
         self.rules = List[UInt32]()
         self.by_name = List[UInt32]()
         self.num_blocks = 0
+        self.block_ok = List[Bool]()
 
     def add(mut self, var d: Decl) raises -> UInt32:
         """Append a declaration. Raises if its name is already declared."""

@@ -10,7 +10,7 @@ cd "$root"
 uv sync --frozen --quiet
 mkdir -p "$(dirname "$out")"
 
-link=()
+link=(-Xlinker -lgmp)
 # Inside a nix shell (as on the arena), `cc` links against nix's glibc and
 # loader, which do not search /usr/lib. The Mojo runtime libraries need
 # libstdc++, so record the compiler's own copy as a transitive RPATH.
