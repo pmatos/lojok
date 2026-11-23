@@ -19,6 +19,7 @@ milestones and the definition of parity.
 | [docs/m1-loader.md](docs/m1-loader.md) | Loader design, malformed-input rules, measurements |
 | [docs/m2-kernel.md](docs/m2-kernel.md) | Type checker: replay rules, the three outcomes, failure rules |
 | [docs/m3-inductive.md](docs/m3-inductive.md) | Inductive blocks and the quotient as replay checks them, literal reduction, D3 |
+| [docs/m4-parity.md](docs/m4-parity.md) | Parity on every non-corpus test, the cache-verification modes, the substitution memo |
 | `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
 
 ## How the arena scores us
@@ -35,7 +36,7 @@ These are not negotiable. A false accept is the worst possible outcome.
 - The behavioural reference is the kernel source (`src/kernel/`) at the pinned nightly tag, currently `nightly-2026-11-14` from `leanprover/lean4-nightly`. It differs from both v4.35.0 and master. Follow the "Rules for matching nightly's verdicts" in [docs/prior-art.md](docs/prior-art.md).
 - When in doubt, decline (exit 2). Never reject a declaration that you merely failed to check.
 - Before changing whnf, def-eq, inductive or cache code, get the official verdict with `leanchecker --from-export FILE` from the pinned nightly toolchain (`elan toolchain install leanprover/lean4:nightly-2026-11-14`). Released toolchains such as v4.35.0 give different verdicts on 9 corner cases.
-- Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora.
+- Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora. On the corpora use `--verify-sample N --verify-budget STEPS` (full recomputation, abandoned past the budget) together with `--verify-shallow 1`; shallow mode alone misses entries that are stale together with the entries below them (see [docs/m4-parity.md](docs/m4-parity.md)).
 - Every soundness change runs the full reject suite. A false accept only shows up on input that must be rejected.
 - Treat the input as untrusted. Bounds-check every id, count and offset.
 - Do not add native reduction for anything the official kernel does not accelerate. The official kernel accelerates only Nat and String literals.
@@ -70,8 +71,10 @@ These are not negotiable. A false accept is the worst possible outcome.
 ```sh
 scripts/build.sh                    # build/lojok from main.mojo
 scripts/fetch_tests.sh              # arena tarball -> tests/arena/{good,bad}
-scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: tests/); tests/must_decide.txt must not decline
+scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: tests/), with arena timeouts; tests/must_decide.txt must not decline
 build/lojok --verify-caches FILE    # recompute every cache hit; exits 3 on a mismatch
+build/lojok --verify-sample N --verify-budget STEPS FILE  # every Nth hit, abandoned past STEPS steps
+build/lojok --verify-shallow N FILE # every Nth hit, recomputed one level deep
 build/lojok --trace FILE            # print each declaration as it is checked
 LOJOK_KEEP_GOING=1 build/lojok FILE # report every failing declaration, not just the first
 LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quotient

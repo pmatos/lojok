@@ -167,14 +167,18 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M4: Parity
 
-- All `corner-cases/` give official-nightly's verdict.
-- All `perf/` tests pass within their timeouts, single-threaded.
-- `init-prelude` and `init` accept.
-- Exit: every test except the seven corpora left for M5 matches official-nightly on a local run, within its timeout.
+**Status:** done on 2026-11-22. Details are in [docs/m4-parity.md](docs/m4-parity.md).
+
+- [x] All `corner-cases/` give official-nightly's verdict. The 30 `outcome: either` tests must get the verdict recorded in `tests/nightly_either.txt`.
+- [x] All `perf/` tests pass within their timeouts, single-threaded. `scripts/run_tests.py` applies the arena timeouts by default.
+- [x] `init-prelude` and `init` accept.
+- [x] Cache verification that finishes on the corpora: `--verify-sample N --verify-budget STEPS` and `--verify-shallow N`. Both find no mismatch on any test or corpus, and two cache mutants show that they detect real bugs.
+- [x] An open-addressing memo table for substitution and the other term traversals (12% fewer instructions on init, 16% on `app-lam`).
+- Exit: every test except the seven corpora left for M5 matches official-nightly on a local run, within its timeout. All 259 do, and `tests/must_decide.txt` keeps it that way.
 
 ### M5: Scale
 
-- `std`, `cedar`, `cslib`, `con-leche`, `reachability`, `navier-stokes-euler` and `mathlib` accept single-threaded within their timeouts and under 8 GB.
+- `std`, `cedar`, `cslib`, `con-leche`, `reachability`, `navier-stokes-euler` and `mathlib` accept single-threaded within their timeouts and under 8 GB. They already do at the end of M4: mathlib takes 41% of its timeout and 5.9 GB.
 - Exit: speed tier 1 and 2 on every corpus.
 
 ### M6: Parallel checking
