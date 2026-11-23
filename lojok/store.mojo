@@ -650,7 +650,8 @@ struct Store(Movable):
                 break
             var id = Int(v & 0xFFFF_FFFF)
             var y = self.nodes[unsafe_offset=id]
-            if self.hashes[unsafe_offset=id] == h and y.info == x.info and y.a == x.a and y.b == x.b and y.c == x.c:
+            # slots above `e` are left over from a truncate()
+            if id < e and self.hashes[unsafe_offset=id] == h and y.info == x.info and y.a == x.a and y.b == x.b and y.c == x.c:
                 return UInt32(id)
             slot = (slot + 1) & self.sc_mask
         self.sc_slots.unsafe_set(slot, (self.sc_gen << 32) | UInt64(e))
@@ -663,11 +664,15 @@ struct Store(Movable):
         var n = (self.sc_mask + 1) * 2
         self.sc_slots = List[UInt64](length=n, fill=0)
         self.sc_mask = n - 1
+        self.sc_count = 0
         for i in range(len(old)):
             var v = old[i]
             if (v >> 32) != self.sc_gen:
                 continue
             var id = Int(v & 0xFFFF_FFFF)
+            if id >= self.count:
+                continue
+            self.sc_count += 1
             var slot = Int(self.hashes[unsafe_offset=id]) & self.sc_mask
             while (self.sc_slots.unsafe_get(slot) >> 32) == self.sc_gen:
                 slot = (slot + 1) & self.sc_mask
@@ -693,6 +698,19 @@ struct Store(Movable):
         self.count = m.count
         self.sc_gen += 1
         self.sc_count = 0
+        self.nat_off.resize(m.nat_n, 0)
+        self.nat_len.resize(m.nat_n, 0)
+        self.nat_limbs.resize(m.nat_limbs, 0)
+        self.str_off.resize(m.str_n, 0)
+        self.str_len.resize(m.str_n, 0)
+        self.str_bytes.resize(m.str_bytes, 0)
+
+    def truncate(mut self, m: ScratchMark):
+        """Drop the scratch nodes made since mark m, which may be taken
+        inside a declaration. The hash-cons table keeps their slots, which
+        add_node skips and _grow_scratch drops, so the nodes before m stay
+        hash-consed."""
+        self.count = m.count
         self.nat_off.resize(m.nat_n, 0)
         self.nat_len.resize(m.nat_n, 0)
         self.nat_limbs.resize(m.nat_limbs, 0)

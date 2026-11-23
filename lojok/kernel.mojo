@@ -45,7 +45,7 @@ from lojok.nat import (
     mk_nat_lit,
 )
 from lojok.store import (
-    Store, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT,
+    Store, ScratchMark, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT,
     E_STR, E_PROJ, E_FVAR,
 )
 
@@ -142,6 +142,8 @@ struct TypeChecker(Movable):
     var vsaved_eager: Bool
     var vsaved_check_lps: Bool
     var vsaved_hits: Int
+    var vmark: ScratchMark
+    var vfv: Int
     var verified: Int
     var nocache: Int
     var mismatches: Int
@@ -212,6 +214,8 @@ struct TypeChecker(Movable):
         self.fresh = False
         self.vactive = False
         self.vsaved_hits = 0
+        self.vmark = s[].mark()
+        self.vfv = 0
         self.sv_infer_only = Dict[UInt32, UInt32]()
         self.sv_infer_check = Dict[UInt32, UInt32]()
         self.sv_whnf_core = Dict[UInt32, UInt32]()
@@ -529,6 +533,8 @@ struct TypeChecker(Movable):
         if self.fresh:
             self.vdepth += 1
             self.vsaved_hits = self.hits
+            self.vmark = self.s[].mark()
+            self.vfv = len(self.fv_type)
             self._swap_caches()
         else:
             self.nocache += 1
@@ -546,6 +552,11 @@ struct TypeChecker(Movable):
             self.hits = self.vsaved_hits
             self.vdepth -= 1
             self._swap_caches()
+            # no surviving cache entry or local refers to what the
+            # recomputation built, so its terms can go
+            self.s[].truncate(self.vmark)
+            self.fv_type.resize(self.vfv, 0)
+            self.fv_val.resize(self.vfv, 0)
             self.sv_infer_only = Dict[UInt32, UInt32]()
             self.sv_infer_check = Dict[UInt32, UInt32]()
             self.sv_whnf_core = Dict[UInt32, UInt32]()
@@ -827,8 +838,9 @@ struct TypeChecker(Movable):
                     except err:
                         self._verify_error(err)
                         return hit.value()
-                    self._end_verify()
+                    # compare first: in fresh mode _end_verify drops `want`
                     self._check_hit(hit.value(), want)
+                    self._end_verify()
                 return hit.value()
         var r = self._infer_uncached(e, infer_only)
         if self._caching():
@@ -1169,8 +1181,9 @@ struct TypeChecker(Movable):
                     except err:
                         self._verify_error(err)
                         return hit.value()
-                    self._end_verify()
+                    # compare first: in fresh mode _end_verify drops `want`
                     self._check_hit(hit.value(), want)
+                    self._end_verify()
                 return hit.value()
         var r = self._whnf_core_uncached(e, cheap_rec, cheap_proj)
         if k != E_FVAR and not cheap_rec and not cheap_proj and self._caching():
@@ -1370,8 +1383,9 @@ struct TypeChecker(Movable):
                     except err:
                         self._verify_error(err)
                         return hit.value()
-                    self._end_verify()
+                    # compare first: in fresh mode _end_verify drops `want`
                     self._check_hit(hit.value(), want)
+                    self._end_verify()
                 return hit.value()
         var r = self._whnf_uncached(e)
         if self._caching():
