@@ -14,7 +14,13 @@ With `verify_every` = N, only every Nth hit is recomputed. With `shallow`,
 the recomputation bypasses that entry alone: the entries it reaches serve as
 usual and are not verified themselves. That checks each entry against one
 step of computation, but misses entries that are wrong together with all the
-entries below them, which only a full recomputation finds.
+entries below them, which only a full recomputation finds. With `fresh`,
+the recomputation runs with caching on but against empty caches, which are
+dropped afterwards. It finds entries made wrong by anything outside the
+recomputation, such as caches kept across declarations, and shares work
+within itself, so it stays polynomial where recomputing without caches does
+not. A bug that makes the same wrong entry inside any recomputation passes
+it; the shallow mode and recomputation without caches cover that case.
 """
 
 from std.collections import Dict, Set
@@ -118,6 +124,16 @@ struct TypeChecker(Movable):
     var verify: Bool
     var verify_every: Int
     var shallow: Bool
+    var fresh: Bool
+    var vactive: Bool
+    var sv_infer_only: Dict[UInt32, UInt32]
+    var sv_infer_check: Dict[UInt32, UInt32]
+    var sv_whnf_core: Dict[UInt32, UInt32]
+    var sv_whnf: Dict[UInt32, UInt32]
+    var sv_unfold: Dict[UInt32, UInt32]
+    var sv_rhs: Dict[UInt64, UInt32]
+    var sv_success: Set[UInt64]
+    var sv_failure: Set[UInt64]
     var vdepth: Int
     var vseen: Int
     var vsteps: Int
@@ -125,6 +141,7 @@ struct TypeChecker(Movable):
     var abandoned: Int
     var vsaved_eager: Bool
     var vsaved_check_lps: Bool
+    var vsaved_hits: Int
     var verified: Int
     var nocache: Int
     var mismatches: Int
@@ -192,6 +209,17 @@ struct TypeChecker(Movable):
         self.verify = verify
         self.verify_every = 1
         self.shallow = False
+        self.fresh = False
+        self.vactive = False
+        self.vsaved_hits = 0
+        self.sv_infer_only = Dict[UInt32, UInt32]()
+        self.sv_infer_check = Dict[UInt32, UInt32]()
+        self.sv_whnf_core = Dict[UInt32, UInt32]()
+        self.sv_whnf = Dict[UInt32, UInt32]()
+        self.sv_unfold = Dict[UInt32, UInt32]()
+        self.sv_rhs = Dict[UInt64, UInt32]()
+        self.sv_success = Set[UInt64]()
+        self.sv_failure = Set[UInt64]()
         self.vdepth = 0
         self.vseen = 0
         self.vsteps = 0
@@ -263,6 +291,7 @@ struct TypeChecker(Movable):
         self.eager = False
         self.nocache = 0
         self.vdepth = 0
+        self.vactive = False
         self.clear_caches()
 
     def end_block(mut self):
@@ -465,20 +494,69 @@ struct TypeChecker(Movable):
         self.verified += 1
         return True
 
+    def _swap_caches(mut self):
+        """Exchange the caches with the saved set, which is empty
+        outside a fresh recomputation."""
+        var a = self.infer_only_cache^
+        self.infer_only_cache = self.sv_infer_only^
+        self.sv_infer_only = a^
+        var b = self.infer_check_cache^
+        self.infer_check_cache = self.sv_infer_check^
+        self.sv_infer_check = b^
+        var c = self.whnf_core_cache^
+        self.whnf_core_cache = self.sv_whnf_core^
+        self.sv_whnf_core = c^
+        var d = self.whnf_cache^
+        self.whnf_cache = self.sv_whnf^
+        self.sv_whnf = d^
+        var u = self.unfold_cache^
+        self.unfold_cache = self.sv_unfold^
+        self.sv_unfold = u^
+        var r = self.rhs_cache^
+        self.rhs_cache = self.sv_rhs^
+        self.sv_rhs = r^
+        var p = self.success^
+        self.success = self.sv_success^
+        self.sv_success = p^
+        var f = self.failure^
+        self.failure = self.sv_failure^
+        self.sv_failure = f^
+
     def _begin_verify(mut self):
         if self.shallow:
             self.vdepth += 1
+            return
+        if self.fresh:
+            self.vdepth += 1
+            self.vsaved_hits = self.hits
+            self._swap_caches()
         else:
             self.nocache += 1
-            self.vsteps = 0
-            self.vsaved_eager = self.eager
-            self.vsaved_check_lps = self.check_lps
+        self.vactive = True
+        self.vsteps = 0
+        self.vsaved_eager = self.eager
+        self.vsaved_check_lps = self.check_lps
 
     def _end_verify(mut self):
         if self.shallow:
             self.vdepth -= 1
+            return
+        if self.fresh:
+            # hits inside the recomputation are not hits of the run
+            self.hits = self.vsaved_hits
+            self.vdepth -= 1
+            self._swap_caches()
+            self.sv_infer_only = Dict[UInt32, UInt32]()
+            self.sv_infer_check = Dict[UInt32, UInt32]()
+            self.sv_whnf_core = Dict[UInt32, UInt32]()
+            self.sv_whnf = Dict[UInt32, UInt32]()
+            self.sv_unfold = Dict[UInt32, UInt32]()
+            self.sv_rhs = Dict[UInt64, UInt32]()
+            self.sv_success = Set[UInt64]()
+            self.sv_failure = Set[UInt64]()
         else:
             self.nocache -= 1
+        self.vactive = False
 
     def _verify_error(mut self, e: Error) raises:
         """A recomputation raised. Running out of budget abandons the
@@ -496,7 +574,7 @@ struct TypeChecker(Movable):
 
     @always_inline
     def _tick(mut self) raises:
-        if self.nocache > 0 and self.verify_budget > 0:
+        if self.vactive and self.verify_budget > 0:
             self.vsteps += 1
             if self.vsteps > self.verify_budget:
                 raise Error(VERIFY_BUDGET)

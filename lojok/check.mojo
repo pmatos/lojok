@@ -239,7 +239,7 @@ def _is_quot_part(tc: TypeChecker, d: Decl) -> Bool:
 
 def check_env(
     s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: String = String(),
-    verify_every: Int = 1, shallow: Bool = False, verify_budget: Int = 0,
+    verify_every: Int = 1, vmode: Int = 0, verify_budget: Int = 0,
 ) raises -> CheckResult:
     var res = CheckResult()
     var n = len(env[].decls)
@@ -254,7 +254,8 @@ def check_env(
     var failures = 0
     var tc = TypeChecker(s, env, verify)
     tc.verify_every = verify_every
-    tc.shallow = shallow
+    tc.shallow = vmode == 1
+    tc.fresh = vmode == 2
     tc.verify_budget = verify_budget
     var i = 0
     while i < n:

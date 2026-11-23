@@ -16,7 +16,7 @@ comptime SCRATCH_NODES = 1 << 28
 
 
 def usage():
-    print("usage: lojok [-j N] [--stats] [--dump] [--no-check] [--verify-caches] [--verify-sample N] [--verify-shallow N]\n"
+    print("usage: lojok [-j N] [--stats] [--dump] [--no-check] [--verify-caches] [--verify-sample N] [--verify-shallow N] [--verify-fresh N]\n"
           "             [--verify-budget STEPS] FILE.ndjson")
 
 
@@ -29,7 +29,7 @@ def main():
     var check = True
     var verify = False
     var verify_every = 1
-    var shallow = False
+    var vmode = 0
     var verify_budget = 0
     var trace = False
     var only = String()
@@ -59,7 +59,7 @@ def main():
                 exit(ERROR)
             i += 2
             continue
-        if arg == "--verify-sample" or arg == "--verify-shallow":
+        if arg == "--verify-sample" or arg == "--verify-shallow" or arg == "--verify-fresh":
             if i + 1 >= len(args):
                 usage()
                 exit(ERROR)
@@ -72,7 +72,7 @@ def main():
                 usage()
                 exit(ERROR)
             verify = True
-            shallow = arg == "--verify-shallow"
+            vmode = 1 if arg == "--verify-shallow" else (2 if arg == "--verify-fresh" else 0)
             i += 2
             continue
         if arg == "--verify-budget":
@@ -136,7 +136,7 @@ def main():
         var env = Env()
         try:
             load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls)
-            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, shallow, verify_budget)
+            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, vmode, verify_budget)
         except e:
             fallback = String(e)
         try:
@@ -160,7 +160,7 @@ def main():
         exit(REJECT)
     ls.lines = loader.lines
     ls.fast_lines = loader.fast_lines
-    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, shallow, verify_budget)
+    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, vmode, verify_budget)
 
 
 struct _CheckJob:
@@ -170,7 +170,7 @@ struct _CheckJob:
     var trace: Bool
     var only: String
     var verify_every: Int
-    var shallow: Bool
+    var vmode: Int
     var verify_budget: Int
     var result: CheckResult
     var error: String
@@ -184,7 +184,7 @@ struct _CheckJob:
         self.trace = trace
         self.only = String()
         self.verify_every = 1
-        self.shallow = False
+        self.vmode = 0
         self.verify_budget = 0
         self.result = CheckResult()
         self.error = String()
@@ -201,7 +201,7 @@ def _run_check(ctx: Int, t: Int):
             job[].trace,
             job[].only,
             job[].verify_every,
-            job[].shallow,
+            job[].vmode,
             job[].verify_budget,
         )
         job[].done = True
@@ -211,7 +211,7 @@ def _run_check(ctx: Int, t: Int):
 
 def finish(
     store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, fallback: String,
-    check: Bool, verify: Bool, trace: Bool, only: String, verify_every: Int, shallow: Bool,
+    check: Bool, verify: Bool, trace: Bool, only: String, verify_every: Int, vmode: Int,
     verify_budget: Int,
 ):
     var t1 = monotonic_ns()
@@ -240,7 +240,7 @@ def finish(
     var job = _CheckJob(Int(Pointer(to=store)), Int(Pointer(to=env)), verify, trace)
     job.only = only
     job.verify_every = verify_every
-    job.shallow = shallow
+    job.vmode = vmode
     job.verify_budget = verify_budget
     try:
         var pool = Pool(1, 1, Int(Pointer(to=job)), _run_check, CHECKER_STACK_BYTES)
