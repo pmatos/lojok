@@ -104,19 +104,28 @@ Two mutants check that the modes find real bugs:
 
 - Caching the results of cheap `whnf_core` calls. Every mode reports
   mismatches on init.
-- Keeping the caches from one declaration to the next. Full and budgeted
-  verification report mismatches on init; the shallow mode does not,
-  because every stale entry agrees with the stale entries below it.
+- Keeping the caches from one declaration to the next. Full
+  verification and budgeted verification with sample rate 1 report 2
+  mismatches on init. The shallow mode misses them, because every stale
+  entry agrees with the stale entries below it. Budgeted verification
+  with sample rate 10 misses them too, because only two hits are wrong.
+
+So only a sample rate of 1 reliably finds bugs of the second kind. On
+the corpora, only init, std and cedar have that coverage (see below).
+Denser sampling of the other corpora is open work for M5.
 
 ### Results
 
-On the small tests and fixtures, every mode found no mismatch:
+On the small tests and fixtures, no mode found a mismatch:
 
-- `--verify-caches` passed on all 347 tests outside `perf/`.
-- `--verify-sample 1 --verify-budget 100000` passed on all 391 tests.
-- On nine perf tests, verification pushed the run past the arena
-  timeout. Rerun with a one-hour limit, they passed in both the shallow
-  and the budgeted mode, with two exceptions:
+- `--verify-caches`, on an earlier build, passed on all 347 tests
+  outside `perf/`.
+- `--verify-sample 1 --verify-budget 100000` gave 371 correct verdicts
+  and the 11 expected declines. On the other nine, all perf tests, the
+  verification pushed the run past the arena timeout.
+- Those nine were rerun with a one-hour limit, with `--verify-shallow 1`
+  and with `--verify-sample 1 --verify-budget 10000`. They passed in both
+  modes, with two exceptions:
   - `app-lam` runs out of term memory in both modes, because each
     recomputation builds fresh terms that no cache knows. It passed with
     `--verify-sample 100 --verify-budget 1000`.
@@ -124,22 +133,27 @@ On the small tests and fixtures, every mode found no mismatch:
     passed with `--verify-sample 10 --verify-budget 1000`.
 
 On the corpora, both modes found no mismatch, and every corpus was
-accepted. The shallow runs used `--verify-shallow 1`. The budgeted runs
-used `--verify-budget 100000`, with the sample rate in the table.
+accepted. The shallow runs used `--verify-shallow 1` with one thread.
+The budgeted runs used `--verify-budget 100000` and the sample rate in
+the table, with `-j 4` except on reachability.
 
 | Corpus | Shallow: hits verified | Shallow: wall | Budgeted: sample | Budgeted: hits verified | Budgeted: abandoned | Budgeted: wall |
 |---|---|---|---|---|---|---|
-| init | 24.5 M | 61 s | 1 | 24.5 M | 6,308 | 486 s |
-| std | 36.3 M | 99 s | 1 | 36.3 M | 19,118 | 1,089 s |
-| cedar | 48.1 M | 105 s | 1 | 48.1 M | 14,995 | 934 s |
-| reachability | 9.1 M | 45 s | 10 | 0.9 M | 48,269 | 6,048 s |
+| init | 24.5 M | 65 s | 1 | 24.5 M | 6,308 | 977 s |
+| std | 36.3 M | 91 s | 1 | 36.3 M | 19,118 | 1,089 s |
+| cedar | 48.1 M | 102 s | 1 | 48.1 M | 14,995 | 934 s |
+| reachability | 9.1 M | 49 s | 10 | 0.9 M | 48,269 | 6,048 s |
 | con-leche | 136.4 M | 504 s | 10 | 13.6 M | 11,369 | 1,570 s |
 | cslib | 244.7 M | 843 s | 10 | 24.5 M | 9,541 | 4,207 s |
 | navier-stokes-euler | 365.1 M | 1,359 s | 10 | 36.5 M | 133,482 | 9,379 s |
 | mathlib | 992.0 M | 6,507 s | 100 | 9.9 M | 30,526 | 8,692 s |
 
-On mathlib a run with sample rate 10 did not finish within 20,000 s, so
-the table gives the run with sample rate 100.
+All runs used the final build, except the shallow runs on con-leche,
+navier-stokes-euler and mathlib. Those used the build before the memo
+table, which changed no cache.
+
+Two denser runs were stopped before they finished: mathlib at sample
+rate 10 after 20,000 s, and reachability at sample rate 1 after 12,000 s.
 
 Hits that a recomputation reaches are neither counted nor verified, so
 the shallow mode verifies fewer hits than the run makes. The budgeted
