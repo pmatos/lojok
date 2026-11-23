@@ -26,7 +26,8 @@ from lojok.env import (
 from lojok.expr import (
     kind, is_binder, has_fvar, has_lparam, has_loose_bvars, mk_app, mk_binder,
     mk_let, mk_sort, mk_const, mk_bvar, mk_fvar, mk_proj, mk_app_n, mk_rev_app,
-    get_app_fn, get_app_num_args, get_app_args, get_app_rev_args, instantiate_n,
+    get_app_fn, get_app_num_args, get_app_arg, get_app_args, get_app_rev_args,
+    replace_app_fn, instantiate_n,
     instantiate_rev_n, instantiate1, instantiate_rev, lower_loose_bvars,
     has_loose_bvar, abstract, level_list_items, instantiate_lparams,
     cheap_beta_reduce, expr_eq, show,
@@ -110,6 +111,7 @@ struct TypeChecker(Movable):
     var whnf_core_cache: Dict[UInt32, UInt32]
     var whnf_cache: Dict[UInt32, UInt32]
     var unfold_cache: Dict[UInt32, UInt32]
+    var rhs_cache: Dict[UInt64, UInt32]
     var success: Set[UInt64]
     var failure: Set[UInt64]
     var eager: Bool
@@ -127,6 +129,7 @@ struct TypeChecker(Movable):
     var nocache: Int
     var mismatches: Int
     var hits: Int
+    var lists: List[List[UInt32]]
     var nat_max: UInt64
     var nat_ops: Int
     """Nat literal operations computed, and how many had an operand or
@@ -182,6 +185,7 @@ struct TypeChecker(Movable):
         self.whnf_core_cache = Dict[UInt32, UInt32]()
         self.whnf_cache = Dict[UInt32, UInt32]()
         self.unfold_cache = Dict[UInt32, UInt32]()
+        self.rhs_cache = Dict[UInt64, UInt32]()
         self.success = Set[UInt64]()
         self.failure = Set[UInt64]()
         self.eager = False
@@ -199,6 +203,7 @@ struct TypeChecker(Movable):
         self.nocache = 0
         self.mismatches = 0
         self.hits = 0
+        self.lists = List[List[UInt32]]()
         self.nat_max = nat_max_size()
         self.nat_ops = 0
         self.nat_big_ops = 0
@@ -266,6 +271,18 @@ struct TypeChecker(Movable):
         self.tmp_by_name = Dict[UInt32, Int]()
         self.cur_block = NONE
 
+    def take_list(mut self) -> List[UInt32]:
+        """An empty scratch list; give it back with give_list."""
+        if len(self.lists) == 0:
+            return List[UInt32](capacity=16)
+        var l = self.lists.pop()
+        l.clear()
+        return l^
+
+    def give_list(mut self, var l: List[UInt32]):
+        if len(self.lists) < 64:
+            self.lists.append(l^)
+
     def clear_caches(mut self):
         """A new official type checker: the inductive check makes one per
         call, so its caches never outlive a phase."""
@@ -274,6 +291,7 @@ struct TypeChecker(Movable):
         self.whnf_core_cache = Dict[UInt32, UInt32]()
         self.whnf_cache = Dict[UInt32, UInt32]()
         self.unfold_cache = Dict[UInt32, UInt32]()
+        self.rhs_cache = Dict[UInt64, UInt32]()
         self.success = Set[UInt64]()
         self.failure = Set[UInt64]()
 
@@ -364,6 +382,22 @@ struct TypeChecker(Movable):
 
     def num_levels(self, ll: UInt32) -> Int:
         return Int(self.s[].ll_len.unsafe_get(Int(ll)))
+
+    def inst_rule_rhs(mut self, d: Decl, rhs: UInt32, ll: UInt32) raises -> UInt32:
+        """A recursor rule's right-hand side at the levels `ll`, cached:
+        iota reduction instantiates the same few rules many times."""
+        var key = (UInt64(rhs) << 32) | UInt64(ll)
+        if self._caching():
+            var hit = self.rhs_cache.get(key)
+            if hit:
+                self.hits += 1
+                if self._verify_hit():
+                    self._check_hit(hit.value(), instantiate_lparams(self.s, rhs, self.decl_lparams(d), self.levels(ll)))
+                return hit.value()
+        var r = instantiate_lparams(self.s, rhs, self.decl_lparams(d), self.levels(ll))
+        if self._caching():
+            self.rhs_cache[key] = r
+        return r
 
     def inst_type_lparams(mut self, d: Decl, ll: UInt32) raises -> UInt32:
         if self.num_levels(ll) == 0 or not has_lparam(self.s, d.type):
@@ -900,12 +934,11 @@ struct TypeChecker(Movable):
         var d = self.decl(ri)
         if d.kind != D_REC:
             return NONE
-        var rec_args = List[UInt32]()
-        _ = get_app_args(self.s, e, rec_args)
         var major_idx = Int(d.n0 + d.n2 + d.n3 + d.n1)
-        if major_idx >= len(rec_args):
+        var nargs = get_app_num_args(self.s, e)
+        if major_idx >= nargs:
             return NONE
-        var major = rec_args[major_idx]
+        var major = get_app_arg(self.s, e, nargs - 1 - major_idx)
         if d.k:
             major = self.to_cnstr_when_k(d, major, cheap_rec, cheap_proj)
         if not self.is_prop(self.infer(major)):
@@ -929,20 +962,26 @@ struct TypeChecker(Movable):
             return NONE
         var rl = self.rule(d, rule_j)
         var nfields = Int(rl[1])
-        var major_args = List[UInt32]()
+        var major_args = self.take_list()
         _ = get_app_args(self.s, major, major_args)
         if nfields > len(major_args):
+            self.give_list(major_args^)
             return NONE
         if self.num_levels(self.s[].b(rec_fn)) != Int(d.lparams_len):
+            self.give_list(major_args^)
             return NONE
+        var rec_args = self.take_list()
+        _ = get_app_args(self.s, e, rec_args)
         var rhs = rl[2]
         if d.lparams_len > 0 and has_lparam(self.s, rhs):
-            rhs = instantiate_lparams(self.s, rhs, self.decl_lparams(d), self.levels(self.s[].b(rec_fn)))
+            rhs = self.inst_rule_rhs(d, rhs, self.s[].b(rec_fn))
         rhs = mk_app_n(self.s, rhs, rec_args, 0, Int(d.n0 + d.n2 + d.n3))
         var nparams = len(major_args) - nfields
         rhs = mk_app_n(self.s, rhs, major_args, nparams, nfields)
         if len(rec_args) > major_idx + 1:
             rhs = mk_app_n(self.s, rhs, rec_args, major_idx + 1, len(rec_args) - major_idx - 1)
+        self.give_list(rec_args^)
+        self.give_list(major_args^)
         return rhs
 
     # ------------------------------------------------------------------
@@ -1070,23 +1109,26 @@ struct TypeChecker(Movable):
                 return self.whnf_core(m, cheap_rec, cheap_proj)
             return e
         if k == E_APP:
-            var rev = List[UInt32]()
-            var f0 = get_app_rev_args(self.s, e, rev)
+            var f0 = get_app_fn(self.s, e)
             var f = self.whnf_core(f0, cheap_rec, cheap_proj)
             if kind(self.s, f) == E_LAM:
+                var rev = self.take_list()
+                _ = get_app_rev_args(self.s, e, rev)
                 var m = 1
                 var num_args = len(rev)
                 while kind(self.s, self.s[].b(f)) == E_LAM and m < num_args:
                     f = self.s[].b(f)
                     m += 1
                 var body = instantiate_n(self.s, self.s[].b(f), rev, num_args - m, m)
-                return self.whnf_core(mk_rev_app(self.s, body, num_args - m, rev), cheap_rec, cheap_proj)
+                var red = mk_rev_app(self.s, body, num_args - m, rev)
+                self.give_list(rev^)
+                return self.whnf_core(red, cheap_rec, cheap_proj)
             if f == f0:
                 var r = self.reduce_recursor(e, cheap_rec, cheap_proj)
                 if r != NONE:
                     return self.whnf_core(r, cheap_rec, cheap_proj)
                 return e
-            return self.whnf_core(mk_rev_app(self.s, f, len(rev), rev), cheap_rec, cheap_proj)
+            return self.whnf_core(replace_app_fn(self.s, e, f), cheap_rec, cheap_proj)
         # let
         return self.whnf_core(instantiate1(self.s, self.s[].c(e), self.s[].b(e)), cheap_rec, cheap_proj)
 
@@ -1127,12 +1169,10 @@ struct TypeChecker(Movable):
 
     def unfold_definition(mut self, e: UInt32) raises -> UInt32:
         if kind(self.s, e) == E_APP:
-            var rev = List[UInt32]()
-            var f0 = get_app_rev_args(self.s, e, rev)
-            var f = self.unfold_definition_core(f0)
+            var f = self.unfold_definition_core(get_app_fn(self.s, e))
             if f == NONE:
                 return NONE
-            return mk_rev_app(self.s, f, len(rev), rev)
+            return replace_app_fn(self.s, e, f)
         return self.unfold_definition_core(e)
 
     def is_const_named(self, e: UInt32, name: UInt32) -> Bool:

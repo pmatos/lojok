@@ -19,6 +19,7 @@ id assignment.
 from std.sys.intrinsics import prefetch
 
 from lojok.io import BytePtr, reserve, release
+from lojok.memo import Memo
 
 comptime NONE: UInt32 = 0xFFFF_FFFF
 
@@ -162,6 +163,9 @@ struct Store(Movable):
     var sc_gen: UInt64
     var sc_count: Int
 
+    # memo tables of finished traversals, kept for reuse
+    var memos: List[Memo]
+
     # literals
     var nat_off: List[UInt32]
     var nat_len: List[UInt32]
@@ -198,6 +202,7 @@ struct Store(Movable):
         self.sc_mask = (1 << 16) - 1
         self.sc_gen = 1
         self.sc_count = 0
+        self.memos = List[Memo]()
         self.nat_off = List[UInt32]()
         self.nat_len = List[UInt32]()
         self.nat_limbs = List[UInt64]()
@@ -667,6 +672,17 @@ struct Store(Movable):
             while (self.sc_slots.unsafe_get(slot) >> 32) == self.sc_gen:
                 slot = (slot + 1) & self.sc_mask
             self.sc_slots.unsafe_set(slot, v)
+
+    def take_memo(mut self) -> Memo:
+        if len(self.memos) == 0:
+            return Memo()
+        var m = self.memos.pop()
+        m.reset()
+        return m^
+
+    def give_memo(mut self, var m: Memo):
+        if len(m.keys) <= (1 << 18) and len(self.memos) < 64:
+            self.memos.append(m^)
 
     def mark(self) -> ScratchMark:
         return ScratchMark(self.count, len(self.nat_off), len(self.nat_limbs), len(self.str_off), len(self.str_bytes))
