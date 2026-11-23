@@ -263,7 +263,7 @@ def check_env(
         var is_block = d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC
         if is_block:
             next = _block_end(env, i)
-        if only.byte_length() > 0 and s[].name_to_string(d.name) != only:
+        if only.byte_length() > 0 and d.kind != D_QUOT and s[].name_to_string(d.name) != only:
             i = next
             continue
         if _is_quot_part(tc, d):
