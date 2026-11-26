@@ -251,6 +251,20 @@ def check_env(
     var keep_going = getenv("LOJOK_KEEP_GOING").byte_length() > 0
     # debugging aid: check only inductive blocks and the quotient
     var blocks_only = getenv("LOJOK_BLOCKS_ONLY").byte_length() > 0
+    # verification aid: with K/N, check every block and the quotient but
+    # only the other declarations whose index is K mod N. Caches live for
+    # one declaration, so N such runs together verify the hits of one run.
+    var shard_k = 0
+    var shard_n = 1
+    var shard = getenv("LOJOK_SHARD")
+    if shard.byte_length() > 0:
+        var parts = shard.split("/")
+        if len(parts) != 2:
+            raise Error("LOJOK_SHARD must be K/N")
+        shard_k = Int(String(parts[0]))
+        shard_n = Int(String(parts[1]))
+        if shard_n < 1 or shard_k < 0 or shard_k >= shard_n:
+            raise Error("LOJOK_SHARD must be K/N with 0 <= K < N")
     var failures = 0
     var tc = TypeChecker(s, env, verify)
     tc.verify_every = verify_every
@@ -277,6 +291,10 @@ def check_env(
             i = next
             continue
         if blocks_only and not is_block and d.kind != D_QUOT:
+            res.skipped += 1
+            i = next
+            continue
+        if shard_n > 1 and not is_block and d.kind != D_QUOT and i % shard_n != shard_k:
             res.skipped += 1
             i = next
             continue

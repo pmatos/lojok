@@ -20,6 +20,7 @@ milestones and the definition of parity.
 | [docs/m2-kernel.md](docs/m2-kernel.md) | Type checker: replay rules, the three outcomes, failure rules |
 | [docs/m3-inductive.md](docs/m3-inductive.md) | Inductive blocks and the quotient as replay checks them, literal reduction, D3 |
 | [docs/m4-parity.md](docs/m4-parity.md) | Parity on every non-corpus test, the cache-verification modes, the substitution memo |
+| [docs/m5-scale.md](docs/m5-scale.md) | Speed tiers 1 and 2 on every corpus, allocation work, fresh cache verification |
 | `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
 
 ## How the arena scores us
@@ -36,7 +37,7 @@ These are not negotiable. A false accept is the worst possible outcome.
 - The behavioural reference is the kernel source (`src/kernel/`) at the pinned nightly tag, currently `nightly-2026-11-14` from `leanprover/lean4-nightly`. It differs from both v4.35.0 and master. Follow the "Rules for matching nightly's verdicts" in [docs/prior-art.md](docs/prior-art.md).
 - When in doubt, decline (exit 2). Never reject a declaration that you merely failed to check.
 - Before changing whnf, def-eq, inductive or cache code, get the official verdict with `leanchecker --from-export FILE` from the pinned nightly toolchain (`elan toolchain install leanprover/lean4:nightly-2026-11-14`). Released toolchains such as v4.35.0 give different verdicts on 9 corner cases.
-- Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora. On the corpora use `--verify-sample N --verify-budget STEPS` (full recomputation, abandoned past the budget) together with `--verify-shallow 1`; shallow mode alone misses entries that are stale together with the entries below them (see [docs/m4-parity.md](docs/m4-parity.md)).
+- Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora. On the corpora use `--verify-fresh 1` (recomputation against empty caches) together with `--verify-shallow 1`, and on `tests/` also `--verify-caches` (recomputation without caches). Each mode misses a kind of bug that another finds; see [docs/m4-parity.md](docs/m4-parity.md) and [docs/m5-scale.md](docs/m5-scale.md).
 - Every soundness change runs the full reject suite. A false accept only shows up on input that must be rejected.
 - Treat the input as untrusted. Bounds-check every id, count and offset.
 - Do not add native reduction for anything the official kernel does not accelerate. The official kernel accelerates only Nat and String literals.
@@ -75,9 +76,12 @@ scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: te
 build/lojok --verify-caches FILE    # recompute every cache hit; exits 3 on a mismatch
 build/lojok --verify-sample N --verify-budget STEPS FILE  # every Nth hit, abandoned past STEPS steps
 build/lojok --verify-shallow N FILE # every Nth hit, recomputed one level deep
+build/lojok --verify-fresh N FILE   # every Nth hit, recomputed against empty caches
 build/lojok --trace FILE            # print each declaration as it is checked
+build/lojok --only NAME FILE        # check one declaration (and the quotient)
 LOJOK_KEEP_GOING=1 build/lojok FILE # report every failing declaration, not just the first
 LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quotient
+LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker nightly-2026-11-14 (cached)
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts and dumps, tiny chunks included
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`
@@ -96,7 +100,7 @@ scripts/arena_baseline.py           # the arena numbers we compete against
 
 - The arena tarball (`lean-arena-tests.tar.gz` on the arena site) has 225 small tests under `good/` and `bad/`. It holds only one corner-case test and none of the large corpora. Generate the rest with the arena's `lka.py build-test`. Our own fixtures go under `tests/`.
 - The large corpora (`init`, `std`, `mathlib`, ...) are regenerated with `lean4export` and are never committed.
-- Measure instructions with `perf stat -e instructions:u`. Also record wall time, CPU time and max RSS with `/usr/bin/time -v`.
+- Measure instructions with `perf stat -e instructions:u`. `perf record` is not permitted here; profile with callgrind on a build made with `MOJO_FLAGS="--target-cpu x86-64-v3 --debug-level line-tables" scripts/build.sh OUT` (valgrind rejects the AVX-512 code of a native build). Also record wall time, CPU time and max RSS with `/usr/bin/time -v`.
 - The runner has 16 GB of RAM and no address-space cap. Do not cap address space (`ulimit -v`): mapping mathlib and reserving id ranges need far more address space than RAM. `scripts/run_tests.py` records peak RSS instead; the target is under 8 GB on mathlib.
 - Optimise by measure, change, re-measure. Report the delta after each change.
 - Never compare timings of a run that skipped ahead to a declaration with a full run. Caches start cold in the first.

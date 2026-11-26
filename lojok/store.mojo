@@ -678,6 +678,35 @@ struct Store(Movable):
                 slot = (slot + 1) & self.sc_mask
             self.sc_slots.unsafe_set(slot, v)
 
+    def _sc_delete(mut self, id: Int):
+        """Delete the hash-cons slot of node id, if it has one, by backward
+        shift: later entries of the probe run move up, so no lookup stops
+        early at the hole."""
+        var want = (self.sc_gen << 32) | UInt64(id)
+        var i = Int(self.hashes[unsafe_offset=id]) & self.sc_mask
+        while True:
+            var v = self.sc_slots.unsafe_get(i)
+            if (v >> 32) != self.sc_gen:
+                return
+            if v == want:
+                break
+            i = (i + 1) & self.sc_mask
+        var j = i
+        while True:
+            j = (j + 1) & self.sc_mask
+            var v = self.sc_slots.unsafe_get(j)
+            if (v >> 32) != self.sc_gen:
+                break
+            var home = Int(self.hashes[unsafe_offset=Int(v & 0xFFFF_FFFF)]) & self.sc_mask
+            # v stays if its home lies cyclically in (i, j]
+            var stays = (i < home and home <= j) if i <= j else (i < home or home <= j)
+            if stays:
+                continue
+            self.sc_slots.unsafe_set(i, v)
+            i = j
+        self.sc_slots.unsafe_set(i, 0)
+        self.sc_count -= 1
+
     def take_memo(mut self) -> Memo:
         if len(self.memos) == 0:
             return Memo()
@@ -707,9 +736,13 @@ struct Store(Movable):
 
     def truncate(mut self, m: ScratchMark):
         """Drop the scratch nodes made since mark m, which may be taken
-        inside a declaration. The hash-cons table keeps their slots, which
-        add_node skips and _grow_scratch drops, so the nodes before m stay
-        hash-consed."""
+        inside a declaration. Their hash-cons slots are deleted, so the
+        nodes before m stay hash-consed and the table does not fill with
+        dead entries."""
+        var id = self.count - 1
+        while id >= Int(m.count):
+            self._sc_delete(id)
+            id -= 1
         self.count = m.count
         self.nat_off.resize(m.nat_n, 0)
         self.nat_len.resize(m.nat_n, 0)

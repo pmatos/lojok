@@ -178,9 +178,13 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M5: Scale
 
-- `std`, `cedar`, `cslib`, `con-leche`, `reachability`, `navier-stokes-euler` and `mathlib` accept single-threaded within their timeouts and under 8 GB. They already do at the end of M4: mathlib takes 41% of its timeout and 5.9 GB.
-- Budgeted cache verification at sample rate 1 on `reachability`, `con-leche`, `cslib`, `navier-stokes-euler` and `mathlib`, which M4 only sampled at 1 in 10 or 1 in 100. This needs a cheaper recomputation or a smaller budget.
-- Exit: speed tier 1 and 2 on every corpus.
+**Status:** done on 2026-11-25. Details are in [docs/m5-scale.md](docs/m5-scale.md).
+
+- [x] `std`, `cedar`, `cslib`, `con-leche`, `reachability`, `navier-stokes-euler` and `mathlib` accept single-threaded within their timeouts and under 8 GB. Mathlib now takes 17% of its timeout and 5.8 GiB.
+- [x] Cache verification at sample rate 1 on every corpus. `--verify-fresh 1` (recomputation against empty caches) and `--verify-shallow 1` find no mismatch. Fresh mode verified every hit of six corpora without a budget. Reachability used `--verify-budget 10000` (4.1% abandoned), and so did the last thirty-second of mathlib's declarations (600,359 abandoned, 0.06% of mathlib's hits). Mathlib ran in eight shards with `LOJOK_SHARD`, since checking is single-threaded.
+- [x] Fresh verification frees each recomputation's terms and their hash-cons slots, so it no longer runs out of term memory.
+- [x] Allocation work in `whnf_core`, the memo tables and recursor rules: 26 to 45% fewer instructions than at M4 on every corpus.
+- Exit: speed tier 1 and 2 on every corpus. Met: every corpus takes at most 17% of its timeout, and needs 23 to 54% fewer instructions than `official-nightly` (mathlib 7,093 G against 9,815 G).
 
 ### M6: Parallel checking
 
