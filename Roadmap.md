@@ -4,7 +4,8 @@
 
 Build a Lean 4 kernel in Mojo that:
 
-1. gives the same verdict as `official-nightly` on every arena test, and
+1. gives the expected verdict on every accept/reject arena test, and the verdict of
+   `leanchecker` v4.36.0 on every `outcome: either` test, and
 2. checks mathlib with fewer instructions than any other arena checker, using
    threads to keep wall time low.
 
@@ -50,9 +51,11 @@ regressions, 10 other and 9 real-world corpora. `official-nightly` gets all
 **Required:** every accept/reject test is correct, with no decline, timeout or
 error, and no verdict changes with the thread count.
 
-**Parity (required, per D1):** on every `either` test we give the same verdict as
-`official-nightly`. No fast kernel does this today. On the 30 `either` tests,
-the number that disagree with nightly is:
+**Parity (required, per D1):** on every `either` test we give the verdict of
+`leanchecker` v4.36.0, the kernel of the Lean release that produced the
+exports. Where v4.36.0 does not terminate, lojok must not give a verdict
+either. Until 2026-11-26 the target was `official-nightly`. On the 30
+`either` tests, the number that disagree with nightly is:
 
 | Checker | Disagreements |
 |---|---:|
@@ -63,8 +66,9 @@ the number that disagree with nightly is:
 | pestka | 7 |
 
 Most disagreements are eta rules (unit-like structures, `eta-ctor`, structure
-eta on recursor majors) that changed in the kernel after v4.35.0. Nightly may
-change again, so the parity target is pinned to a nightly tag. See decision D1.
+eta on recursor majors) that changed in the kernel after v4.36.0. v4.36.0
+disagrees with the nightly on 9 of them, the same count as v4.35.0. See
+decision D1.
 
 **Speed tiers**, each a milestone of its own:
 
@@ -143,7 +147,7 @@ Each milestone ends with its exit criteria met and measured.
 **Status:** done on 2026-11-22. Details are in [docs/m2-kernel.md](docs/m2-kernel.md).
 
 - [x] Levels: normalisation, equivalence and `≥`, ported from the official `level.cpp`.
-- [x] `infer`, `whnf` (beta, delta, zeta, projection) and def-eq with lazy delta reduction, ported from the official `type_checker.cpp` in its order, including proof irrelevance, function eta, struct eta and extended unit-like eta.
+- [x] `infer`, `whnf` (beta, delta, zeta, projection) and def-eq with lazy delta reduction, ported from the official `type_checker.cpp` in its order, including proof irrelevance, function eta, struct eta and extended unit-like eta. (These were nightly's rules; v4.36.0's replaced them on 2026-11-26.)
 - [x] Declaration checks for axioms, definitions, theorems and opaques, with duplicate and universe-parameter checks. They follow the official replay: unsafe and partial constants are never checked and count as absent, and a self-reference fails.
 - [x] Each declaration ends ok, failed or unknown. Anything not ported yet (recursor and quotient reduction, the Nat and String literal extensions, inductive declarations) makes it unknown, which can only lead to a decline.
 - [x] `--verify-caches` recomputes every cache hit; no mismatch on any small test, on init or on std.
@@ -169,7 +173,7 @@ Each milestone ends with its exit criteria met and measured.
 
 **Status:** done on 2026-11-22. Details are in [docs/m4-parity.md](docs/m4-parity.md).
 
-- [x] All `corner-cases/` give official-nightly's verdict. The 30 `outcome: either` tests must get the verdict recorded in `tests/nightly_either.txt`.
+- [x] All `corner-cases/` give the reference verdict. The 30 `outcome: either` tests must get the verdict recorded in `tests/reference_either.txt` (nightly-2026-11-14 until 2026-11-26, v4.36.0 since).
 - [x] All `perf/` tests pass within their timeouts, single-threaded. `scripts/run_tests.py` applies the arena timeouts by default.
 - [x] `init-prelude` and `init` accept.
 - [x] Cache verification that finishes on the corpora: `--verify-sample N --verify-budget STEPS` and `--verify-shallow N`. Neither finds a mismatch on any test or corpus. Two cache mutants show what each mode detects: only full recomputation at sample rate 1 finds caches kept across declarations, and five corpora have only been sampled at 1 in 10 or 1 in 100.
@@ -230,7 +234,7 @@ D3, D4 and D5 are settled by measurement, not by preference (decided 2026-11-21)
 | # | Question | Recommendation |
 |---|---|---|
 | D0 | What does "fastest" mean: arena rank (mathlib instructions, where threads cannot help), wall time (where threads help), or both? | **Decided 2026-11-21: both.** Instructions decide the rank. Wall time is what users feel and where threads and Mojo help. Report both for every measurement. |
-| D1 | Must `either` tests match official-nightly, or is any verdict fine? | **Decided 2026-11-21: match nightly**, pinned to one nightly tag (now `nightly-2026-11-14`) and re-checked whenever the arena bumps it. No other fast kernel does this. |
+| D1 | Must `either` tests match a reference kernel, or is any verdict fine? | **Decided 2026-11-21: match nightly**, pinned to `nightly-2026-11-14`. **Changed 2026-11-26: match `leanchecker` v4.36.0**, the kernel of the release that produced the exports. It differs from the nightly on 9 corner cases; on 2 of them v4.36.0 does not terminate, so lojok must time out or decline there. |
 | D2 | Reduction engine: official substitution algorithm, NbE, or both? | Both. Build the reference engine first (M2–M4) for parity and as a test oracle. Then build the NbE engine (M7) and switch to it one feature at a time, with differential testing. All three instruction leaders use NbE. pestka, which substitutes, needs about 3× gruszka's instructions, though the two also differ in language and caching. |
 | D3 | Bignum: own implementation or libgmp through FFI? | **Decided in M3: libgmp for multi-limb multiplication, division, modulo, gcd and powers; Mojo for single-limb values, addition, subtraction, comparison, bitwise operations and shifts.** On init, 699 of 163,291 Nat operations have a multi-limb operand, so the choice cannot move the instruction count. |
 | D4 | Default thread count for the arena entry | **Decided in M6 by the D0 rule: `-j 1`.** Threads add 0.75% instructions on mathlib at `-j 4` and 0.78% at `-j 8`, far above the noise of repeated runs (under 0.02%). Mathlib takes 17% of its timeout single-threaded. |

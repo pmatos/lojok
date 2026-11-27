@@ -2,7 +2,7 @@
 # M3: all of tutorial/, bugs/ and other/, plus the metadata fixtures, which
 # replay accepts because it never compares numIndices or isRec.
 # M4: all of perf/ and corner-cases/, init-prelude and init. Corner cases
-# must get the official verdict listed in tests/nightly_either.txt.
+# must get the reference verdict listed in tests/reference_either.txt.
 tests/arena/bad/bugs/closure-level-subst.ndjson
 tests/arena/bad/bugs/constlevels.ndjson
 tests/arena/bad/bugs/ctor-num-fields.ndjson

@@ -80,10 +80,13 @@ extensions and inductive declarations were not ported yet and reached
 
 Ported in full: levels (`normalize`, `is_equivalent`, `is_geq`, the
 simplifying `mk_max` and `mk_imax`), inference for every expression kind,
-`whnf_core` and `whnf`, lazy delta reduction with nightly's hint order and
+`whnf_core` and `whnf`, lazy delta reduction with the official hint order and
 same-definition argument shortcut, the conversion order including proof
-irrelevance before cheap `whnf_core`, function eta, structure eta with
-padding, extended unit-like eta, and projections.
+irrelevance, function eta, structure eta, unit-like eta, and projections.
+M2 followed nightly-2026-11-14. Since 2026-11-26 lojok follows v4.36.0:
+proof irrelevance after cheap `whnf_core`, structure eta only on full
+constructor applications, and unit-like eta only for constructors without
+fields.
 
 ## Terms
 

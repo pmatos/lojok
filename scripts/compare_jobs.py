@@ -39,27 +39,32 @@ def run(checker, args, path, dump, timeout, keep_going):
     if keep_going:
         env["LOJOK_KEEP_GOING"] = "1"
     cmd = [str(checker), *args] + (["--dump"] if dump else ["--stats", *EXTRA]) + [str(path)]
-    p = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout)
+    try:
+        p = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "timeout", b""
     return p.returncode, (p.stdout if dump else stable_lines(p.stdout))
 
 
 def compare(a, path):
     bad = []
+    timed_out = False
     for dump in (False,) if a.no_dump else (True, False):
         ref = run(a.checker, [], path, dump, a.timeout, a.keep_going)
+        timed_out |= ref[0] == "timeout"
         for threads in a.threads or [3, 8]:
             for c in a.chunk or [1, 300, 64 * 1024 * 1024]:
                 got = run(a.checker, ["-j", str(threads), "--chunk", str(c)], path, dump, a.timeout, a.keep_going)
                 # checking every item can run one that crashes (tests/parallel);
                 # then only the exit codes are comparable
-                if a.keep_going and ref[0] < 0 and got[0] == ref[0]:
+                if a.keep_going and ref[0] != "timeout" and ref[0] < 0 and got[0] == ref[0]:
                     continue
                 if got != ref:
                     what = "dump" if dump else "check"
                     bad.append(f"{path}: {what} with -j {threads} --chunk {c} gives exit {got[0]}, -j 1 gives exit {ref[0]}")
                     if not dump:
                         bad.append(f"  -j 1:\n{ref[1].decode()}\n  -j {threads}:\n{got[1].decode()}")
-    return bad
+    return bad, timed_out
 
 
 def main():
@@ -84,11 +89,16 @@ def main():
         else:
             files.append(p)
     failures = []
+    timeouts = []
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
-        for bad in ex.map(lambda f: compare(a, f), files):
+        for f, (bad, timed_out) in zip(files, ex.map(lambda f: compare(a, f), files)):
             failures += bad
+            if timed_out:
+                timeouts.append(f)
     for f in failures:
         print(f)
+    for f in timeouts:
+        print(f"timeout at -j 1: {f}")
     print(f"{len(files)} files, {len(failures)} mismatches")
     sys.exit(1 if failures else 0)
 

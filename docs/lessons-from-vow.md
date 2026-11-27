@@ -34,7 +34,7 @@ nightly's `src/kernel/`, the source wins.
 - **Prod and PProd.** lean4export writes many `Prod` field accesses as `Proj(PProd, i, x)`. Def-eq has to relate projections with recursor applications across these structure types. Do not turn stuck recursors into projections inside whnf, because that makes reduction depend on the side.
 - **Levels.** Never change the canonical form that `max` or `imax` produce while building terms. Add equivalences to level comparison only. Normalise levels the way the official kernel does (`is_equivalent` and `is_geq`).
 - **No native SInt, UInt or BitVec reduction.** The official kernel accelerates only Nat and String literals. Fixed-width integers reduce through `BitVec → Fin → Nat` with ordinary delta, projection and iota.
-- **Structure eta for stuck recursors.** Vow eta-expanded the major premise when `S.rec` was stuck on a single-constructor structure. Nightly does this only for recursors with large elimination, and never whnf's a Prop major, so follow `inductive.h` instead.
+- **Structure eta for stuck recursors.** Vow eta-expanded the major premise when `S.rec` was stuck on a single-constructor structure. The official kernel (v4.36.0) always whnfs the major and does this only when the major's type is not a Prop, so follow `inductive.h` instead.
 - **Proof irrelevance needs the type of the type.** Check that the inferred type is a `Prop` before comparing two proofs as equal.
 
 ## Process lessons

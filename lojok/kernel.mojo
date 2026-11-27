@@ -1,5 +1,5 @@
 """The reference type checker: a port of the official kernel's
-`type_checker.cpp` at nightly-2026-11-14. Function names and the order of
+`type_checker.cpp` at v4.36.0. Function names and the order of
 every test follow the C++ source, so the two can be read side by side.
 
 Anything lojok cannot decide goes through `unsupported`, which marks the
@@ -1039,10 +1039,8 @@ struct TypeChecker(Movable):
         var e_type = self._rec_whnf(self.infer(e), cheap_rec, cheap_proj)
         if not self.is_const_named(get_app_fn(self.s, e_type), induct):
             return e
-        if d.all_len == 0:
-            self.unsupported("recursor with an empty `all` list")
-        var first = self.get_const(self.env[].ids[Int(d.all_off)])
-        if d.lparams_len == first.lparams_len:
+        # v4.36.0: zero is tested up to normalization, `imax 1 0` is Prop
+        if self.is_prop(e_type):
             return e
         return self.expand_eta_struct(e_type, e)
 
@@ -1063,8 +1061,7 @@ struct TypeChecker(Movable):
         var major = get_app_arg(self.s, e, nargs - 1 - major_idx)
         if d.k:
             major = self.to_cnstr_when_k(d, major, cheap_rec, cheap_proj)
-        if not self.is_prop(self.infer(major)):
-            major = self._rec_whnf(major, cheap_rec, cheap_proj)
+        major = self._rec_whnf(major, cheap_rec, cheap_proj)
         var mk = kind(self.s, major)
         if mk == E_NAT:
             major = self.nat_lit_to_constructor(major)
@@ -1510,31 +1507,21 @@ struct TypeChecker(Movable):
     def try_eta_expansion(mut self, t: UInt32, s: UInt32) raises -> Bool:
         return self.try_eta_expansion_core(t, s) or self.try_eta_expansion_core(s, t)
 
-    def try_eta_struct_core(mut self, t0: UInt32, s0: UInt32) raises -> Bool:
-        var t = t0
-        var s = s0
+    def try_eta_struct_core(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        """v4.36.0: only a full constructor application, `mk t.1 ... t.n`."""
         var sf = get_app_fn(self.s, s)
         if kind(self.s, sf) != E_CONST:
             return False
         var sf_info = self.get_const(self.s[].a(sf))
         if sf_info.kind != D_CTOR:
             return False
+        var nparams = Int(sf_info.n2)
+        if get_app_num_args(self.s, s) != nparams + Int(sf_info.n3):
+            return False
         if not self.is_non_rec_structure(sf_info.n0):
             return False
-        var t_type = self.infer(t)
-        var s_type = self.infer(s)
-        if not self.is_def_eq(t_type, s_type):
+        if not self.is_def_eq(self.infer(t), self.infer(s)):
             return False
-        var nparams = Int(sf_info.n2)
-        var num_ctor_args = nparams + Int(sf_info.n3)
-        if get_app_num_args(self.s, s) < num_ctor_args:
-            var fvars = List[UInt32]()
-            while kind(self.s, s_type) == E_PI:
-                var x = self.mk_local(self.s[].a(s_type), NONE)
-                fvars.append(x)
-                s_type = instantiate1(self.s, self.s[].b(s_type), x)
-            t = mk_app_n(self.s, t, fvars, 0, len(fvars))
-            s = mk_app_n(self.s, s, fvars, 0, len(fvars))
         var s_args = List[UInt32]()
         _ = get_app_args(self.s, s, s_args)
         for i in range(nparams, len(s_args)):
@@ -1721,38 +1708,16 @@ struct TypeChecker(Movable):
             return r
         return self.try_string_lit_expansion_core(s, t)
 
-    def is_unit_like(mut self, t: UInt32) raises -> Bool:
-        var args = List[UInt32]()
-        var I = self.whnf(t)
-        while kind(self.s, I) == E_PI:
-            var x = self.mk_local(self.s[].a(I), NONE)
-            I = self.whnf(instantiate1(self.s, self.s[].b(I), x))
-        I = get_app_args(self.s, I, args)
-        if kind(self.s, I) != E_CONST:
-            return False
-        var I_name = self.s[].a(I)
-        if not self.is_non_rec_structure(I_name):
-            return False
-        var I_info = self.get_const(I_name)
-        var ctor = self.get_const(self.env[].ids[Int(I_info.list_off)])
-        var ctor_ty = instantiate_lparams(self.s, ctor.type, self.decl_lparams(ctor), self.levels(self.s[].b(I)))
-        for _ in range(len(args)):
-            if not is_binder(self.s, ctor_ty):
-                self.unsupported("malformed constructor type in unit-like test")
-                return False
-            ctor_ty = self.s[].b(ctor_ty)
-        ctor_ty = instantiate_rev(self.s, ctor_ty, args)
-        while kind(self.s, ctor_ty) == E_PI:
-            var hd = self.s[].a(ctor_ty)
-            if not self.is_prop(hd) and not self.is_unit_like(hd):
-                return False
-            var x = self.mk_local(hd, NONE)
-            ctor_ty = self.whnf(instantiate1(self.s, self.s[].b(ctor_ty), x))
-        return True
-
     def is_def_eq_unit_like(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        """v4.36.0: the type is a non-recursive structure whose constructor has
+        no fields."""
         var t_type = self.whnf(self.infer(t))
-        if not self.is_unit_like(t_type):
+        var I = get_app_fn(self.s, t_type)
+        if kind(self.s, I) != E_CONST or not self.is_non_rec_structure(self.s[].a(I)):
+            return False
+        var I_info = self.get_const(self.s[].a(I))
+        var ctor = self.get_const(self.env[].ids[Int(I_info.list_off)])
+        if ctor.n3 != 0:
             return False
         return self.is_def_eq_core(t_type, self.infer(s))
 
@@ -1764,15 +1729,15 @@ struct TypeChecker(Movable):
         if (not has_fvar(self.s, t) or self.eager) and self.is_const_named(s, self.n_bool_true):
             if self.is_const_named(self.whnf(t), self.n_bool_true):
                 return True
-        r = self.is_def_eq_proof_irrel(t, s)
-        if r != L_UNDEF:
-            return r == L_TRUE
         var t_n = self.whnf_core(t, False, True)
         var s_n = self.whnf_core(s, False, True)
         if t_n != t or s_n != s:
             r = self.quick_is_def_eq(t_n, s_n)
             if r != L_UNDEF:
                 return r == L_TRUE
+        r = self.is_def_eq_proof_irrel(t_n, s_n)
+        if r != L_UNDEF:
+            return r == L_TRUE
         r = self.lazy_delta_reduction(t_n, s_n)
         if r != L_UNDEF:
             return r == L_TRUE

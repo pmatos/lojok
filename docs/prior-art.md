@@ -132,21 +132,21 @@ It runs on two threads and parses on the main thread. It wrongly accepts 7
 closure and cache key must include the level substitution, the context and the
 pruned environment.
 
-## The official kernel at nightly-2026-11-14
+## The official kernel at v4.36.0
 
-This is the behaviour lojok must match. Sources are in `src/kernel/` at that tag (lean4-nightly commit `62e0cf0`).
+This is the behaviour lojok must match. Sources are in `src/kernel/` at tag `v4.36.0` of `leanprover/lean4` (commit `611c117`). It is the kernel of the Lean release that produced the arena exports. Until 2026-11-26 the reference was `nightly-2026-11-14`; the table below lists how the two differ.
 
-**Conversion order** (`type_checker.cpp:1179-1256`):
+**Conversion order** (`type_checker.cpp:1128-1203`):
 1. Quick check: pointer or structural equality, or a recorded success.
 2. `Bool.true` shortcut.
-3. **Proof irrelevance on the raw terms.**
-4. Cheap `whnf_core` and the quick check again.
+3. Cheap `whnf_core` and the quick check again.
+4. **Proof irrelevance on the reduced terms.**
 5. Lazy delta.
 6. Same constant, same fvar, or same projection.
 7. Full `whnf_core`, recursing if anything changed.
 8. Congruence on applications, then function eta, struct eta, String literal expansion and unit-like eta.
 
-**Lazy delta** (`:974-1031`, `:1063`):
+**Lazy delta** (`:962-1019`, `:1051`):
 - `is_def_eq_offset` first, then `reduce_nat` but only when both sides are free of free variables, then one unfolding step.
 - The greater definition height unfolds first. Theorems count as opaque.
 - The arguments-first shortcut applies only when both sides are the same *regular* definition and the pair has not failed before. It compares arguments last to first.
@@ -167,38 +167,44 @@ There is **no union-find**, by design.
 - `instantiate_lparams` skips subterms without level parameters.
 - `abstract` skips subterms without free variables.
 
-**Nat** (`:661-689`):
+**Nat** (`:668-699`):
 - The operations: `succ`, `add`, `sub`, `mul`, `pow`, `gcd`, `mod`, `div`, `beq`, `ble`, `land`, `lor`, `xor`, `shiftLeft` and `shiftRight`. There is **no `log2`**.
 - Size guards apply to `pow` (`LEAN_NAT_MAX_SIZE`) and to `shiftLeft`.
 - Operands are reduced with full whnf.
 
-**Recursors** (`inductive.h:90-135`):
+**Recursors** (`inductive.h:61-119`):
 - K-like reduction first.
-- The major premise is whnf'd only when its type is not a Prop.
+- The major premise is always whnf'd.
 - Literals are turned into constructors.
-- Structure eta on the major is gated by large elimination.
+- Structure eta on the major is skipped when the major's type is a Prop.
 
-**How nightly differs from v4.35.0 and master:**
+**Eta** (`type_checker.cpp:852-869`, `:1115-1125`):
+- Struct eta needs a full constructor application, of the parameters and every field.
+- Unit-like eta needs a non-recursive structure whose constructor has no fields.
 
-| Behaviour | v4.35.0 | master | nightly-2026-11-14 |
+**How v4.36.0 differs from nightly-2026-11-14 and master:**
+
+| Behaviour | v4.36.0 (and v4.35.0) | master | nightly-2026-11-14 |
 |---|---|---|---|
-| Proof irrelevance position | after cheap `whnf_core` | before | **before** |
-| Struct eta on a partial constructor application | no | pads with fvars | **pads with fvars** |
-| whnf of a Prop recursor major | always | skipped | **skipped** |
-| Gate for struct eta on a major | Prop test | large elimination | **large elimination** |
-| Recursive predicates such as `Acc` eliminate into `Sort u` | allowed | Prop only | **allowed** |
-| Unit-like eta | zero fields | zero fields | **extended**: Pi codomains, Prop or unit-like fields |
+| Proof irrelevance position | **after cheap `whnf_core`** | before | before |
+| Struct eta on a partial constructor application | **no** | pads with fvars | pads with fvars |
+| whnf of a Prop recursor major | **always** | skipped | skipped |
+| Gate for struct eta on a major | **Prop test** | large elimination | large elimination |
+| Recursive predicates such as `Acc` eliminate into `Sort u` | **allowed** | Prop only | allowed |
+| Unit-like eta | **zero fields** | zero fields | extended: Pi codomains, Prop or unit-like fields |
 
-These explain the 9 `either` tests where nightly and v4.35.0 disagree.
+These explain the 9 `either` tests where v4.36.0 and the nightly disagree. On two of them, `eta-struct-major-no-whnf` and `eta-struct-major-and-no-whnf`, v4.36.0 does not terminate: it whnfs a Prop major that has no weak head normal form. `tests/reference_either.txt` records them as `timeout`.
 
-Most arena exports, mathlib included, come from Lean 4.36.0, whose kernel behaves like v4.35.0. Its exported recursors therefore keep large elimination for recursive predicates. lojok must not adopt master's Prop-only rule, or `Acc.rec` and `WellFounded.rec` will not match.
+The other differences between v4.36.0 and the nightly do not change verdicts. They are `size_t` refactors and a bound of 2^32−1 on projection indices in `to_proj_idx`. No structure has that many fields, so both kernels reject such a projection.
 
-### Rules for matching nightly's verdicts
+Most arena exports, mathlib included, come from Lean 4.36.0. Its exported recursors therefore keep large elimination for recursive predicates. lojok must not adopt master's Prop-only rule, or `Acc.rec` and `WellFounded.rec` will not match.
 
-1. Follow nightly's conversion order exactly. In particular, reduce recursor and quotient heads with cheap `whnf_core` before any congruence on them.
+### Rules for matching the reference's verdicts
+
+1. Follow the reference's conversion order exactly. In particular, reduce recursor and quotient heads with cheap `whnf_core` before any congruence on them.
 2. Use the arguments-first shortcut only for the same regular definition. If a budgeted probe runs out, fall through to unfolding; never answer false.
 3. Cache only exact pairs. Never close equalities transitively.
-4. Copy nightly's eta rules, including the extended unit-like eta.
+4. Copy v4.36.0's eta rules: struct eta only on full constructor applications, and unit-like eta only for constructors without fields.
 5. Compare levels with the official normalisation (`is_equivalent`, `is_geq`), not by case splitting.
 6. Fold Nat operations only on closed terms, with the official operation set and guards, and try `is_def_eq_offset` first.
 7. Find nested-inductive occurrences syntactically, without normalising.

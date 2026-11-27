@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare lojok's verdicts with the pinned official nightly kernel.
+"""Compare lojok's verdicts with the pinned reference kernel (v4.36.0).
 
     scripts/diff_oracle.py [--checker PATH] [--jobs N] [--timeout S] PATH ...
 
@@ -21,7 +21,7 @@ import sys
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-ORACLE = "leanprover--lean4-nightly---nightly-2026-11-14"
+ORACLE = "leanprover--lean4---v4.36.0"
 LEANCHECKER = pathlib.Path.home() / ".elan" / "toolchains" / ORACLE / "bin" / "leanchecker"
 
 
@@ -81,7 +81,7 @@ def main():
     use_toolchain(a.toolchain)
     if not LEANCHECKER.exists():
         sys.exit(f"missing oracle; run: elan toolchain install "
-                 f"leanprover/lean4:nightly-2026-11-14")
+                 f"leanprover/lean4:v4.36.0")
 
     files = []
     for p in map(pathlib.Path, a.paths):

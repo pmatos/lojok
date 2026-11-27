@@ -4,8 +4,9 @@
 `lean4export` NDJSON and checks that every declaration is well-typed. The
 repository directory is `mojok`; the project, binary and docs are called lojok.
 
-Goal: the same verdicts as `official-nightly` on every
-[Lean Kernel Arena](https://arena.lean-lang.org) test, at a lower instruction
+Goal: the expected verdict on every
+[Lean Kernel Arena](https://arena.lean-lang.org) test, and the verdict of
+`leanchecker` v4.36.0 on its `either` tests, at a lower instruction
 count on mathlib than any other checker. See [Roadmap.md](Roadmap.md) for
 milestones and the definition of parity.
 
@@ -35,9 +36,9 @@ milestones and the definition of parity.
 
 These are not negotiable. A false accept is the worst possible outcome.
 
-- The behavioural reference is the kernel source (`src/kernel/`) at the pinned nightly tag, currently `nightly-2026-11-14` from `leanprover/lean4-nightly`. It differs from both v4.35.0 and master. Follow the "Rules for matching nightly's verdicts" in [docs/prior-art.md](docs/prior-art.md).
+- The behavioural reference is the kernel source (`src/kernel/`) at tag `v4.36.0` of `leanprover/lean4`, the release that produced the arena exports. It differs from both the nightlies and master. Follow the "Rules for matching the reference's verdicts" in [docs/prior-art.md](docs/prior-art.md).
 - When in doubt, decline (exit 2). Never reject a declaration that you merely failed to check.
-- Before changing whnf, def-eq, inductive or cache code, get the official verdict with `leanchecker --from-export FILE` from the pinned nightly toolchain (`elan toolchain install leanprover/lean4:nightly-2026-11-14`). Released toolchains such as v4.35.0 give different verdicts on 9 corner cases.
+- Before changing whnf, def-eq, inductive or cache code, get the official verdict with `leanchecker --from-export FILE` from the pinned toolchain (`elan toolchain install leanprover/lean4:v4.36.0`). `nightly-2026-11-14`, the arena's official checker, gives different verdicts on 9 corner cases.
 - Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora. On the corpora use `--verify-fresh 1` (recomputation against empty caches) together with `--verify-shallow 1`, and on `tests/` also `--verify-caches` (recomputation without caches). Where a fresh run cannot finish (reachability, a few mathlib declarations), add `--verify-budget 10000` and report the abandoned count. With `-j N` the verify modes run on N checker threads; `LOJOK_SHARD=K/N` can still split a run across processes. Each mode misses a kind of bug that another finds; see [docs/m4-parity.md](docs/m4-parity.md) and [docs/m5-scale.md](docs/m5-scale.md).
 - Every soundness change runs the full reject suite. A false accept only shows up on input that must be rejected.
 - Treat the input as untrusted. Bounds-check every id, count and offset.
@@ -83,7 +84,7 @@ build/lojok --only NAME FILE        # check one declaration (and the quotient)
 LOJOK_KEEP_GOING=1 build/lojok FILE # report every failing declaration, not just the first
 LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quotient
 LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
-scripts/diff_oracle.py PATH...      # verdicts vs leanchecker nightly-2026-11-14 (cached)
+scripts/diff_oracle.py PATH...      # verdicts vs leanchecker v4.36.0 (cached)
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`
 scripts/cleanroom.sh [ARENA_REV]    # build HEAD in Ubuntu 22.04 + the arena's nix shell

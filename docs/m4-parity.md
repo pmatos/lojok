@@ -24,8 +24,10 @@ seven corpora left for M5:
 
 `tests/must_decide.txt` lists all of them, so `scripts/run_tests.py` fails
 if any declines. The 30 `outcome: either` corner cases must get the
-verdict recorded in `tests/nightly_either.txt` (16 accept, 14 reject),
-which `scripts/diff_oracle.py` checks against `leanchecker`.
+verdict recorded in `tests/reference_either.txt`, which
+`scripts/diff_oracle.py` checks against `leanchecker`. Under the nightly
+reference that was 16 accept and 14 reject. Under v4.36.0, the reference
+since 2026-11-26, it is 9 accept, 19 reject and 2 timeouts.
 
 `scripts/run_tests.py` gives each test the `timeout:` of its arena spec
 when the arena checkout exists, and lists the tests closest to their
@@ -174,3 +176,72 @@ serves lifting, lowering, abstraction, level instantiation and `expr_eq`.
 | init | 289.4 G | 253.7 G | 326 G |
 
 (user-space instructions)
+
+## Reference switch to v4.36.0
+
+On 2026-11-26 the reference for `either` tests moved from
+`nightly-2026-11-14` to `leanchecker` v4.36.0 (`leanprover/lean4` commit
+`611c117`). This is the kernel of the Lean release that produced the
+exports. [prior-art.md](prior-art.md) lists the rules in which the two
+kernels differ. lojok now follows v4.36.0 in five places in
+`lojok/kernel.mojo`:
+
+- Proof irrelevance comes after the cheap `whnf_core` and the quick check,
+  and compares the reduced terms.
+- Structure eta needs a full constructor application. It no longer pads a
+  partial application with free variables.
+- Unit-like eta needs a non-recursive structure whose constructor has no
+  fields. The extended rule for Pi codomains and Prop or unit-like fields is
+  gone.
+- A recursor's major premise is always reduced to weak head normal form,
+  also when its type is a Prop.
+- Structure eta on a major premise is skipped when the major's type is a
+  Prop. The nightly used a large-elimination test instead.
+
+The reference verdict changes on 9 corner cases. Seven of those change
+lojok's verdict: `eta-ctor`, `eta-struct-major-and` and the four
+`eta-unit-like-*` tests now reject, and `subject-reduction-redex` now
+accepts. On `eta-struct-major-no-whnf` and `eta-struct-major-and-no-whnf`
+v4.36.0 does not terminate. Their Prop major has no weak head normal form,
+and v4.36.0 reduces it anyway. lojok does the same and times out.
+`tests/reference_either.txt` records them as `timeout`.
+`scripts/run_tests.py` counts a timeout or a decline on them as correct,
+and any verdict as WRONG. The arena counts a timeout on an `either` test
+as a decline, which affects only its last tie-breaker.
+
+### Results
+
+- `scripts/run_tests.py` at `-j 1` and `-j 8`: 382 correct and 11 declined
+  out of 393, the same 11 declines as before. With the corpora: 390 correct
+  out of 401.
+- `scripts/diff_oracle.py` against v4.36.0: all 393 files agree, apart from
+  the 11 declines.
+- `scripts/compare_jobs.py` at 4 and 8 threads: no mismatches on 394 files,
+  in normal and keep-going mode, and on 349 files with `--verify-fresh 3`
+  and `--verify-shallow 3`. These runs used a 60 s limit, and a timeout on
+  both sides counts as a match. The 36 perf tests were therefore compared
+  again with the default 600 s limit: none timed out and none differed.
+- `--verify-caches` at `-j 4`: 338 correct and 11 declined out of 349.
+- All eight corpora accept, with no mismatches under `--verify-shallow 1`
+  and `--verify-fresh 1` at `-j 8`. Fresh verification of reachability
+  abandoned 445,542 hits under `--verify-budget 10000`. Mathlib's fresh run
+  used `-j 22` and the same budget. It verified 967,140,530 hits with no
+  mismatches, abandoned 1,568,850 and took 8,298 s.
+
+Every corpus needs fewer instructions at `-j 1` than at M6:
+
+| Corpus | M6 | v4.36.0 | Change |
+|---|---:|---:|---:|
+| init | 162.2 G | 158.4 G | −2.3% |
+| std | 269.0 G | 264.4 G | −1.7% |
+| cedar | 332.7 G | 324.8 G | −2.4% |
+| reachability | 78.5 G | 74.3 G | −5.4% |
+| con-leche | 587.4 G | 554.5 G | −5.6% |
+| cslib | 1,710.8 G | 1,639.1 G | −4.2% |
+| navier-stokes-euler | 2,412.7 G | 2,397.0 G | −0.7% |
+| mathlib | 7,081.8 G | 6,777.7 G | −4.3% |
+
+(user-space instructions, `-j 1`)
+
+Mathlib peaks at 5.8 GiB. Wall times are not given, because these runs
+shared the machine with the test suite.

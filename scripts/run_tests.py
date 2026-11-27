@@ -6,8 +6,10 @@
 
 The expected outcome of FILE.ndjson comes from a sibling FILE.yaml
 (`outcome: accept|reject|either`) if present, otherwise from a `good/` or
-`bad/` path component. For `either` tests listed in tests/nightly_either.txt
-the official nightly verdict is expected instead. Exit codes follow the arena: 0 accept, 1 reject,
+`bad/` path component. For `either` tests listed in tests/reference_either.txt
+the reference verdict (leanchecker v4.36.0) is expected instead. A reference
+verdict of `timeout` means the reference does not terminate: a timeout or a
+decline is then correct and any verdict is WRONG. Exit codes follow the arena: 0 accept, 1 reject,
 2 decline, anything else error. A decline is never counted as wrong,
 except for the tests listed in tests/must_decide.txt (one path per line,
 relative to the repository): those must get the expected verdict, and a
@@ -38,7 +40,7 @@ STATUS = {0: "accepted", 1: "rejected", 2: "declined"}
 
 def load_either():
     out = {}
-    f = ROOT / "tests" / "nightly_either.txt"
+    f = ROOT / "tests" / "reference_either.txt"
     if f.exists():
         for line in f.read_text().splitlines():
             line = line.split("#")[0].split()
@@ -123,6 +125,10 @@ def run_one(checker, extra, path, timeout, perf):
 
 
 def verdict(exp, status):
+    if exp == "timeout":
+        if status.startswith("error"):
+            return "error"
+        return "correct" if status in ("timeout", "declined") else "WRONG"
     if status == "declined" or status == "timeout" or status.startswith("error"):
         return status.split("(")[0]
     if exp == "either":

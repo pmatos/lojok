@@ -1,6 +1,6 @@
 """Inductive declarations: a port of the official `inductive.cpp`
 (`environment::add_inductive`, `add_inductive_fn` and the nested-inductive
-elimination) at nightly-2026-11-14, in the same order.
+elimination) at v4.36.0, in the same order.
 
 Replay sends each inductive block to the kernel and then compares the
 constructors and recursors the kernel generates with the exported ones
