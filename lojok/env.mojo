@@ -70,7 +70,7 @@ struct Decl(ImplicitlyCopyable, Movable):
         )
 
 
-struct Env(Movable):
+struct Env(Copyable, Movable):
     var decls: List[Decl]
     var ids: List[UInt32]
     """Shared pool for level parameters, `all` lists and constructor lists."""
@@ -85,6 +85,12 @@ struct Env(Movable):
     var verified: List[Bool]
     """Set for a constructor, recursor or quotient record once it has been
     found equal to the constant the kernel generates."""
+    var block_ok_at: List[UInt32]
+    """The declaration index at which block_ok was set. A declaration
+    checked out of file order sees only the blocks before it."""
+    var missing_at: List[UInt32]
+    """For each name id, the first block whose check generated that
+    constant while the export lacks it, or NONE."""
 
     def __init__(out self):
         self.decls = List[Decl]()
@@ -94,6 +100,8 @@ struct Env(Movable):
         self.num_blocks = 0
         self.block_ok = List[Bool]()
         self.verified = List[Bool]()
+        self.block_ok_at = List[UInt32]()
+        self.missing_at = List[UInt32]()
 
     def add(mut self, var d: Decl) raises -> UInt32:
         """Append a declaration. Raises if its name is already declared."""

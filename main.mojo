@@ -15,6 +15,15 @@ from lojok.threads import Pool, CHECKER_STACK_BYTES
 comptime SCRATCH_NODES = 1 << 28
 
 
+def _capacity(size: Int, workers: Int) -> Int:
+    """Node slots to reserve: the loaded terms, then one scratch range for
+    the main checker and one per worker. Ids stay below NONE."""
+    var base = size // 16 + 1024
+    if workers <= 1:
+        return base + SCRATCH_NODES
+    return min(base + SCRATCH_NODES * (workers + 1), 0xFFFF_FF00)
+
+
 def usage():
     print("usage: lojok [-j N] [--stats] [--dump] [--no-check] [--verify-caches] [--verify-sample N] [--verify-shallow N] [--verify-fresh N]\n"
           "             [--verify-budget STEPS] FILE.ndjson")
@@ -125,7 +134,7 @@ def main():
         exit(ERROR)
     var store: Store
     try:
-        store = Store(file.size // 16 + 1024 + SCRATCH_NODES)
+        store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES)
     except e:
         print("error:", e)
         exit(ERROR)
@@ -136,11 +145,11 @@ def main():
         var env = Env()
         try:
             load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls)
-            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, vmode, verify_budget)
+            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
         except e:
             fallback = String(e)
         try:
-            store = Store(file.size // 16 + 1024 + SCRATCH_NODES)
+            store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES)
         except e:
             print("error:", e)
             exit(ERROR)
@@ -160,7 +169,7 @@ def main():
         exit(REJECT)
     ls.lines = loader.lines
     ls.fast_lines = loader.fast_lines
-    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, vmode, verify_budget)
+    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
 
 
 struct _CheckJob:
@@ -172,6 +181,7 @@ struct _CheckJob:
     var verify_every: Int
     var vmode: Int
     var verify_budget: Int
+    var threads: Int
     var result: CheckResult
     var error: String
     var done: Bool
@@ -186,6 +196,7 @@ struct _CheckJob:
         self.verify_every = 1
         self.vmode = 0
         self.verify_budget = 0
+        self.threads = 1
         self.result = CheckResult()
         self.error = String()
         self.done = False
@@ -203,6 +214,7 @@ def _run_check(ctx: Int, t: Int):
             job[].verify_every,
             job[].vmode,
             job[].verify_budget,
+            job[].threads,
         )
         job[].done = True
     except e:
@@ -212,7 +224,7 @@ def _run_check(ctx: Int, t: Int):
 def finish(
     store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, fallback: String,
     check: Bool, verify: Bool, trace: Bool, only: String, verify_every: Int, vmode: Int,
-    verify_budget: Int,
+    verify_budget: Int, threads: Int,
 ):
     var t1 = monotonic_ns()
     if stats:
@@ -242,6 +254,7 @@ def finish(
     job.verify_every = verify_every
     job.vmode = vmode
     job.verify_budget = verify_budget
+    job.threads = threads
     try:
         var pool = Pool(1, 1, Int(Pointer(to=job)), _run_check, CHECKER_STACK_BYTES)
         pool.join()

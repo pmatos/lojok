@@ -268,3 +268,6 @@ tests/generated/corner-cases/subject-reduction-reduct.ndjson
 tests/generated/corner-cases/vanishing-occurrence.ndjson
 tests/arena/good/init-prelude.ndjson
 tests/generated/init.ndjson
+# M6: items after the first failure must not hang or change the verdict with -j N
+tests/parallel/hang-decl-after-failure.ndjson
+tests/parallel/hang-block-after-failure.ndjson

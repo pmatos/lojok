@@ -23,6 +23,14 @@ import threading
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ORACLE = "leanprover--lean4-nightly---nightly-2026-11-14"
 LEANCHECKER = pathlib.Path.home() / ".elan" / "toolchains" / ORACLE / "bin" / "leanchecker"
+
+
+def use_toolchain(name):
+    """Point ORACLE and LEANCHECKER at an elan toolchain directory name such
+    as leanprover--lean4---v4.36.0."""
+    global ORACLE, LEANCHECKER
+    ORACLE = name
+    LEANCHECKER = pathlib.Path.home() / ".elan" / "toolchains" / name / "bin" / "leanchecker"
 STATUS = {0: "accepted", 1: "rejected", 2: "declined"}
 CACHE = ROOT / "tests" / ".oracle-cache.json"
 _lock = threading.Lock()
@@ -67,8 +75,10 @@ def main():
     ap.add_argument("--checker", default=ROOT / "build" / "lojok")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--toolchain", help="elan toolchain directory name (default: %(default)s)", default=ORACLE)
     ap.add_argument("paths", nargs="+")
     a = ap.parse_args()
+    use_toolchain(a.toolchain)
     if not LEANCHECKER.exists():
         sys.exit(f"missing oracle; run: elan toolchain install "
                  f"leanprover/lean4:nightly-2026-11-14")

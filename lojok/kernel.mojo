@@ -23,6 +23,7 @@ not. A bug that makes the same wrong entry inside any recomputation passes
 it; the shallow mode and recomputation without caches cover that case.
 """
 
+from std.atomic import Atomic
 from std.collections import Dict, Set
 
 from lojok.env import (
@@ -98,7 +99,14 @@ struct TypeChecker(Movable):
     """Clashes between a temporary `_nested` name and a declaration. The
     official kernel fails on one only if replay added that declaration
     first, so the verdict can be reject or what lojok finds otherwise."""
-    var missing_generated: Set[UInt32]
+    var missing_log: List[UInt32]
+    """Names this checker added to env.missing_at, for publishing."""
+    var slow_tick: Bool
+    """Set when _tick has work: a verification step budget or cancellation."""
+    var cancel_at: Int
+    """Address of the shared stop index, or 0. A check of an item after it
+    is abandoned: the sequential checker would never have started it."""
+    var poll_n: Int
     """Constants the official kernel generated for a checked block that the
     export does not contain. A reference to one is undecidable here."""
     var quot_index: UInt32
@@ -179,6 +187,7 @@ struct TypeChecker(Movable):
     var n_semi_out_param: UInt32
     var n_opt_param: UInt32
     var n_auto_param: UInt32
+    var n_dontcare: UInt32
     var ll_zero: UInt32
 
     def __init__(out self, s: SPtr, env: EPtr, verify: Bool) raises:
@@ -189,7 +198,10 @@ struct TypeChecker(Movable):
         self.tmp = List[Decl]()
         self.tmp_by_name = Dict[UInt32, Int]()
         self.quot_init = False
-        self.missing_generated = Set[UInt32]()
+        self.missing_log = List[UInt32]()
+        self.slow_tick = False
+        self.cancel_at = 0
+        self.poll_n = 0
         self.order_clashes = 0
         self.unknown = False
         self.reason = String()
@@ -268,6 +280,7 @@ struct TypeChecker(Movable):
         self.n_semi_out_param = intern_name(s, "semiOutParam")
         self.n_opt_param = intern_name(s, "optParam")
         self.n_auto_param = intern_name(s, "autoParam")
+        self.n_dontcare = intern_name(s, "dontcare")
         var zero = List[UInt32]()
         zero.append(0)
         self.ll_zero = s[].level_list(zero)
@@ -296,6 +309,9 @@ struct TypeChecker(Movable):
         self.nocache = 0
         self.vdepth = 0
         self.vactive = False
+        # which hits a sampled verification picks depends only on the item,
+        # not on the items this checker happened to check before
+        self.vseen = Int(cur) % self.verify_every
         self.clear_caches()
 
     def end_block(mut self):
@@ -363,7 +379,8 @@ struct TypeChecker(Movable):
                 self.forward_refs += 1
             self.unsupported("quotient constant used before `Quot` is checked")
         if i == NONE or self.env[].decls[Int(i)].safety != SAFE:
-            if name in self.missing_generated:
+            # a block after the current item is invisible to it
+            if Int(name) < len(self.env[].missing_at) and self.env[].missing_at[Int(name)] <= self.cur:
                 self.unsupported("reference to a generated constant the export lacks")
             return NONE
         var d = self.env[].decls[Int(i)]
@@ -394,7 +411,10 @@ struct TypeChecker(Movable):
         """Record a read of an inductive's numIndices or isRec. Replay never
         compares them with the export, so they are trusted only once lojok
         has computed them by checking the block."""
-        if d.block != TMP_BLOCK and not self.env[].block_ok[Int(d.block)]:
+        if d.block == TMP_BLOCK:
+            return
+        var b = Int(d.block)
+        if not self.env[].block_ok[b] or self.env[].block_ok_at[b] > self.cur:
             self.read_unverified = True
 
     def rule(self, d: Decl, j: Int) -> Tuple[UInt32, UInt32, UInt32]:
@@ -585,10 +605,22 @@ struct TypeChecker(Movable):
 
     @always_inline
     def _tick(mut self) raises:
+        if self.slow_tick:
+            self.poll_n -= 1
+            if self.poll_n <= 0:
+                self._slow_tick()
+
+    def _slow_tick(mut self) raises:
+        """Every step under a verification budget, else every 4,096th."""
+        self.poll_n = 1 if self.verify_budget > 0 else 4096
         if self.vactive and self.verify_budget > 0:
             self.vsteps += 1
             if self.vsteps > self.verify_budget:
                 raise Error(VERIFY_BUDGET)
+        if self.cancel_at != 0:
+            var stop = Atomic[Int64].load(Pointer[Int64, MutUntrackedOrigin](unsafe_from_address=self.cancel_at))
+            if Int(stop) < Int(self.cur):
+                raise Error("cancel: an earlier item failed")
 
     def _check_hit(mut self, got: UInt32, want: UInt32) raises:
         if not expr_eq(self.s, got, want):
@@ -1424,7 +1456,7 @@ struct TypeChecker(Movable):
                     var_s_type = instantiate_rev(self.s, self.s[].a(s), subst)
                 subst.append(self.mk_local(var_s_type, NONE))
             else:
-                subst.append(mk_const(self.s, intern_name(self.s, "dontcare"), 0))
+                subst.append(mk_const(self.s, self.n_dontcare, 0))
             t = self.s[].b(t)
             s = self.s[].b(s)
             if kind(self.s, t) != k or kind(self.s, s) != k:

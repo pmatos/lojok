@@ -188,10 +188,14 @@ Each milestone ends with its exit criteria met and measured.
 
 ### M6: Parallel checking
 
+**Status:** done on 2026-11-26. Details are in [docs/m6-parallel.md](docs/m6-parallel.md).
+
 This milestone builds engine-agnostic infrastructure. The NbE engine in M7 plugs into the same sessions.
 
-- Worker pool, file-order partitioning, work stealing, per-worker arenas and caches, and forward-only sharing of facts.
-- Exit: identical verdicts for `-j 1`, `-j 4` and `-j 8` on the whole suite; mathlib wall time and instruction overhead of threading recorded.
+- [x] Worker pool, file-order partitioning, work stealing, per-worker arenas and caches, and forward-only sharing of facts. Workers take declarations in file order from a shared counter. The main thread checks blocks and the quotient and publishes their outcomes behind a frontier. Each worker has its own scratch id range, checker and level tables.
+- [x] A failure or resource error cancels every later item, so `-j N` terminates whenever `-j 1` does (`tests/parallel`).
+- [x] `scripts/compare_jobs.py` compares the deterministic `--stats` lines as well as the verdict, at several thread counts.
+- Exit: identical verdicts for `-j 1`, `-j 4` and `-j 8` on the whole suite; mathlib wall time and instruction overhead of threading recorded. Met: the verdicts and `--stats` counts are identical on all of `tests/` and the eight corpora. Mathlib takes 380 s at `-j 8` against 1,359 s at `-j 1`, on a loaded machine, for 0.78% more instructions.
 
 ### M7: Instruction count
 
@@ -229,5 +233,5 @@ D3, D4 and D5 are settled by measurement, not by preference (decided 2026-11-21)
 | D1 | Must `either` tests match official-nightly, or is any verdict fine? | **Decided 2026-11-21: match nightly**, pinned to one nightly tag (now `nightly-2026-11-14`) and re-checked whenever the arena bumps it. No other fast kernel does this. |
 | D2 | Reduction engine: official substitution algorithm, NbE, or both? | Both. Build the reference engine first (M2–M4) for parity and as a test oracle. Then build the NbE engine (M7) and switch to it one feature at a time, with differential testing. All three instruction leaders use NbE. pestka, which substitutes, needs about 3× gruszka's instructions, though the two also differ in language and caching. |
 | D3 | Bignum: own implementation or libgmp through FFI? | **Decided in M3: libgmp for multi-limb multiplication, division, modulo, gcd and powers; Mojo for single-limb values, addition, subtraction, comparison, bitwise operations and shifts.** On init, 699 of 163,291 Nat operations have a multi-limb operand, so the choice cannot move the instruction count. |
-| D4 | Default thread count for the arena entry | Settle by measurement in M6, using the D0 criterion. Start at 4, like the other leaders. |
+| D4 | Default thread count for the arena entry | **Decided in M6 by the D0 rule: `-j 1`.** Threads add 0.75% instructions on mathlib at `-j 4` and 0.78% at `-j 8`, far above the noise of repeated runs (under 0.02%). Mathlib takes 17% of its timeout single-threaded. |
 | D5 | Pre-pack the input into a binary form (as gruszka does with Susz) or load NDJSON directly? | **Decided in M1: load directly.** A packed form would be produced from the same NDJSON inside the measured run, so it can only add work. Direct loading costs 39.4 G instructions on mathlib. |

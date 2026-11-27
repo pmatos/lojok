@@ -1,0 +1,189 @@
+# M6: parallel checking
+
+This note records how lojok checks with several threads and meets the M6
+exit criterion: the same verdicts with `-j 1`, `-j 4` and `-j 8` on the
+whole suite, with the mathlib wall time and the instruction overhead of
+threading recorded. It builds on [m5-scale.md](m5-scale.md).
+
+## Design
+
+`-j N` already split the loading. It now also gives the checker N worker
+threads. `-j 1` keeps the sequential loop, unchanged, as the reference.
+`--trace` and `--only` always run sequentially.
+
+Caches belong to one declaration, so no fact passes from one declaration
+to the next except the outcomes of inductive blocks and of the quotient.
+Those are the only facts that must flow forward in file order. The checker
+therefore splits the work in two:
+
+- **The main thread** checks the inductive blocks and the quotient, in
+  file order, on its own copy of the environment and of the name table.
+  A block check appends generated rules, adds names for nested types and
+  rewrites the computed metadata of its inductive records, and none of
+  that may change under a worker. After each block it publishes the
+  outcome to the shared environment: `block_ok`, the index that set it,
+  the computed metadata and any generated constant the export lacks. It
+  then advances the **frontier**, the index of the next block it has not
+  finished.
+- **The workers** take the other declarations in file order from a shared
+  counter. A declaration starts only below the frontier, so it sees every
+  block before it and none after it. Each worker has its own store and
+  checker. A worker's store shares the loaded terms and the name table,
+  copies the level tables and literal pools, and makes its scratch nodes
+  in an id range of its own.
+
+Three facts are read with the index of the item that reads them, so an
+item never sees a block after it, as in file order. The facts are
+`block_ok_at` for trusted inductive metadata, `missing_at` for generated
+constants the export lacks, and the index of the record that checked the
+quotient.
+
+The outcomes go into one slot per item. A sweep then combines them in file
+order, exactly as the sequential loop does. It counts, reports the first
+failure and raises the first resource error, so the verdict and every
+`--stats` count do not depend on the thread count. The postponed checks
+of replay then run on the main thread.
+
+### Stopping after a failure
+
+The sequential checker never starts an item after the first failure. A
+worker could, and an item after an ill-typed declaration can loop
+forever: `tests/parallel` holds two such inputs. In one, a theorem
+forces the unfolding of an ill-typed `(fun x => x x) (fun x => x x)`.
+In the other, an inductive type's constructor does. Both are rejected at
+`-j 1`, and neither finished at `-j 8` in the first version.
+
+Every failure or resource error now lowers a shared stop index, with an atomic minimum. No item
+after it starts, and every checker polls the index every 4,096 reduction
+steps and abandons an item after it. The poll shares the flag that the
+verification step budget already tests, so a run without `-j` tests one
+flag, as before. Every item before the first failure still runs to the
+end, so the parallel checker terminates whenever the sequential one does.
+
+### Other changes
+
+- The checker no longer adds a name while it checks a declaration: `dontcare`
+  is interned once. While workers run, the shared name table is frozen,
+  and adding a name raises an internal error. That check found the
+  `dontcare` case.
+- A worker returns the pages of its scratch nodes above 4 M nodes after a
+  declaration that used more.
+- The node ids of all scratch ranges must stay below 2^32. A worker's range
+  is 300 M nodes at `-j 8` on mathlib and shrinks above `-j 14`, to
+  168 M at `-j 24`. A declaration that needs more fails with a resource
+  error, never with a wrong verdict. The largest seen so far needs 197 M,
+  on con-leche under `--verify-shallow 1`.
+- The roadmap's "work stealing" is a shared counter over the declarations
+  in file order. Every worker takes the next one, so no partition is fixed
+  in advance.
+
+## Verification
+
+`scripts/compare_jobs.py` now compares the deterministic `--stats` lines
+as well as the verdict: checked, unknown and skipped counts, cache hits,
+literal operations and the largest declaration. It takes several thread
+counts, and `--keep-going` compares every failure.
+
+All of these passed with the final build, which is `build/lojok`:
+
+- `compare_jobs.py --threads 4 --threads 8` over the 394 files of `tests/`,
+  with chunk sizes of 1 byte, 300 bytes and 64 MiB: 0 mismatches in the
+  dumps and in the checks. With `--keep-going`: 0 mismatches. Under
+  `LOJOK_KEEP_GOING`, every item runs, so the looping items in
+  `tests/parallel` crash at `-j 1` too. For those runs the script compares
+  only the exit codes.
+- `run_tests.py` at `-j 1` and at `-j 8`: 382 correct and the 11 expected
+  declines, out of 393. `diff_oracle.py` agrees with `leanchecker` on 380
+  of 391, and the other 11 decline.
+- `--verify-caches` at `-j 4` on the 349 tests outside `perf/`: 338
+  correct and 11 declines.
+- `compare_jobs.py --args "--verify-fresh 3 --verify-budget 10000"` and
+  `--args "--verify-shallow 3"` on the same 349 tests: 0 mismatches. A
+  sampled verification picks its hits by their position in the item, so
+  it is the same at every thread count. Before that, a checker counted hits
+  across all the items it got, so `-j 8` verified other hits than `-j 1`.
+- Fresh mode at `-j 8` still finds both cache mutants from M4 on init.
+- On all eight corpora, the `--stats` lines at `-j 4` and `-j 8` equal
+  those at `-j 1`, in every run below.
+
+## Instructions and time
+
+`perf stat -e instructions:u` and the peak RSS from `wait4`, with the final
+build, one run at a time. Other jobs kept the load average at 12 to 38, so
+the wall times are only a rough guide.
+
+| Corpus | Wall -j 1 / 4 / 8 | Instructions -j 1 / 4 / 8 | Peak RSS -j 1 / 4 / 8 |
+|---|---|---|---|
+| init | 21 / 7.0 / 4.3 s | 162.20 / 162.86 / 162.97 G | 0.42 / 0.51 / 0.58 GiB |
+| std | 37 / 13 / 7.4 s | 268.96 / 270.08 / 270.11 G | 0.53 / 0.71 / 0.78 GiB |
+| cedar | 51 / 21 / 12 s | 332.70 / 334.06 / 334.20 G | 0.67 / 0.82 / 0.90 GiB |
+| reachability | 21 / 9.4 / 8.6 s | 78.49 / 81.05 / 81.08 G | 1.41 / 2.42 / 2.70 GiB |
+| con-leche | 148 / 94 / 90 s | 587.39 / 590.26 / 590.42 G | 5.71 / 5.93 / 6.03 GiB |
+| cslib | 420 / 84 / 64 s | 1,710.79 / 1,716.63 / 1,717.19 G | 2.03 / 2.42 / 2.64 GiB |
+| navier-stokes-euler | 443 / 129 / 91 s | 2,412.73 / 2,420.12 / 2,420.97 G | 0.97 / 1.16 / 1.32 GiB |
+| mathlib | 1,359 / 450 / 380 s | 7,081.8 / 7,135.2 / 7,136.8 G | 5.79 / 6.58 / 7.56 GiB |
+
+The `-j 1` counts of checked declarations, cache hits, literal operations
+and the largest declaration equal those of the M5 timing runs on all eight
+corpora. The `-j 1` path now goes through the same per-item function as
+the workers, so this comparison with an older build is what shows that the
+sequential checker did not change.
+
+Threads cost 0.3 to 3.3% more instructions; mathlib needs 0.75% more at
+`-j 4` and 0.78% more at `-j 8`. Parallel loading accounts for 0.27 G of mathlib's 55 G.
+Most of the rest is the cancellation poll, a countdown on every reduction
+step. As an out-of-line call it cost 0.79% on init, and inlined it costs
+0.47%. The tick that serves only the step budget became cheaper for `-j 1`
+too, which now needs 0.17% fewer instructions on mathlib than at M5.
+
+Two corpora gain little from threads. Reachability spends its time in a
+few `decide` proofs, and con-leche spends 80 s in one declaration of 96 M
+scratch nodes.
+
+At `-j 8`, a first version used 8.8 GiB on mathlib. Each worker kept the
+hash-cons table it had grown for its largest declaration, and the main
+thread's copy of the names held a table sized for the whole file. Now a
+worker replaces a table larger than 8 M slots after such a declaration and
+calls `malloc_trim`, and the names copy gets a table of fitting size. Peak
+RSS at `-j 8` varies between runs: 6.87 and 7.56 GiB on mathlib.
+
+## Cache verification with threads
+
+With `-j 8`, the final build found no mismatch on any corpus, and accepted
+each one. Fresh runs used sample rate 1, with `--verify-budget 10000` on
+reachability and mathlib. M5 used a budget on reachability and on one
+thirty-second of mathlib only, so mathlib abandoned more hits here: 0.15%.
+The mathlib fresh run used the build before the inline cancellation poll,
+the smaller worker tables, the atomic stop index and the deterministic
+sampling. Those changes do not touch the recomputation itself.
+
+| Corpus | Shallow: verified | Shallow: wall | Fresh: verified | Fresh: abandoned | Fresh: wall | M5 fresh wall (one thread) |
+|---|---|---|---|---|---|---|
+| init | 26.1 M | 22 s | 26.1 M | 0 | 85 s | 158 s |
+| std | 38.4 M | 36 s | 38.4 M | 0 | 143 s | 277 s |
+| cedar | 50.5 M | 43 s | 50.5 M | 0 | 143 s | 312 s |
+| reachability | 10.8 M | 30 s | 10.8 M | 446,724 | 1,063 s | 4,158 s |
+| con-leche | 139.8 M | 517 s | 139.8 M | 0 | 921 s | 1,778 s |
+| cslib | 248.2 M | 212 s | 248.2 M | 0 | 932 s | 5,058 s |
+| navier-stokes-euler | 366.0 M | 164 s | 366.2 M | 0 | 1,994 s | 12,501 s |
+| mathlib | 1,000.8 M | 543 s | 1,002.6 M | 1,551,157 | 15,906 s | about 17 CPU hours, in 8 shards |
+
+The hit counts and the abandoned count on reachability equal those of the
+single-threaded M5 runs. The machine was shared, so the walls are rough.
+Mathlib's shallow run took 5,904 s with one thread in M5.
+
+## D4: the default thread count
+
+D4 is settled by the D0 rule: fewer mathlib instructions win unless the
+difference is within noise. Repeated `-j 1` runs on mathlib differ by
+less than 0.02%, and threads add 0.75 to 0.78%. So the arena entry runs with
+`-j 1`, the default. Threads remain for users, for whom mathlib takes
+under ten minutes at `-j 8`, and for the verification runs.
+
+### Limitation
+
+A worker may start an item after the first failure before the failure is
+known. If that item exhausts its scratch range or memory, the error counts
+only if it comes before the first failure in file order. If it overflows
+the stack, the process crashes. Either way the result is exit 3 or a crash
+where `-j 1` rejects, never an accept.

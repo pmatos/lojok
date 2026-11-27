@@ -18,7 +18,9 @@ id assignment.
 
 from std.sys.intrinsics import prefetch
 
-from lojok.io import BytePtr, reserve, release
+from std.memory import ArcPointer
+
+from lojok.io import BytePtr, reserve, release, drop_pages
 from lojok.memo import Memo
 
 comptime NONE: UInt32 = 0xFFFF_FFFF
@@ -104,7 +106,7 @@ struct Node(TrivialRegisterPassable):
     var c: UInt32
 
 
-struct IdTable(Movable):
+struct IdTable(Copyable, Movable):
     """Open-addressing table of node ids, keyed by their stored hash."""
 
     var slots: List[UInt32]
@@ -124,8 +126,10 @@ struct IdTable(Movable):
         return (self.count + 1) * 2 > self.mask + 1
 
 
-struct Store(Movable):
-    # names
+struct Names(Copyable, Movable):
+    """The name table. Stores made by Store.fork() share it, so it is frozen
+    while they exist: a lookup that would add a name raises instead."""
+
     var n_kind: List[UInt8]
     var n_parent: List[UInt32]
     var n_off: List[UInt32]
@@ -134,6 +138,35 @@ struct Store(Movable):
     var n_hash: List[UInt32]
     var n_bytes: List[UInt8]
     var n_table: IdTable
+    var frozen: Bool
+
+    def __init__(out self, capacity: Int):
+        self.n_kind = [N_ANON]
+        self.n_parent = [NONE]
+        self.n_off = [UInt32(0)]
+        self.n_len = [UInt32(0)]
+        self.n_num = [UInt64(0)]
+        self.n_hash = [fold(mix(0, 0x4E414D45))]
+        self.n_bytes = List[UInt8]()
+        self.n_table = IdTable(capacity)
+        self.frozen = False
+
+    def fit_table(mut self):
+        """Rebuild the hash table for the names there are: the loader sizes
+        it for the whole file."""
+        var t = IdTable(len(self.n_kind))
+        for id in range(1, len(self.n_kind)):
+            var slot = Int(self.n_hash.unsafe_get(id)) & t.mask
+            while t.slots.unsafe_get(slot) != NONE:
+                slot = (slot + 1) & t.mask
+            t.slots.unsafe_set(slot, UInt32(id))
+        t.count = len(self.n_kind) - 1
+        self.n_table = t^
+
+
+struct Store(Movable):
+    # names, shared by the stores that fork() makes
+    var nm: ArcPointer[Names]
 
     # levels
     var l_kind: List[UInt8]
@@ -154,6 +187,10 @@ struct Store(Movable):
     var nodes: Pointer[Node, MutUntrackedOrigin]
     var hashes: Pointer[UInt32, MutUntrackedOrigin]
     var cap: Int
+    """Reserved node slots; the loader may fill them up to here."""
+    var limit: Int
+    """add_node fails at this id: the end of this store's scratch range."""
+    var owns_nodes: Bool
     var count: Int
 
     # hash-consing of scratch nodes; a slot is live only in the current
@@ -174,15 +211,8 @@ struct Store(Movable):
     var str_len: List[UInt32]
     var str_bytes: List[UInt8]
 
-    def __init__(out self, expr_capacity: Int) raises:
-        self.n_kind = List[UInt8]()
-        self.n_parent = List[UInt32]()
-        self.n_off = List[UInt32]()
-        self.n_len = List[UInt32]()
-        self.n_num = List[UInt64]()
-        self.n_hash = List[UInt32]()
-        self.n_bytes = List[UInt8]()
-        self.n_table = IdTable(max(expr_capacity // 32, 1024))
+    def __init__(out self, expr_capacity: Int, name_hint: Int = 0) raises:
+        self.nm = ArcPointer(Names(max((name_hint if name_hint > 0 else expr_capacity) // 32, 1024)))
         self.l_kind = List[UInt8]()
         self.l_a = List[UInt32]()
         self.l_b = List[UInt32]()
@@ -195,6 +225,8 @@ struct Store(Movable):
         self.ll_items = List[UInt32]()
         self.ll_table = IdTable(1024)
         self.cap = 0
+        self.limit = 0
+        self.owns_nodes = True
         self.count = 0
         self.nodes = Pointer[Node, MutUntrackedOrigin].unsafe_dangling()
         self.hashes = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
@@ -210,15 +242,10 @@ struct Store(Movable):
         self.str_len = List[UInt32]()
         self.str_bytes = List[UInt8]()
         self.cap = expr_capacity
+        self.limit = expr_capacity
         self.nodes = Pointer[Node, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 16))
         self.hashes = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4))
         # name 0 is anonymous, level 0 is zero, level list 0 is empty
-        self.n_kind.append(N_ANON)
-        self.n_parent.append(NONE)
-        self.n_off.append(0)
-        self.n_len.append(0)
-        self.n_num.append(0)
-        self.n_hash.append(fold(mix(0, 0x4E414D45)))
         self.l_kind.append(L_ZERO)
         self.l_a.append(NONE)
         self.l_b.append(NONE)
@@ -228,94 +255,156 @@ struct Store(Movable):
         self.ll_len.append(0)
         self.ll_hash.append(fold(mix(0, 0x4C4C4953)))
 
+    def __init__(out self, *, fork_of: Self, base: Int, size: Int, copy_names: Bool = False):
+        """A store for one checker thread. It shares the name table and the
+        nodes below `base`, copies the levels and literal pools, and makes its
+        scratch nodes in [base, base + size), which no other store uses. With
+        copy_names it gets its own copy of the names, so it may add some."""
+        if copy_names:
+            var names = fork_of.nm[].copy()
+            names.frozen = False
+            names.fit_table()
+            self.nm = ArcPointer(names^)
+        else:
+            self.nm = fork_of.nm
+        self.l_kind = fork_of.l_kind.copy()
+        self.l_a = fork_of.l_a.copy()
+        self.l_b = fork_of.l_b.copy()
+        self.l_hash = fork_of.l_hash.copy()
+        self.l_has_param = fork_of.l_has_param.copy()
+        self.l_table = fork_of.l_table.copy()
+        self.ll_off = fork_of.ll_off.copy()
+        self.ll_len = fork_of.ll_len.copy()
+        self.ll_hash = fork_of.ll_hash.copy()
+        self.ll_items = fork_of.ll_items.copy()
+        self.ll_table = fork_of.ll_table.copy()
+        self.nodes = fork_of.nodes
+        self.hashes = fork_of.hashes
+        self.cap = fork_of.cap
+        self.limit = base + size
+        self.owns_nodes = False
+        self.count = base
+        self.sc_slots = List[UInt64](length=1 << 16, fill=0)
+        self.sc_mask = (1 << 16) - 1
+        self.sc_gen = 1
+        self.sc_count = 0
+        self.memos = List[Memo]()
+        self.nat_off = fork_of.nat_off.copy()
+        self.nat_len = fork_of.nat_len.copy()
+        self.nat_limbs = fork_of.nat_limbs.copy()
+        self.str_off = fork_of.str_off.copy()
+        self.str_len = fork_of.str_len.copy()
+        self.str_bytes = fork_of.str_bytes.copy()
+
+    def shrink_scratch_table(mut self, max_slots: Int):
+        """Replace a hash-cons table that grew past max_slots by a small one.
+        Only call this after reset(), when no slot is live."""
+        if self.sc_mask + 1 > max_slots:
+            self.sc_slots = List[UInt64](length=1 << 16, fill=0)
+            self.sc_mask = (1 << 16) - 1
+            self.sc_count = 0
+
+    def drop_scratch_above(self, keep_to: Int, high: Int):
+        """Return the pages of scratch nodes in [keep_to, high) to the
+        kernel. Only call this when no node there is live."""
+        if high > keep_to:
+            drop_pages(Int(self.nodes) + keep_to * 16, (high - keep_to) * 16)
+            drop_pages(Int(self.hashes) + keep_to * 4, (high - keep_to) * 4)
+
     # ------------------------------------------------------------------
     # names
 
     def num_names(self) -> Int:
-        return len(self.n_kind)
+        return len(self.nm[].n_kind)
 
     def name_str(mut self, parent: UInt32, p: BytePtr, off: Int, n: Int) raises -> UInt32:
-        var h = mix(UInt64(self.n_hash.unsafe_get(Int(parent))), 1)
+        var h = mix(UInt64(self.nm[].n_hash.unsafe_get(Int(parent))), 1)
         for i in range(n):
             h = mix(h, UInt64(p[unsafe_offset=off + i]))
         var hash = fold(mix(h, UInt64(n)))
-        if self.n_table.needs_grow():
-            self._grow_names()
-        var t = Pointer(to=self.n_table)
+        var t = Pointer(to=self.nm[].n_table)
         var slot = Int(hash) & t[].mask
         while True:
             var id = t[].slots.unsafe_get(slot)
             if id == NONE:
                 break
             if (
-                self.n_hash.unsafe_get(Int(id)) == hash
-                and self.n_kind.unsafe_get(Int(id)) == N_STR
-                and self.n_parent.unsafe_get(Int(id)) == parent
-                and Int(self.n_len.unsafe_get(Int(id))) == n
+                self.nm[].n_hash.unsafe_get(Int(id)) == hash
+                and self.nm[].n_kind.unsafe_get(Int(id)) == N_STR
+                and self.nm[].n_parent.unsafe_get(Int(id)) == parent
+                and Int(self.nm[].n_len.unsafe_get(Int(id))) == n
                 and self._name_bytes_eq(id, p, off, n)
             ):
                 return id
             slot = (slot + 1) & t[].mask
-        var nid = UInt32(len(self.n_kind))
-        if len(self.n_bytes) + n > 0xFFFF_FFFF:
+        if self.nm[].frozen:
+            raise Error("internal: a new name while the name table is shared")
+        if self.nm[].n_table.needs_grow():
+            self._grow_names()
+            return self.name_str(parent, p, off, n)
+        var nid = UInt32(len(self.nm[].n_kind))
+        if len(self.nm[].n_bytes) + n > 0xFFFF_FFFF:
             raise Error("name byte pool overflow")
-        self.n_kind.append(N_STR)
-        self.n_parent.append(parent)
-        self.n_off.append(UInt32(len(self.n_bytes)))
-        self.n_len.append(UInt32(n))
-        self.n_num.append(0)
-        self.n_hash.append(hash)
+        self.nm[].n_kind.append(N_STR)
+        self.nm[].n_parent.append(parent)
+        self.nm[].n_off.append(UInt32(len(self.nm[].n_bytes)))
+        self.nm[].n_len.append(UInt32(n))
+        self.nm[].n_num.append(0)
+        self.nm[].n_hash.append(hash)
         for i in range(n):
-            self.n_bytes.append(p[unsafe_offset=off + i])
+            self.nm[].n_bytes.append(p[unsafe_offset=off + i])
         t[].slots.unsafe_set(slot, nid)
         t[].count += 1
         return nid
 
     def _name_bytes_eq(self, id: UInt32, p: BytePtr, off: Int, n: Int) -> Bool:
-        var o = Int(self.n_off.unsafe_get(Int(id)))
+        var o = Int(self.nm[].n_off.unsafe_get(Int(id)))
         for i in range(n):
-            if self.n_bytes.unsafe_get(o + i) != p[unsafe_offset=off + i]:
+            if self.nm[].n_bytes.unsafe_get(o + i) != p[unsafe_offset=off + i]:
                 return False
         return True
 
-    def name_num(mut self, parent: UInt32, v: UInt64) -> UInt32:
-        var hash = fold(mix(mix(UInt64(self.n_hash.unsafe_get(Int(parent))), 2), v))
-        if self.n_table.needs_grow():
-            self._grow_names()
-        var t = Pointer(to=self.n_table)
+    def name_num(mut self, parent: UInt32, v: UInt64) raises -> UInt32:
+        var hash = fold(mix(mix(UInt64(self.nm[].n_hash.unsafe_get(Int(parent))), 2), v))
+        var t = Pointer(to=self.nm[].n_table)
         var slot = Int(hash) & t[].mask
         while True:
             var id = t[].slots.unsafe_get(slot)
             if id == NONE:
                 break
             if (
-                self.n_hash.unsafe_get(Int(id)) == hash
-                and self.n_kind.unsafe_get(Int(id)) == N_NUM
-                and self.n_parent.unsafe_get(Int(id)) == parent
-                and self.n_num.unsafe_get(Int(id)) == v
+                self.nm[].n_hash.unsafe_get(Int(id)) == hash
+                and self.nm[].n_kind.unsafe_get(Int(id)) == N_NUM
+                and self.nm[].n_parent.unsafe_get(Int(id)) == parent
+                and self.nm[].n_num.unsafe_get(Int(id)) == v
             ):
                 return id
             slot = (slot + 1) & t[].mask
-        var nid = UInt32(len(self.n_kind))
-        self.n_kind.append(N_NUM)
-        self.n_parent.append(parent)
-        self.n_off.append(0)
-        self.n_len.append(0)
-        self.n_num.append(v)
-        self.n_hash.append(hash)
+        if self.nm[].frozen:
+            raise Error("internal: a new name while the name table is shared")
+        if self.nm[].n_table.needs_grow():
+            self._grow_names()
+            return self.name_num(parent, v)
+        var nid = UInt32(len(self.nm[].n_kind))
+        self.nm[].n_kind.append(N_NUM)
+        self.nm[].n_parent.append(parent)
+        self.nm[].n_off.append(0)
+        self.nm[].n_len.append(0)
+        self.nm[].n_num.append(v)
+        self.nm[].n_hash.append(hash)
         t[].slots.unsafe_set(slot, nid)
         t[].count += 1
         return nid
 
     def _grow_names(mut self):
-        var t = IdTable((self.n_table.mask + 1))
-        for id in range(1, len(self.n_kind)):
-            var slot = Int(self.n_hash.unsafe_get(id)) & t.mask
+        var t = IdTable((self.nm[].n_table.mask + 1))
+        for id in range(1, len(self.nm[].n_kind)):
+            var slot = Int(self.nm[].n_hash.unsafe_get(id)) & t.mask
             while t.slots.unsafe_get(slot) != NONE:
                 slot = (slot + 1) & t.mask
             t.slots.unsafe_set(slot, UInt32(id))
-        t.count = len(self.n_kind) - 1
-        self.n_table = t^
+        t.count = len(self.nm[].n_kind) - 1
+        self.nm[].n_table = t^
 
     def name_to_string(self, id: UInt32) -> String:
         if id == 0:
@@ -324,18 +413,18 @@ struct Store(Movable):
         var cur = id
         while cur != 0:
             parts.append(cur)
-            cur = self.n_parent[Int(cur)]
+            cur = self.nm[].n_parent[Int(cur)]
         var out = String()
         var i = len(parts) - 1
         while i >= 0:
             var n = parts[i]
             if i != len(parts) - 1:
                 out += "."
-            if self.n_kind[Int(n)] == N_NUM:
-                out += String(self.n_num[Int(n)])
+            if self.nm[].n_kind[Int(n)] == N_NUM:
+                out += String(self.nm[].n_num[Int(n)])
             else:
-                var o = Int(self.n_off[Int(n)])
-                var span = Span(self.n_bytes)[o : o + Int(self.n_len[Int(n)])]
+                var o = Int(self.nm[].n_off[Int(n)])
+                var span = Span(self.nm[].n_bytes)[o : o + Int(self.nm[].n_len[Int(n)])]
                 out += String(unsafe_from_utf8=span)
             i -= 1
         return out
@@ -350,7 +439,7 @@ struct Store(Movable):
         var h = mix(UInt64(kind) + 0x100, 0)
         var has_param: Bool
         if kind == L_PARAM:
-            h = mix(h, UInt64(self.n_hash.unsafe_get(Int(a))))
+            h = mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(a))))
             has_param = True
         elif kind == L_SUCC:
             h = mix(h, UInt64(self.l_hash.unsafe_get(Int(a))))
@@ -454,7 +543,7 @@ struct Store(Movable):
     # expressions
 
     def __deinit__(deinit self):
-        if self.cap > 0:
+        if self.owns_nodes and self.cap > 0:
             release(Int(self.nodes), self.cap * 16)
             release(Int(self.hashes), self.cap * 4)
 
@@ -568,7 +657,7 @@ struct Store(Movable):
             if self.l_has_param.unsafe_get(Int(n.a)):
                 flags = F_LPARAM
         elif k == E_CONST:
-            h = mix(mix(h, UInt64(self.n_hash.unsafe_get(Int(n.a)))), UInt64(self.ll_hash.unsafe_get(Int(n.b))))
+            h = mix(mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.a)))), UInt64(self.ll_hash.unsafe_get(Int(n.b))))
             if self.level_list_has_param(n.b):
                 flags = F_LPARAM
         elif k == E_LET:
@@ -580,7 +669,7 @@ struct Store(Movable):
                 flags |= F_NONDEP
                 h = mix(h, 1)
         elif k == E_PROJ:
-            h = mix(h, UInt64(self.n_hash.unsafe_get(Int(n.b))))
+            h = mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.b))))
             h = mix(mix(h, UInt64(n.c)), UInt64(self.hash(n.a)))
             flags = (self.flags(n.a) & F_INHERITED)
             lbr = self.lbr(n.a)
@@ -635,7 +724,7 @@ struct Store(Movable):
         gives the same id, so caches keyed by id hit. These nodes are
         scratch space: reset() drops them."""
         var e = self.count
-        if e >= self.cap:
+        if e >= self.limit:
             raise Error("resource: out of term memory")
         self.nodes[unsafe_offset=e] = Node(kind, a, b, c)
         self.finish(e)
@@ -796,7 +885,7 @@ struct Store(Movable):
     def memory_bytes(self) -> Int:
         var n = 0
         n += self.count * 20
-        n += len(self.n_kind) * 25 + len(self.n_bytes) + (self.n_table.mask + 1) * 4
+        n += len(self.nm[].n_kind) * 25 + len(self.nm[].n_bytes) + (self.nm[].n_table.mask + 1) * 4
         n += len(self.l_kind) * 14 + len(self.ll_items) * 4 + len(self.ll_off) * 12
         n += len(self.nat_limbs) * 8 + len(self.str_bytes)
         return n
