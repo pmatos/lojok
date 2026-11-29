@@ -279,6 +279,7 @@ def load_parallel(
     pool.join()
     stats.phase_ns[0] = monotonic_ns() - t0
     _ = ctx.parsers  # keeps ctx and the flags alive while workers use them
+    _ = len(parsers)
     _ = done[0]
     _ = abort[0]
     if err.byte_length() > 0:
