@@ -277,6 +277,7 @@ def finish(
               "check_ms", (t2 - t1) // 1_000_000)
         print("nat_ops", r.nat_ops, "nat_big_ops", r.nat_big_ops)
         print("peak_scratch_nodes", r.peak_nodes, "in", r.peak_decl)
+        print("fast_accepts", r.fast_accepts, "fast_fallbacks", r.fast_fallbacks)
     if verify and r.cache_mismatches > 0:
         print("error: cache verification found", r.cache_mismatches, "mismatches")
         exit(ERROR)

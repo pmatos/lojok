@@ -1,0 +1,3872 @@
+"""The fast engine: type checking on values (normalisation by evaluation).
+
+Terms evaluate to hash-consed values: sorts, Pi and lambda closures over an
+environment, neutral spines headed by a local, a constant or a projection,
+and literals. Inference, reduction and conversion follow v4.36.0's rules on
+these values, in the official order.
+
+The engine may only accept. Any failure, limit or unsupported case raises,
+and the caller then checks the declaration with the reference engine
+(docs/m7-instructions.md). Values and caches live for a session of
+declarations, and a cache entry only serves declarations after the one
+that made it.
+"""
+
+from std.bit import count_leading_zeros
+from std.os import getenv
+from std.ffi import external_call
+from std.sys import size_of
+from std.time import perf_counter_ns
+
+from std.sys import exit
+from lojok.io import reserve, release
+from lojok.env import Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_CTOR, D_INDUCT, D_REC, HINT_REGULAR
+from lojok.expr import has_loose_bvar, level_list_items, has_lparam, show
+from lojok.kernel import TypeChecker, L_TRUE, L_FALSE, L_UNDEF, R_CONTINUE, R_UNKNOWN, R_EQUAL, R_DIFF
+from lojok.level import SPtr, mk_succ, mk_imax, is_equivalent, normalizes_to_zero, has_undef_param, is_not_zero
+from lojok.level import instantiate as level_instantiate
+from lojok.level import instantiate_at as level_instantiate_at
+from lojok.nat import (
+    lit_limbs, mk_nat_lit, nat_size_bytes, nat_small, nat_add, nat_sub, nat_mul, nat_pow, nat_gcd,
+    nat_mod, nat_div, nat_cmp, nat_land, nat_lor, nat_xor, nat_shl, nat_shr,
+)
+from lojok.store import (
+    L_PARAM, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_PROJ,
+)
+
+comptime TPtr = Pointer[TypeChecker, MutUntrackedOrigin]
+
+
+@always_inline
+def _down(m: UInt64) -> UInt64:
+    """A binder body's mask seen from outside: drop index 0, keep bit 63."""
+    return (m >> 1) | (m & (UInt64(1) << 63))
+
+comptime V_SORT: UInt8 = 0
+comptime V_PI: UInt8 = 1
+comptime V_LAM: UInt8 = 2
+comptime V_LOCAL: UInt8 = 3
+comptime V_CONST: UInt8 = 4
+comptime V_PROJ: UInt8 = 5
+comptime V_NAT: UInt8 = 6
+comptime V_STR: UInt8 = 7
+
+# a memo entry meaning "computed, no result" (no unfolding)
+comptime NOV: UInt32 = 0xFFFF_FFFE
+
+comptime ONLY: UInt64 = 0
+comptime CHECK: UInt64 = 1
+
+# a declaration that makes more values, or takes more steps, falls back
+comptime MAX_VALUES = 1 << 27
+comptime DECL_VALUES = 1 << 25
+comptime DECL_STEPS = 1 << 26
+# steps a same-head argument comparison may take before both sides unfold
+# instead; heads that are not regular definitions give up sooner
+comptime PROBE_BUDGET = 16384
+comptime CHEAP_PROBE_BUDGET = 1024
+comptime PAST = 4
+comptime MAX_SPINE_ID = 1 << 28
+
+# derived rules: a definition unfolded HOT times in a session gets a rule
+comptime HOT: UInt32 = 32
+comptime H_NEVER: UInt32 = 0x7FFF_FFFF
+comptime H_RULE: UInt32 = 0x8000_0000
+comptime MAX_DERIVATIONS = 256
+comptime DERIVE_BUDGET = 1 << 16
+comptime MAX_ARITY = 16
+comptime MAX_SPLITS = 3
+comptime MAX_CTORS = 8
+comptime MAX_NODES = 64
+comptime TEMPLATE_NODES = 256
+comptime BLOCKER_DEPTH = 8
+comptime N_MISS: UInt8 = 0
+comptime N_LEAF: UInt8 = 1
+comptime N_SPLIT: UInt8 = 2
+
+
+def _env_int(name: StringSlice, dflt: Int) -> Int:
+    var s = String(getenv(String(name)))
+    if s.byte_length() == 0:
+        return dflt
+    var n = 0
+    for c in s.as_bytes():
+        n = n * 10 + Int(c) - 48
+    return n
+
+
+@always_inline
+def _mix(a: UInt64, b: UInt64) -> UInt64:
+    var x = (a ^ (b * 0x9E3779B97F4A7C15)) * 0xBF58476D1CE4E5B9
+    return x ^ (x >> 31)
+
+
+@always_inline
+def _hi(a: UInt64, b: UInt64) -> UInt64:
+    """A hash whose high bits index the tables (the low bits of a product
+    mix poorly)."""
+    return (a ^ (b * 0x9E3779B97F4A7C15)) * 0xBF58476D1CE4E5B9
+
+
+def _zmap(bytes: Int) -> Int:
+    """Zeroed, lazily faulted memory: no user-space fill."""
+    try:
+        return reserve(bytes)
+    except:
+        print("resource: cannot reserve memory")
+        exit(3)
+        return 0
+
+
+struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
+    """A fixed array of all-zero records in anonymous memory."""
+
+    var p: Pointer[Self.T, MutUntrackedOrigin]
+    var n: Int
+
+    def __init__(out self, n: Int):
+        self.n = n
+        self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(n * size_of[Self.T]()))
+
+    def __deinit__(deinit self):
+        release(Int(self.p), self.n * size_of[Self.T]())
+
+    def __len__(self) -> Int:
+        return self.n
+
+    @always_inline
+    def unsafe_get(self, i: Int) -> ref[MutUntrackedOrigin] Self.T:
+        return self.p[unsafe_offset=i]
+
+    @always_inline
+    def unsafe_set(self, i: Int, v: Self.T):
+        self.p[unsafe_offset=i] = v
+
+
+@fieldwise_init
+struct Slot(TrivialRegisterPassable):
+    var k1: UInt64
+    var k2: UInt64
+    var val: UInt32
+    var gen: UInt32
+
+
+struct Tab(Movable):
+    """Exact 128-bit keys to 32-bit values, open addressing, emptied in
+    constant time by bumping the generation. Each slot is one record, so a
+    probe touches one cache line."""
+
+    var slots: ZArr[Slot]
+    var gen: UInt32
+    var mask: Int
+    var shift: UInt64
+    var count: Int
+    var base_log2: Int
+
+    def __init__(out self, log2: Int = 8):
+        var n = 1 << log2
+        self.slots = ZArr[Slot](n)
+        self.gen = 1
+        self.mask = n - 1
+        self.shift = UInt64(64 - log2)
+        self.count = 0
+        self.base_log2 = log2
+
+    def reset(mut self):
+        """Empty the table, keeping its capacity."""
+        self.count = 0
+        self.gen += 1
+        if self.gen == 0:
+            for i in range(len(self.slots)):
+                self.slots.unsafe_get(i).gen = 0
+            self.gen = 1
+
+    @always_inline
+    def get(self, a: UInt64, b: UInt64) -> UInt32:
+        var i = Int(_hi(a, b) >> self.shift)
+        while True:
+            ref sl = self.slots.unsafe_get(i)
+            if sl.gen != self.gen:
+                return NONE
+            if sl.k1 == a and sl.k2 == b:
+                return sl.val
+            i = (i + 1) & self.mask
+
+    @always_inline
+    def put(mut self, a: UInt64, b: UInt64, v: UInt32):
+        if (self.count + 1) * 2 > self.mask + 1:
+            self._grow()
+        var i = Int(_hi(a, b) >> self.shift)
+        while True:
+            ref sl = self.slots.unsafe_get(i)
+            if sl.gen != self.gen:
+                sl = Slot(a, b, v, self.gen)
+                self.count += 1
+                return
+            if sl.k1 == a and sl.k2 == b:
+                sl.val = v
+                return
+            i = (i + 1) & self.mask
+
+    @no_inline
+    def _grow(mut self):
+        var n = (self.mask + 1) * 2
+        var old = self.slots^
+        self.slots = ZArr[Slot](n)
+        self.mask = n - 1
+        self.shift -= 1
+        for j in range(len(old)):
+            var o = old.unsafe_get(j)
+            if o.gen == self.gen:
+                var i = Int(_hi(o.k1, o.k2) >> self.shift)
+                while self.slots.unsafe_get(i).gen == self.gen:
+                    i = (i + 1) & self.mask
+                self.slots.unsafe_set(i, o)
+
+
+@fieldwise_init
+struct Slot1(TrivialRegisterPassable):
+    var k: UInt64
+    var val: UInt32
+    var gen: UInt32
+
+
+struct Tab1(Movable):
+    """Tab with one 64-bit key: 16-byte slots."""
+
+    var slots: ZArr[Slot1]
+    var gen: UInt32
+    var mask: Int
+    var shift: UInt64
+    var count: Int
+
+    def __init__(out self, log2: Int = 8):
+        var n = 1 << log2
+        self.slots = ZArr[Slot1](n)
+        self.gen = 1
+        self.mask = n - 1
+        self.shift = UInt64(64 - log2)
+        self.count = 0
+
+    def reset(mut self):
+        self.count = 0
+        self.gen += 1
+        if self.gen == 0:
+            for i in range(len(self.slots)):
+                self.slots.unsafe_get(i).gen = 0
+            self.gen = 1
+
+    @always_inline
+    def get(self, a: UInt64) -> UInt32:
+        var i = Int(_hi(a, 0) >> self.shift)
+        while True:
+            ref sl = self.slots.unsafe_get(i)
+            if sl.gen != self.gen:
+                return NONE
+            if sl.k == a:
+                return sl.val
+            i = (i + 1) & self.mask
+
+    @always_inline
+    def put(mut self, a: UInt64, v: UInt32):
+        if (self.count + 1) * 2 > self.mask + 1:
+            self._grow()
+        var i = Int(_hi(a, 0) >> self.shift)
+        while True:
+            ref sl = self.slots.unsafe_get(i)
+            if sl.gen != self.gen:
+                sl = Slot1(a, v, self.gen)
+                self.count += 1
+                return
+            if sl.k == a:
+                sl.val = v
+                return
+            i = (i + 1) & self.mask
+
+    @no_inline
+    def _grow(mut self):
+        var n = (self.mask + 1) * 2
+        var old = self.slots^
+        self.slots = ZArr[Slot1](n)
+        self.mask = n - 1
+        self.shift -= 1
+        for j in range(len(old)):
+            var o = old.unsafe_get(j)
+            if o.gen == self.gen:
+                var i = Int(_hi(o.k, 0) >> self.shift)
+                while self.slots.unsafe_get(i).gen == self.gen:
+                    i = (i + 1) & self.mask
+                self.slots.unsafe_set(i, o)
+
+
+@fieldwise_init
+struct PSlot(TrivialRegisterPassable):
+    var k1: UInt64
+    var k2: UInt64
+    var env: UInt32
+    var val: UInt32
+    var gen: UInt32
+
+
+struct PCache(Movable):
+    """A direct-mapped, lossy cache from a key to the last environment it
+    was computed under and the result."""
+
+    var slots: ZArr[PSlot]
+    var gen: UInt32
+    var mask: Int
+    var shift: UInt64
+
+    def __init__(out self, log2: Int):
+        var n = 1 << log2
+        self.slots = ZArr[PSlot](n)
+        self.gen = 1
+        self.mask = n - 1
+        self.shift = UInt64(64 - log2)
+
+    def reset(mut self):
+        self.gen += 1
+        if self.gen == 0:
+            for i in range(len(self.slots)):
+                self.slots.unsafe_get(i).gen = 0
+            self.gen = 1
+
+    @always_inline
+    def find(self, a: UInt64, b: UInt64) -> PSlot:
+        var sl = self.slots.unsafe_get(Int(_hi(a, b) >> self.shift))
+        if sl.gen == self.gen and sl.k1 == a and sl.k2 == b:
+            return sl
+        return PSlot(0, 0, NONE, NONE, 0)
+
+    @always_inline
+    def put(mut self, a: UInt64, b: UInt64, env: UInt32, v: UInt32):
+        self.slots.unsafe_set(Int(_hi(a, b) >> self.shift), PSlot(a, b, env, v, self.gen))
+
+
+struct Cache(Movable):
+    """A direct-mapped, lossy cache from exact 128-bit keys to 32-bit
+    values: one probe per lookup, a colliding entry is overwritten. Only
+    results that can be recomputed go here."""
+
+    var slots: ZArr[Slot]
+    var gen: UInt32
+    var mask: Int
+    var shift: UInt64
+
+    def __init__(out self, log2: Int):
+        var n = 1 << log2
+        self.slots = ZArr[Slot](n)
+        self.gen = 1
+        self.mask = n - 1
+        self.shift = UInt64(64 - log2)
+
+    def reset(mut self):
+        self.gen += 1
+        if self.gen == 0:
+            for i in range(len(self.slots)):
+                self.slots.unsafe_get(i).gen = 0
+            self.gen = 1
+
+    @always_inline
+    def get(self, a: UInt64, b: UInt64) -> UInt32:
+        ref sl = self.slots.unsafe_get(Int(_hi(a, b) >> self.shift))
+        if sl.gen == self.gen and sl.k1 == a and sl.k2 == b:
+            return sl.val
+        return NONE
+
+    @always_inline
+    def put(mut self, a: UInt64, b: UInt64, v: UInt32):
+        self.slots.unsafe_set(Int(_hi(a, b) >> self.shift), Slot(a, b, v, self.gen))
+
+
+@fieldwise_init
+struct VRec(TrivialRegisterPassable):
+    var k: UInt8
+    var open: Bool
+    var a: UInt32
+    var b: UInt32
+    var c: UInt32
+    var d: UInt32
+    var wc: UInt32
+    var wh: UInt32
+    var unf: UInt32
+    var ty: UInt32
+
+
+comptime WIDE32: UInt32 = 0x8000_0000
+
+
+
+
+struct FastChecker[V: Bool](Movable):
+    var tc: TPtr
+    var s: SPtr
+
+    # values
+    var vals: List[VRec]
+    var vtab: Tab
+
+    # spines: id 0 is empty
+    var sp_off: List[UInt32]
+    var sp_len: List[UInt32]
+    var sp_hash: List[UInt64]
+    var sp_open: List[Bool]
+    var sp_items: List[UInt32]
+    var sp_slots: List[UInt32]
+    var sp_gens: List[UInt32]
+    var sp_gen: UInt32
+    var sp_mask: Int
+    var sp_shift: UInt64
+
+    # closures and lazies
+    var c_body: List[UInt32]
+    var c_env: List[UInt32]
+    var c_sub: List[UInt32]
+    var c_typed: List[Bool]
+    var ctab: Tab
+    var z_env: List[UInt32]
+    var z_sub: List[UInt32]
+    var z_e: List[UInt32]
+    var z_val: List[UInt32]
+    var ztab: Tab
+
+    # environments: id 0 is empty
+    var e_head: List[UInt32]
+    var e_tail: List[UInt32]
+    var e_size: List[UInt32]
+    var e_open: List[Bool]
+    var e_jump: List[UInt32]
+    var etab: Tab1
+
+    # level substitutions: id 0 is the identity
+    var u_poff: List[UInt32]
+    var u_n: List[UInt32]
+    var u_ll: List[UInt32]
+    var utab: Tab
+
+    var l_type: List[UInt32]
+
+    var evtab: Cache
+    var inftab: Cache
+    var lvtab: Cache
+    var lltab: Cache
+    var eqtab: Cache
+    var failtab: Cache
+    var deltab: Cache
+    var ctytab: Cache
+    var rhstab: Cache
+    var insttab: Cache
+
+    var lists: List[List[UInt32]]
+    var stack: List[UInt32]
+    var nl_off: List[UInt32]
+    var nl_len: List[UInt32]
+    var nl_hash: List[UInt64]
+    var nl_items: List[UInt64]
+    var nl_slots: List[UInt32]
+    var nl_mask: Int
+    var lpstab: Tab
+    var lps_id: UInt64
+    var decl_start: Int
+    var vlimit: Int
+    var steps: Int
+    var eager: Bool
+    var reltab: Tab
+    var fctab: Cache
+    var rel_masks: List[UInt64]
+    var cltab: Cache
+    var depth: Int
+    var in_probe: Bool
+    var probe_end: Int
+    """While in_probe: the step count at which the probe runs out."""
+    var step_cap: Int
+    """tick fails once steps passes this: DECL_STEPS, or probe_end."""
+    var tc_slow: Bool
+    var probe_hit: Bool
+    var n_probe_out: Int
+    var x_early: Bool
+    var x_budget: Int
+    var x_cheap: Int
+    var x_past: Bool
+    var loaded: Int
+    var sup_p: Cache
+    var masks: Pointer[UInt32, MutUntrackedOrigin]
+    var sup_lo: List[UInt64]
+    var sup_lo_s: List[UInt64]
+    var sup_s: Tab
+    var trimtab: Cache
+    var evp: PCache
+    var wcc: Cache
+    var zetatab: Cache
+    var x_session: Int
+    var x_rules: Bool
+    var x_projld: Bool
+    var x_subnorm: Bool
+    var fv_on: Bool
+    var fv_depth: Int
+    var fv_noproj: Bool
+    var fv_seen: Int
+    var fv_name: UInt32
+    var x_failscope: Bool
+    var lpstab2: Tab
+    var trace: Bool
+    var x_verify_rules: Bool
+    var hot: Tab
+    var deriving: Bool
+    var derivations: Int
+    var r_arity: List[UInt32]
+    var r_id0: List[UInt32]
+    var r_root: List[UInt32]
+    var n_kind: List[UInt8]
+    var n_a: List[UInt32]
+    var n_b: List[UInt32]
+    var n_c: List[UInt32]
+    var b_ctor: List[UInt32]
+    var b_ls: List[UInt32]
+    var b_nargs: List[UInt32]
+    var b_id0: List[UInt32]
+    var b_node: List[UInt32]
+    var ds_id: List[UInt32]
+    var ds_local: List[UInt32]
+    var ds_head: List[UInt32]
+    var ds_k: List[UInt32]
+    var ds_n: List[UInt32]
+    var sb_ids: List[UInt32]
+    var sb_vals: List[UInt32]
+    var sbtab: Tab
+    var sb_base: Int
+    var sb_fid: UInt64
+    var sb_next: UInt64
+    var n_derives: Int
+    var n_derive_fails: Int
+    var n_fires: Int
+    var n_fire_misses: Int
+    var n_rule_checks: Int
+    var x_redex: Bool
+    var x_cheap_proj: Bool
+    var x_pi_first: Bool
+    var x_propskip: Bool
+    var infp: PCache
+    var dummy: UInt32
+    var accepts: Int
+    var n_session_resets: Int
+    var prof_ns: Int
+    var prof_fd: Int
+    var prof_buf: List[UInt64]
+    var dbg: Bool
+    var dc: List[Int]
+    var dunf: Dict[UInt32, Int]
+    var dunf2: Dict[UInt32, Int]
+    var st: List[Int]
+    var fallbacks: Int
+    var ll_buf: List[UInt32]
+    var x_spx: Int
+    var val_cap: Int
+
+    def __init__(out self, tc: TPtr, workers: Int = 1):
+        self.tc = tc
+        # one checker gets 2^24-value sessions and caches four times the base; workers
+        # share that budget, so memory does not grow with the thread count
+        var wk = 0
+        while (1 << wk) < workers:
+            wk += 1
+        var xs = _env_int("LOJOK_X_CSCALE", 2 if workers <= 1 else 0)
+        self.x_session = _env_int("LOJOK_X_SESSION", max(20, 24 - wk))
+        # the big tables start at about the size a session of this input
+        # reaches, so they are not rehashed while they grow
+        var lg = 0
+        while (1 << lg) < tc[].s[].count:
+            lg += 1
+        var tl = max(12, min(self.x_session + 1, lg + 2))
+        self.x_rules = String(getenv("LOJOK_X_RULES")) != "0"
+        self.x_projld = getenv("LOJOK_X_PROJLD").byte_length() > 0
+        self.x_subnorm = getenv("LOJOK_X_NOSUBNORM").byte_length() == 0
+        self.fv_on = False
+        self.fv_depth = 0
+        self.fv_noproj = False
+        self.fv_seen = 0
+        self.fv_name = 0
+        self.x_failscope = getenv("LOJOK_X_NOFAILSCOPE").byte_length() == 0
+        self.trace = getenv("LOJOK_FAST_TRACE").byte_length() > 0
+        self.x_verify_rules = getenv("LOJOK_FAST_VERIFY_RULES").byte_length() > 0
+        self.hot = Tab(10)
+        self.deriving = False
+        self.derivations = 0
+        self.r_arity = List[UInt32]()
+        self.r_id0 = List[UInt32]()
+        self.r_root = List[UInt32]()
+        self.n_kind = List[UInt8]()
+        self.n_a = List[UInt32]()
+        self.n_b = List[UInt32]()
+        self.n_c = List[UInt32]()
+        self.b_ctor = List[UInt32]()
+        self.b_ls = List[UInt32]()
+        self.b_nargs = List[UInt32]()
+        self.b_id0 = List[UInt32]()
+        self.b_node = List[UInt32]()
+        self.ds_id = List[UInt32]()
+        self.ds_local = List[UInt32]()
+        self.ds_head = List[UInt32]()
+        self.ds_k = List[UInt32]()
+        self.ds_n = List[UInt32]()
+        self.sb_ids = List[UInt32]()
+        self.sb_vals = List[UInt32]()
+        self.sbtab = Tab(8)
+        self.sb_base = 0
+        self.sb_fid = 0
+        self.sb_next = 0
+        self.n_derives = 0
+        self.n_derive_fails = 0
+        self.n_fires = 0
+        self.n_fire_misses = 0
+        self.n_rule_checks = 0
+        self.s = tc[].s
+        self.vals = List[VRec]()
+        self.vtab = Tab(tl)
+        self.sp_off = List[UInt32]()
+        self.sp_len = List[UInt32]()
+        self.sp_hash = List[UInt64]()
+        self.sp_open = List[Bool]()
+        self.sp_items = List[UInt32]()
+        self.sp_slots = List[UInt32](length=1 << (tl - 2), fill=0)
+        self.sp_gens = List[UInt32](length=1 << (tl - 2), fill=0)
+        self.sp_gen = 1
+        self.sp_mask = (1 << (tl - 2)) - 1
+        self.sp_shift = UInt64(64 - (tl - 2))
+        self.c_body = List[UInt32]()
+        self.c_env = List[UInt32]()
+        self.c_sub = List[UInt32]()
+        self.c_typed = List[Bool]()
+        self.ctab = Tab(tl - 1)
+        self.z_env = List[UInt32]()
+        self.z_sub = List[UInt32]()
+        self.z_e = List[UInt32]()
+        self.z_val = List[UInt32]()
+        self.ztab = Tab(tl - 3)
+        self.e_head = List[UInt32]()
+        self.e_tail = List[UInt32]()
+        self.e_size = List[UInt32]()
+        self.e_open = List[Bool]()
+        self.e_jump = List[UInt32]()
+        self.etab = Tab1(tl)
+        self.u_poff = List[UInt32]()
+        self.u_n = List[UInt32]()
+        self.u_ll = List[UInt32]()
+        self.utab = Tab(6)
+        self.l_type = List[UInt32]()
+        self.evtab = Cache(22 + xs)
+        self.inftab = Cache(21 + xs)
+        self.lvtab = Cache(16 + xs)
+        self.lltab = Cache(16 + xs)
+        self.eqtab = Cache(20 + xs)
+        self.failtab = Cache(18 + xs)
+        self.deltab = Cache(20 + xs)
+        self.ctytab = Cache(20 + xs)
+        self.rhstab = Cache(16 + xs)
+        self.insttab = Cache(20 + xs)
+        self.lists = List[List[UInt32]]()
+        self.stack = List[UInt32](capacity=4096)
+        self.nl_off = List[UInt32]()
+        self.nl_len = List[UInt32]()
+        self.nl_hash = List[UInt64]()
+        self.nl_items = List[UInt64]()
+        self.nl_slots = List[UInt32](length=64, fill=NONE)
+        self.nl_mask = 63
+        self.lpstab = Tab(6)
+        self.lpstab2 = Tab(6)
+        self.lps_id = 0
+        self.decl_start = 0
+        self.vlimit = DECL_VALUES
+        self.steps = 0
+        self.eager = False
+        self.reltab = Tab(8)
+        self.fctab = Cache(18 + xs)
+        self.rel_masks = List[UInt64]()
+        self.cltab = Cache(18 + xs)
+        self.depth = 0
+        self.loaded = tc[].s[].count
+        self.sup_p = Cache(4 + xs)
+        self.masks = tc[].s[].masks
+        self.sup_lo = List[UInt64]()
+        self.sup_lo_s = List[UInt64]()
+        self.in_probe = False
+        self.probe_end = 0
+        self.step_cap = DECL_STEPS
+        self.tc_slow = False
+        self.probe_hit = False
+        self.n_probe_out = 0
+        self.x_early = getenv("LOJOK_X_NOEARLY").byte_length() == 0
+        self.x_past = getenv("LOJOK_X_NOPAST").byte_length() == 0
+        self.x_budget = PROBE_BUDGET
+        self.x_cheap = CHEAP_PROBE_BUDGET
+        var xb = String(getenv("LOJOK_X_BUDGET"))
+        if xb.byte_length() > 0:
+            self.x_budget = 0
+            for c in xb.as_bytes():
+                self.x_budget = self.x_budget * 10 + Int(c) - 48
+        var xc = String(getenv("LOJOK_X_CHEAP"))
+        if xc.byte_length() > 0:
+            self.x_cheap = 0
+            for c in xc.as_bytes():
+                self.x_cheap = self.x_cheap * 10 + Int(c) - 48
+        self.sup_s = Tab(10)
+        self.trimtab = Cache(20 + xs)
+        self.evp = PCache(20 + xs)
+        self.wcc = Cache(18 + xs)
+        self.zetatab = Cache(18 + xs)
+        self.x_redex = getenv("LOJOK_X_NOREDEX").byte_length() == 0
+        self.x_cheap_proj = getenv("LOJOK_X_CHEAPPROJ").byte_length() > 0
+        self.x_pi_first = getenv("LOJOK_X_PIFIRST").byte_length() > 0
+        self.x_propskip = getenv("LOJOK_X_NOPROPSKIP").byte_length() == 0
+        self.infp = PCache(19 + xs)
+        self.dummy = NONE
+        self.accepts = 0
+        self.n_session_resets = 0
+        var pe = String(getenv("LOJOK_FAST_PROF"))
+        self.dbg = getenv("LOJOK_FAST_DBG").byte_length() > 0
+        self.prof_fd = -1
+        self.prof_buf = List[UInt64](length=16, fill=0)
+        if getenv("LOJOK_FAST_PROF").byte_length() > 0:
+            self.prof_buf[0] = UInt64(128) << 32
+            self.prof_buf[1] = 1
+            self.prof_buf[5] = (UInt64(1) << 5) | (UInt64(1) << 6)
+            self.prof_fd = external_call["syscall", Int](298, self.prof_buf.unsafe_ptr(), 0, -1, -1, 0)
+        self.dc = List[Int](length=16, fill=0)
+        self.dunf = Dict[UInt32, Int]()
+        self.dunf2 = Dict[UInt32, Int]()
+        self.prof_ns = 0
+        for c in pe.as_bytes():
+            if c >= 48 and c <= 57:
+                self.prof_ns = self.prof_ns * 10 + Int(c) - 48
+        self.st = List[Int](length=16, fill=0)
+        self.fallbacks = 0
+        self.ll_buf = List[UInt32](capacity=16)
+        self.x_spx = _env_int("LOJOK_X_SPX", 1)
+        # end a session before the value table reaches half load and doubles
+        self.val_cap = (1 << self.x_session) - (1 << self.x_session) // _env_int("LOJOK_X_VSLACK", 32)
+
+    # ------------------------------------------------------------------
+    # per-declaration state
+
+    def begin_session(mut self) raises:
+        """Drop every value and cache: a new session."""
+        self.vals.clear()
+        self.vtab.reset()
+        self.sp_off.clear()
+        self.sp_len.clear()
+        self.sp_hash.clear()
+        self.sp_open.clear()
+        self.sp_items.clear()
+        self.sp_gen += 1
+        if self.sp_gen == 0:
+            for i in range(len(self.sp_gens)):
+                self.sp_gens[i] = 0
+            self.sp_gen = 1
+        self.sp_off.append(0)
+        self.sp_len.append(0)
+        self.sp_hash.append(0)
+        self.sp_open.append(False)
+        self.c_body.clear()
+        self.c_env.clear()
+        self.c_sub.clear()
+        self.c_typed.clear()
+        self.ctab.reset()
+        self.z_env.clear()
+        self.z_sub.clear()
+        self.z_e.clear()
+        self.z_val.clear()
+        self.ztab.reset()
+        self.e_head.clear()
+        self.e_tail.clear()
+        self.e_size.clear()
+        self.e_open.clear()
+        self.e_jump.clear()
+        self.etab.reset()
+        self.e_head.append(NONE)
+        self.e_tail.append(0)
+        self.e_size.append(0)
+        self.e_open.append(False)
+        self.e_jump.append(0)
+        self.u_poff.clear()
+        self.u_n.clear()
+        self.u_ll.clear()
+        self.utab.reset()
+        self.u_poff.append(0)
+        self.u_n.append(0)
+        self.u_ll.append(0)
+        self.l_type.clear()
+        self.evtab.reset()
+        self.inftab.reset()
+        self.lvtab.reset()
+        self.lltab.reset()
+        self.eqtab.reset()
+        self.failtab.reset()
+        self.deltab.reset()
+        self.ctytab.reset()
+        self.rhstab.reset()
+        self.insttab.reset()
+        self.cltab.reset()
+        self.trimtab.reset()
+        self.evp.reset()
+        self.wcc.reset()
+        self.zetatab.reset()
+        self.infp.reset()
+        self.lpstab.reset()
+        self.lpstab2.reset()
+        self.reltab.reset()
+        self.fctab.reset()
+        self.rel_masks.clear()
+        self.nl_off.clear()
+        self.nl_len.clear()
+        self.nl_hash.clear()
+        self.nl_items.clear()
+        self.nl_slots = List[UInt32](length=64, fill=NONE)
+        self.nl_mask = 63
+        self.dummy = self.mk(V_CONST, self.tc[].n_dontcare, 0, 0, 0, False)
+        self.hot.reset()
+        self.r_arity.clear()
+        self.r_id0.clear()
+        self.r_root.clear()
+        self.n_kind.clear()
+        self.n_a.clear()
+        self.n_b.clear()
+        self.n_c.clear()
+        self.b_ctor.clear()
+        self.b_ls.clear()
+        self.b_nargs.clear()
+        self.b_id0.clear()
+        self.b_node.clear()
+        self.n_session_resets += 1
+
+    def begin(mut self, d: Decl) raises:
+        """Start a declaration. Values and caches persist across the
+        declarations of a session (see docs/m7-instructions.md); the session
+        starts again once it holds 2^x_session values (LOJOK_X_SESSION)."""
+        if len(self.vals) == 0 or len(self.vals) > self.val_cap or len(self.sp_items) > (1 << (self.x_session + self.x_spx)):
+            if self.prof_fd >= 0:
+                var i0 = self._instr()
+                self.begin_session()
+                print("session", self._instr() - i0)
+            else:
+                self.begin_session()
+        self.sup_s.reset()
+        self.sup_lo_s.clear()
+        self.derivations = 0
+        self.fv_on = self.tc[].verify
+        self.fv_depth = 0
+        self.fv_noproj = False
+        self.fv_name = d.name
+        if self.x_failscope:
+            self.failtab.reset()
+        self.sb_ids.clear()
+        self.sb_vals.clear()
+        self.sb_base = 0
+        self.depth = 0
+        self.steps = 0
+        self._set_probe(False, 0)
+        self.tc_slow = self.tc[].slow_tick
+        self.eager = False
+        self.decl_start = len(self.vals)
+        self.vlimit = min(MAX_VALUES, self.decl_start + DECL_VALUES)
+        self.lps_id = self.lparams_id(d)
+
+    @no_inline
+    def _instr(mut self) -> Int:
+        if self.prof_fd < 0:
+            return Int(perf_counter_ns())
+        _ = external_call["read", Int](self.prof_fd, self.prof_buf.unsafe_ptr(), 8)
+        return Int(self.prof_buf[0])
+
+    @no_inline
+    def _dbg_eval(mut self, e: UInt32, en: UInt32):
+        self.dc[4] += 1
+        if en == 0:
+            self.dc[10] += 1
+        var c = self.dunf2.get(e, 0)
+        if c == 0:
+            self.dc[11] += 1
+        self.dunf2[e] = c + 1
+
+    @no_inline
+    def _dbg_unfold(mut self, i: UInt32):
+        self.dc[3] += 1
+        self.dunf[i] = self.dunf.get(i, 0) + 1
+
+    def report(self):
+        print("fast eval hits closed/open", self.st[0], self.st[1], "misses", self.st[2], self.st[3])
+        print("fast infer hits closed/open", self.st[4], self.st[5], "misses", self.st[6], self.st[7])
+        print("fast values", len(self.vals), "sessions", self.n_session_resets, "probes out", self.n_probe_out)
+        print("fast tables vtab", self.vtab.mask + 1, "ctab", self.ctab.mask + 1, "ztab", self.ztab.mask + 1, "etab", self.etab.mask + 1, "utab", self.utab.mask + 1, "sp_slots", len(self.sp_slots), "hot", self.hot.mask + 1, "sup_s", self.sup_s.mask + 1)
+        print("fast rules derived", self.n_derives, "failed", self.n_derive_fails, "fires", self.n_fires, "misses", self.n_fire_misses, "checked", self.n_rule_checks)
+
+    def take(mut self) -> List[UInt32]:
+        if len(self.lists) == 0:
+            return List[UInt32](capacity=16)
+        var l = self.lists.pop()
+        l.clear()
+        return l^
+
+    def give(mut self, var l: List[UInt32]):
+        if len(self.lists) < 64:
+            self.lists.append(l^)
+
+    @always_inline
+    def fail(self, why: String) raises:
+        raise Error("fast: " + why)
+
+    @always_inline
+    def tick(mut self) raises:
+        self.steps += 1
+        if self.steps > self.step_cap:
+            self._over_budget()
+        if self.tc_slow:
+            self.tc[]._tick()
+
+    @no_inline
+    def _over_budget(mut self) raises:
+        if self.steps > DECL_STEPS:
+            self.fail("step budget")
+        self.probe_hit = True
+        self.fail("probe budget")
+
+    @always_inline
+    def _probe_left(self) -> Int:
+        return self.probe_end - self.steps
+
+    @always_inline
+    def _set_probe(mut self, on: Bool, left: Int):
+        self.in_probe = on
+        self.probe_end = self.steps + left
+        self.step_cap = min(DECL_STEPS, self.probe_end) if on else DECL_STEPS
+
+    def lparams_id(mut self, d: Decl) raises -> UInt64:
+        """A small id for d's universe parameter names, equal for equal lists
+        of up to four names."""
+        var n = Int(d.lparams_len)
+        if n == 0:
+            return 0
+        var off = Int(d.lparams_off)
+        var hit: UInt32
+        var k1: UInt64
+        var k2: UInt64
+        if n <= 4:
+            var w = SIMD[DType.uint64, 4](UInt64(NONE))
+            for i in range(n):
+                w[i] = UInt64(self.tc[].env[].ids.unsafe_get(off + i))
+            k1 = (w[0] << 32) | w[1]
+            k2 = (w[2] << 32) | w[3]
+            hit = self.lpstab.get(k1, k2)
+            if hit != NONE:
+                return UInt64(hit)
+            var id = UInt32(self.lpstab.count + self.lpstab2.count + 1)
+            self.lpstab.put(k1, k2, id)
+            return UInt64(id)
+        k1 = UInt64(off)
+        k2 = UInt64(n)
+        hit = self.lpstab2.get(k1, k2)
+        if hit != NONE:
+            return UInt64(hit)
+        var id = UInt32(self.lpstab.count + self.lpstab2.count + 1)
+        self.lpstab2.put(k1, k2, id)
+        return UInt64(id)
+
+    # ------------------------------------------------------------------
+    # values
+
+    @always_inline
+    def mk(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool) raises -> UInt32:
+        var k1 = (UInt64(a) << 32) | UInt64(b)
+        var k2 = (UInt64(c) << 32) | (UInt64(d) << 3) | UInt64(k)
+        var hit = self.vtab.get(k1, k2)
+        if hit != NONE:
+            return hit
+        return self._mk_new(k, a, b, c, d, open, k1, k2)
+
+    @no_inline
+    def _mk_new(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool, k1: UInt64, k2: UInt64) raises -> UInt32:
+        var id = len(self.vals)
+        if id >= self.vlimit:
+            self.fail("value limit")
+        self.vals.append(VRec(k, open, a, b, c, d, NONE, NONE, NONE, NONE))
+        self.vtab.put(k1, k2, UInt32(id))
+        return UInt32(id)
+
+    @always_inline
+    def _va(self, i: UInt32) -> UInt32:
+        return self.vals.unsafe_get(Int(i)).a
+
+    @always_inline
+    def _vb(self, i: UInt32) -> UInt32:
+        return self.vals.unsafe_get(Int(i)).b
+
+    @always_inline
+    def _vc(self, i: UInt32) -> UInt32:
+        return self.vals.unsafe_get(Int(i)).c
+
+    @always_inline
+    def _vd(self, i: UInt32) -> UInt32:
+        return self.vals.unsafe_get(Int(i)).d
+
+    @always_inline
+    def _vopen(self, i: UInt32) -> Bool:
+        return self.vals.unsafe_get(Int(i)).open
+
+    @always_inline
+    def _c_env(self, i: UInt32) -> UInt32:
+        return self.c_env.unsafe_get(Int(i))
+
+    @always_inline
+    def _c_sub(self, i: UInt32) -> UInt32:
+        return self.c_sub.unsafe_get(Int(i))
+
+    @always_inline
+    def _c_body(self, i: UInt32) -> UInt32:
+        return self.c_body.unsafe_get(Int(i))
+
+    @always_inline
+    def _c_typed(self, i: UInt32) -> Bool:
+        return self.c_typed.unsafe_get(Int(i))
+
+    @always_inline
+    def _z_env(self, i: UInt32) -> UInt32:
+        return self.z_env.unsafe_get(Int(i))
+
+    @always_inline
+    def _z_sub(self, i: UInt32) -> UInt32:
+        return self.z_sub.unsafe_get(Int(i))
+
+    @always_inline
+    def _z_e(self, i: UInt32) -> UInt32:
+        return self.z_e.unsafe_get(Int(i))
+
+    @always_inline
+    def _e_open(self, i: UInt32) -> Bool:
+        return self.e_open.unsafe_get(Int(i))
+
+    @always_inline
+    def _l_type(self, i: UInt32) -> UInt32:
+        return self.l_type.unsafe_get(Int(i))
+
+    @always_inline
+    def _e_size(self, i: UInt32) -> UInt32:
+        return self.e_size.unsafe_get(Int(i))
+
+    @always_inline
+    def kind(self, v: UInt32) -> UInt8:
+        return self.vals.unsafe_get(Int(v)).k
+
+    @always_inline
+    def is_neu(self, v: UInt32) -> Bool:
+        var k = self.kind(v)
+        return k == V_LOCAL or k == V_CONST or k == V_PROJ
+
+    @always_inline
+    def spine(self, v: UInt32) -> UInt32:
+        var k = self.kind(v)
+        if k == V_LOCAL:
+            return self.vals.unsafe_get(Int(v)).b
+        if k == V_CONST:
+            return self.vals.unsafe_get(Int(v)).c
+        if k == V_PROJ:
+            return self.vals.unsafe_get(Int(v)).d
+        return 0
+
+    @always_inline
+    def nargs(self, v: UInt32) -> Int:
+        return Int(self.sp_len.unsafe_get(Int(self.spine(v))))
+
+    @always_inline
+    def arg(self, v: UInt32, i: Int) -> UInt32:
+        var sp = Int(self.spine(v))
+        return self.sp_items.unsafe_get(Int(self.sp_off.unsafe_get(sp)) + i)
+
+    def args_into(self, v: UInt32, mut out: List[UInt32]):
+        var sp = Int(self.spine(v))
+        var o = Int(self.sp_off.unsafe_get(sp))
+        for i in range(Int(self.sp_len.unsafe_get(sp))):
+            out.append(self.sp_items.unsafe_get(o + i))
+
+    def intern_spine(mut self, items: List[UInt32], start: Int, n: Int) raises -> UInt32:
+        if n == 0:
+            return 0
+        var h = UInt64(n) * 0x9E3779B97F4A7C15
+        var open = False
+        for i in range(start, start + n):
+            var x = items.unsafe_get(i)
+            h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9
+            if self.vals.unsafe_get(Int(x)).open:
+                open = True
+        if (len(self.sp_off) + 1) * 2 > self.sp_mask + 1:
+            self._grow_spines()
+        var slot = Int(h >> self.sp_shift)
+        while self.sp_gens.unsafe_get(slot) == self.sp_gen:
+            var id = Int(self.sp_slots.unsafe_get(slot))
+            if self.sp_hash.unsafe_get(id) == h and Int(self.sp_len.unsafe_get(id)) == n:
+                var o = Int(self.sp_off.unsafe_get(id))
+                var same = True
+                for i in range(n):
+                    if self.sp_items.unsafe_get(o + i) != items.unsafe_get(start + i):
+                        same = False
+                        break
+                if same:
+                    return UInt32(id)
+            slot = (slot + 1) & self.sp_mask
+        var id = len(self.sp_off)
+        if id >= MAX_SPINE_ID:
+            self.fail("spine limit")
+        self.sp_off.append(UInt32(len(self.sp_items)))
+        self.sp_len.append(UInt32(n))
+        self.sp_hash.append(h)
+        self.sp_open.append(open)
+        for i in range(start, start + n):
+            self.sp_items.append(items.unsafe_get(i))
+        self.sp_gens.unsafe_set(slot, self.sp_gen)
+        self.sp_slots.unsafe_set(slot, UInt32(id))
+        return UInt32(id)
+
+    def intern_spine_st(mut self, start: Int, n: Int) raises -> UInt32:
+        """intern_spine on self.stack[start:start + n]."""
+        if n == 0:
+            return 0
+        var h = UInt64(n) * 0x9E3779B97F4A7C15
+        var open = False
+        for i in range(start, start + n):
+            var x = self.stack.unsafe_get(i)
+            h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9
+            if self.vals.unsafe_get(Int(x)).open:
+                open = True
+        if (len(self.sp_off) + 1) * 2 > self.sp_mask + 1:
+            self._grow_spines()
+        var slot = Int(h >> self.sp_shift)
+        while self.sp_gens.unsafe_get(slot) == self.sp_gen:
+            var id = Int(self.sp_slots.unsafe_get(slot))
+            if self.sp_hash.unsafe_get(id) == h and Int(self.sp_len.unsafe_get(id)) == n:
+                var o = Int(self.sp_off.unsafe_get(id))
+                var same = True
+                for i in range(n):
+                    if self.sp_items.unsafe_get(o + i) != self.stack.unsafe_get(start + i):
+                        same = False
+                        break
+                if same:
+                    return UInt32(id)
+            slot = (slot + 1) & self.sp_mask
+        var id = len(self.sp_off)
+        if id >= MAX_SPINE_ID:
+            self.fail("spine limit")
+        self.sp_off.append(UInt32(len(self.sp_items)))
+        self.sp_len.append(UInt32(n))
+        self.sp_hash.append(h)
+        self.sp_open.append(open)
+        for i in range(start, start + n):
+            self.sp_items.append(self.stack.unsafe_get(i))
+        self.sp_gens.unsafe_set(slot, self.sp_gen)
+        self.sp_slots.unsafe_set(slot, UInt32(id))
+        return UInt32(id)
+
+    def _grow_spines(mut self):
+        var n = (self.sp_mask + 1) * 2
+        self.sp_slots = List[UInt32](length=n, fill=0)
+        self.sp_gens = List[UInt32](length=n, fill=0)
+        self.sp_mask = n - 1
+        self.sp_shift -= 1
+        for id in range(1, len(self.sp_off)):
+            var slot = Int(self.sp_hash.unsafe_get(id) >> self.sp_shift)
+            while self.sp_gens.unsafe_get(slot) == self.sp_gen:
+                slot = (slot + 1) & self.sp_mask
+            self.sp_gens.unsafe_set(slot, self.sp_gen)
+            self.sp_slots.unsafe_set(slot, UInt32(id))
+
+    def with_spine(mut self, v: UInt32, sp: UInt32) raises -> UInt32:
+        """The neutral v with its spine replaced by sp."""
+        var k = self.kind(v)
+        var i = Int(v)
+        var so = self.sp_open.unsafe_get(Int(sp))
+        if k == V_LOCAL:
+            return self.mk(V_LOCAL, self.vals.unsafe_get(i).a, sp, 0, 0, True)
+        if k == V_CONST:
+            return self.mk(V_CONST, self.vals.unsafe_get(i).a, self.vals.unsafe_get(i).b, sp, 0, so)
+        var st = self.vals.unsafe_get(i).c
+        return self.mk(V_PROJ, self.vals.unsafe_get(i).a, self.vals.unsafe_get(i).b, st, sp, so or self.vals.unsafe_get(Int(st)).open)
+
+    def head_only(mut self, v: UInt32) raises -> UInt32:
+        return self.with_spine(v, 0)
+
+    def neu_append(mut self, v: UInt32, args: List[UInt32], start: Int, n: Int) raises -> UInt32:
+        if n == 0:
+            return v
+        var l = self.take()
+        self.args_into(v, l)
+        for i in range(start, start + n):
+            l.append(args.unsafe_get(i))
+        var sp = self.intern_spine(l, 0, len(l))
+        self.give(l^)
+        return self.with_spine(v, sp)
+
+    def neu_append_st(mut self, v: UInt32, start: Int, n: Int) raises -> UInt32:
+        if n == 0:
+            return v
+        var base = len(self.stack)
+        var sp = Int(self.spine(v))
+        var o = Int(self.sp_off.unsafe_get(sp))
+        for i in range(Int(self.sp_len.unsafe_get(sp))):
+            self.stack.append(self.sp_items.unsafe_get(o + i))
+        for i in range(start, start + n):
+            self.stack.append(self.stack.unsafe_get(i))
+        var nsp = self.intern_spine_st(base, len(self.stack) - base)
+        self.stack.resize(base, 0)
+        return self.with_spine(v, nsp)
+
+    def mk_const(mut self, name: UInt32, ll: UInt32) raises -> UInt32:
+        return self.mk(V_CONST, name, ll, 0, 0, False)
+
+    def mk_sort(mut self, l: UInt32) raises -> UInt32:
+        return self.mk(V_SORT, l, 0, 0, 0, False)
+
+    def mk_pi(mut self, dom: UInt32, clo: UInt32) raises -> UInt32:
+        var open = self.vals.unsafe_get(Int(dom)).open or self.e_open.unsafe_get(Int(self.c_env.unsafe_get(Int(clo))))
+        return self.mk(V_PI, dom, clo, 0, 0, open)
+
+    def mk_lam(mut self, lz: UInt32, clo: UInt32) raises -> UInt32:
+        var open = self.e_open.unsafe_get(Int(self.c_env.unsafe_get(Int(clo))))
+        return self.mk(V_LAM, lz, clo, 0, 0, open)
+
+    def local(mut self, ty: UInt32) raises -> UInt32:
+        var id = UInt32(len(self.l_type))
+        self.l_type.append(ty)
+        return self.mk(V_LOCAL, id, 0, 0, 0, True)
+
+    def enter(mut self, ty: UInt32) raises -> UInt32:
+        """The local for a binder of type ty at the current depth, then one
+        level deeper. Sibling scopes share it; nested scopes never do."""
+        var x = self.cltab.get(UInt64(self.depth), UInt64(ty))
+        if x == NONE:
+            x = self.local(ty)
+            self.cltab.put(UInt64(self.depth), UInt64(ty), x)
+        self.depth += 1
+        return x
+
+    def clo(mut self, env: UInt32, sub0: UInt32, body: UInt32, typed: Bool) raises -> UInt32:
+        var sub = sub0 if (sub0 == 0 or not self.x_subnorm or has_lparam(self.s, body)) else UInt32(0)
+        var k1 = (UInt64(body) << 32) | UInt64(env)
+        var k2 = (UInt64(sub) << 1) | (UInt64(1) if typed else UInt64(0))
+        var hit = self.ctab.get(k1, k2)
+        if hit != NONE:
+            return hit
+        var id = UInt32(len(self.c_body))
+        self.c_body.append(body)
+        self.c_env.append(env)
+        self.c_sub.append(sub)
+        self.c_typed.append(typed)
+        self.ctab.put(k1, k2, id)
+        return id
+
+    def lazy(mut self, env: UInt32, sub0: UInt32, e: UInt32) raises -> UInt32:
+        var sub = sub0 if (sub0 == 0 or not self.x_subnorm or has_lparam(self.s, e)) else UInt32(0)
+        var k1 = (UInt64(e) << 32) | UInt64(env)
+        var k2 = UInt64(sub)
+        var hit = self.ztab.get(k1, k2)
+        if hit != NONE:
+            return hit
+        var id = UInt32(len(self.z_e))
+        self.z_env.append(env)
+        self.z_sub.append(sub)
+        self.z_e.append(e)
+        self.z_val.append(NONE)
+        self.ztab.put(k1, k2, id)
+        return id
+
+    def force(mut self, lz: UInt32) raises -> UInt32:
+        var v = self.z_val[Int(lz)]
+        if v != NONE:
+            return v
+        v = self.eval(self._z_env(lz), self._z_sub(lz), self._z_e(lz))
+        self.z_val[Int(lz)] = v
+        return v
+
+    @always_inline
+    def push(mut self, env: UInt32, v: UInt32) raises -> UInt32:
+        var k1 = (UInt64(v) << 32) | UInt64(env)
+        var hit = self.etab.get(k1)
+        if hit != NONE:
+            return hit
+        return self._push_new(env, v, k1)
+
+    @no_inline
+    def _push_new(mut self, env: UInt32, v: UInt32, k1: UInt64) raises -> UInt32:
+        var id = UInt32(len(self.e_head))
+        self.e_head.append(v)
+        self.e_tail.append(env)
+        self.e_size.append(self.e_size[Int(env)] + 1)
+        self.e_open.append(self._vopen(v) or self._e_open(env))
+        var pj = self.e_jump.unsafe_get(Int(env))
+        var ppj = self.e_jump.unsafe_get(Int(pj))
+        var sp = self.e_size.unsafe_get(Int(env))
+        var spj = self.e_size.unsafe_get(Int(pj))
+        if env != 0 and sp - spj == spj - self.e_size.unsafe_get(Int(ppj)):
+            self.e_jump.append(ppj)
+        else:
+            self.e_jump.append(env)
+        self.etab.put(k1, id)
+        return id
+
+    def env_get(self, env: UInt32, i: UInt32) raises -> UInt32:
+        """Slot i of env. Jump pointers make this logarithmic in i."""
+        var n = self.e_size.unsafe_get(Int(env))
+        if i >= n:
+            self.fail("loose bound variable")
+        var x = env
+        if i < 8:
+            for _ in range(Int(i)):
+                x = self.e_tail.unsafe_get(Int(x))
+            return self.e_head.unsafe_get(Int(x))
+        var d = n - i
+        while self.e_size.unsafe_get(Int(x)) > d:
+            var j = self.e_jump.unsafe_get(Int(x))
+            if self.e_size.unsafe_get(Int(j)) >= d:
+                x = j
+            else:
+                x = self.e_tail.unsafe_get(Int(x))
+        return self.e_head.unsafe_get(Int(x))
+
+    # ------------------------------------------------------------------
+    # environment trimming
+
+    @always_inline
+    def sup(mut self, e: UInt32) raises -> UInt64:
+        """The loose bound variables of e as a mask; bit 63 stands for every
+        index from 63 up."""
+        if Int(e) < self.loaded:
+            var m32 = self.masks[unsafe_offset=Int(e)]
+            if (m32 & WIDE32) == 0:
+                return UInt64(m32)
+        return self._sup_slow(e)
+
+    @no_inline
+    def _sup_slow(mut self, e: UInt32) raises -> UInt64:
+        if self.s[].lbr(e) == 0:
+            return 0
+        var hit = self.sup_s.get(UInt64(e), 0)
+        if hit != NONE:
+            return self.sup_lo_s.unsafe_get(Int(hit))
+        var k = self.s[].kind(e)
+        var m: UInt64 = 0
+        if k == E_BVAR:
+            var i = self.s[].a(e)
+            m = (UInt64(1) << UInt64(i)) if i < 63 else (UInt64(1) << 63)
+        elif k == E_APP:
+            m = self.sup(self.s[].a(e)) | self.sup(self.s[].b(e))
+        elif k == E_LAM or k == E_PI:
+            m = self.sup(self.s[].a(e)) | _down(self.sup(self.s[].b(e)))
+        elif k == E_LET:
+            m = self.sup(self.s[].a(e)) | self.sup(self.s[].b(e)) | _down(self.sup(self.s[].c(e)))
+        elif k == E_PROJ:
+            m = self.sup(self.s[].a(e))
+        self.sup_s.put(UInt64(e), 0, UInt32(len(self.sup_lo_s)))
+        self.sup_lo_s.append(m)
+        return m
+
+    def agree(self, o: UInt32, env: UInt32, m: UInt64) -> Bool:
+        """Whether o and env hold the same value in every slot of m."""
+        if (m >> 63) != 0:
+            return False
+        var n = 64 - Int(count_leading_zeros(m))
+        if Int(self._e_size(env)) < n or Int(self._e_size(o)) < n:
+            return False
+        var a = o
+        var b = env
+        var mm = m
+        while mm != 0:
+            if a == b:
+                return True
+            if (mm & 1) != 0 and self.e_head.unsafe_get(Int(a)) != self.e_head.unsafe_get(Int(b)):
+                return False
+            a = self.e_tail.unsafe_get(Int(a))
+            b = self.e_tail.unsafe_get(Int(b))
+            mm >>= 1
+        return True
+
+    def trim(mut self, env: UInt32, e: UInt32) raises -> UInt32:
+        """env with every slot that e does not read replaced by the dummy and
+        the slots past the last one read dropped."""
+        if env == 0:
+            return 0
+        var m = self.sup(e)
+        if m == 0:
+            return 0
+        if (m >> 63) != 0:
+            return env
+        var n = 64 - Int(count_leading_zeros(m))
+        var size = Int(self._e_size(env))
+        if n > size:
+            self.fail("loose bound variable")
+        if n == size and m == ((UInt64(1) << UInt64(n)) - 1):
+            return env
+        var hit = self.trimtab.get(UInt64(env), m)
+        if hit != NONE:
+            return hit
+        return self._trim_build(env, m, n)
+
+    @no_inline
+    def _trim_build(mut self, env: UInt32, m: UInt64, n: Int) raises -> UInt32:
+        # when every slot from k up to the end is read and nothing is
+        # dropped, the original suffix at k is already the trimmed one
+        var k = n
+        if n == Int(self._e_size(env)):
+            while k > 0 and ((m >> UInt64(k - 1)) & 1) != 0:
+                k -= 1
+        var vals = self.take()
+        var x = env
+        for i in range(k):
+            vals.append(self.e_head.unsafe_get(Int(x)) if ((m >> UInt64(i)) & 1) != 0 else self.dummy)
+            x = self.e_tail.unsafe_get(Int(x))
+        var r = x if k < n else UInt32(0)
+        var j = k
+        while j > 0:
+            j -= 1
+            r = self.push(r, vals[j])
+        self.give(vals^)
+        self.trimtab.put(UInt64(env), m, r)
+        return r
+
+    # ------------------------------------------------------------------
+    # levels
+
+    def sub(mut self, d: Decl, ll: UInt32) raises -> UInt32:
+        if d.lparams_len == 0:
+            return 0
+        var k1 = (UInt64(d.lparams_off) << 32) | UInt64(d.lparams_len)
+        if self.x_subnorm:
+            k1 = self.lparams_id(d) | (UInt64(1) << 63)
+        var hit = self.utab.get(k1, UInt64(ll))
+        if hit != NONE:
+            return hit
+        if self.x_subnorm and self._identity_sub(d, ll):
+            self.utab.put(k1, UInt64(ll), 0)
+            return 0
+        var id = UInt32(len(self.u_poff))
+        self.u_poff.append(d.lparams_off)
+        self.u_n.append(UInt32(min(Int(d.lparams_len), self.tc[].num_levels(ll))))
+        self.u_ll.append(ll)
+        self.utab.put(k1, UInt64(ll), id)
+        return id
+
+    def _identity_sub(mut self, d: Decl, ll: UInt32) -> Bool:
+        """Whether ll is d's own parameter list, so instantiating is the
+        identity."""
+        var n = Int(d.lparams_len)
+        if Int(self.s[].ll_len.unsafe_get(Int(ll))) != n:
+            return False
+        var o = Int(self.s[].ll_off.unsafe_get(Int(ll)))
+        for i in range(n):
+            var l = self.s[].ll_items.unsafe_get(o + i)
+            if self.s[].l_kind.unsafe_get(Int(l)) != L_PARAM:
+                return False
+            if self.s[].l_a.unsafe_get(Int(l)) != self.tc[].env[].ids[Int(d.lparams_off) + i]:
+                return False
+        return True
+
+    def inst_level(mut self, sub: UInt32, l: UInt32) raises -> UInt32:
+        if sub == 0:
+            return l
+        var hit = self.lvtab.get(UInt64(l), UInt64(sub))
+        if hit != NONE:
+            return hit
+        var si = Int(sub)
+        var r = level_instantiate_at(self.s, l, self.tc[].env[].ids, Int(self.u_poff.unsafe_get(si)), Int(self.u_n.unsafe_get(si)), Int(self.s[].ll_off.unsafe_get(Int(self.u_ll.unsafe_get(si)))))
+        self.lvtab.put(UInt64(l), UInt64(sub), r)
+        return r
+
+    def inst_ll(mut self, sub: UInt32, ll: UInt32) raises -> UInt32:
+        if sub == 0 or ll == 0:
+            return ll
+        var hit = self.lltab.get(UInt64(ll), UInt64(sub))
+        if hit != NONE:
+            return hit
+        level_list_items(self.s, ll, self.ll_buf)
+        var changed = False
+        for i in range(len(self.ll_buf)):
+            var y = self.ll_buf.unsafe_get(i)
+            var x = self.inst_level(sub, y)
+            if x != y:
+                changed = True
+                self.ll_buf.unsafe_set(i, x)
+        var r = self.s[].level_list(self.ll_buf) if changed else ll
+        self.lltab.put(UInt64(ll), UInt64(sub), r)
+        return r
+
+    # ------------------------------------------------------------------
+    # evaluation
+
+    def eval(mut self, env: UInt32, sub0: UInt32, e: UInt32) raises -> UInt32:
+        var k = self.s[].kind(e)
+        if k == E_BVAR:
+            return self.env_get(env, self.s[].a(e))
+        var sub = sub0 if (sub0 == 0 or not self.x_subnorm or has_lparam(self.s, e)) else UInt32(0)
+        var en = env if self.s[].lbr(e) > 0 else UInt32(0)
+        var k1 = (UInt64(e) << 32) | UInt64(en)
+        var hit = self.evtab.get(k1, UInt64(sub))
+        if hit != NONE:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_eval(sub, e, k, en, k1, hit)
+            return hit
+        return self._eval_miss(sub, e, k, en, k1)
+
+    @no_inline
+    def _eval_miss(mut self, sub: UInt32, e: UInt32, k: UInt32, en: UInt32, k1: UInt64) raises -> UInt32:
+        if Int(e) >= self.loaded:
+            self.fail("scratch expression")
+        if k == E_APP and en != 0 and (not Self.V or not self.fv_noproj):
+            var ps = self.evp.find(UInt64(e), UInt64(sub))
+            if ps.env != NONE and self.agree(ps.env, en, self.sup(e)):
+                self.evtab.put(k1, UInt64(sub), ps.val)
+                return ps.val
+        self.tick()
+        if self.dbg:
+            self._dbg_eval(e, en)
+        var r: UInt32
+        if k == E_SORT:
+            r = self.mk_sort(self.inst_level(sub, self.s[].a(e)))
+        elif k == E_CONST:
+            r = self.mk_const(self.s[].a(e), self.inst_ll(sub, self.s[].b(e)))
+        elif k == E_APP:
+            var base = len(self.stack)
+            var f = e
+            while self.s[].kind(f) == E_APP:
+                self.stack.append(self.s[].b(f))
+                f = self.s[].a(f)
+            var n = len(self.stack) - base
+            var vbase = base + n
+            var i = n
+            while i > 0:
+                i -= 1
+                var v = self.eval(en, sub, self.stack.unsafe_get(base + i))
+                self.stack.append(v)
+            if self.s[].kind(f) == E_CONST:
+                var sp = self.intern_spine_st(vbase, n)
+                r = self.mk(V_CONST, self.s[].a(f), self.inst_ll(sub, self.s[].b(f)), sp, 0, self.sp_open.unsafe_get(Int(sp)))
+            else:
+                var fv = self.eval(en, sub, f)
+                r = self.apply_st(fv, vbase, n)
+            self.stack.resize(base, 0)
+        elif k == E_LAM:
+            var te = self.trim(en, e)
+            r = self.mk_lam(self.lazy(te, sub, self.s[].a(e)), self.clo(te, sub, self.s[].b(e), False))
+        elif k == E_PI:
+            var te = self.trim(en, e)
+            var dom = self.eval(te, sub, self.s[].a(e))
+            r = self.mk_pi(dom, self.clo(te, sub, self.s[].b(e), False))
+        elif k == E_LET:
+            var v = self.eval(en, sub, self.s[].b(e))
+            r = self.eval(self.push(en, v), sub, self.s[].c(e))
+        elif k == E_PROJ:
+            var sv = self.eval(en, sub, self.s[].a(e))
+            r = self.proj(self.s[].b(e), self.s[].c(e), sv)
+        elif k == E_NAT:
+            r = self.nat_value(lit_limbs(self.s, e))
+        elif k == E_STR:
+            r = self.mk(V_STR, e, 0, 0, 0, False)
+        else:
+            self.fail("unexpected expression kind")
+            return NONE
+        self.evtab.put(k1, UInt64(sub), r)
+        if k == E_APP and en != 0:
+            self.evp.put(UInt64(e), UInt64(sub), en, r)
+        return r
+
+    def apply(mut self, f0: UInt32, args: List[UInt32], start: Int, n: Int) raises -> UInt32:
+        var f = f0
+        var i = start
+        var end = start + n
+        while i < end:
+            var k = self.kind(f)
+            if k == V_LAM:
+                var c = Int(self.vals.unsafe_get(Int(f)).b)
+                var env = self.push(self.c_env.unsafe_get(c), args.unsafe_get(i))
+                var body = self.c_body.unsafe_get(c)
+                i += 1
+                while i < end and self.s[].kind(body) == E_LAM:
+                    env = self.push(env, args.unsafe_get(i))
+                    body = self.s[].b(body)
+                    i += 1
+                f = self.eval(env, self.c_sub.unsafe_get(c), body)
+            elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
+                return self.neu_append(f, args, i, end - i)
+            else:
+                self.fail("application of a non-function")
+        return f
+
+    def apply_st(mut self, f0: UInt32, start: Int, n: Int) raises -> UInt32:
+        """apply to the arguments self.stack[start:start + n]."""
+        var f = f0
+        var i = start
+        var end = start + n
+        while i < end:
+            var k = self.kind(f)
+            if k == V_LAM:
+                var c = Int(self.vals.unsafe_get(Int(f)).b)
+                var env = self.push(self.c_env.unsafe_get(c), self.stack.unsafe_get(i))
+                var body = self.c_body.unsafe_get(c)
+                i += 1
+                while i < end and self.s[].kind(body) == E_LAM:
+                    env = self.push(env, self.stack.unsafe_get(i))
+                    body = self.s[].b(body)
+                    i += 1
+                f = self.eval(env, self.c_sub.unsafe_get(c), body)
+            elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
+                return self.neu_append_st(f, i, end - i)
+            else:
+                self.fail("application of a non-function")
+        return f
+
+    def apply1(mut self, f: UInt32, x: UInt32) raises -> UInt32:
+        var l = self.take()
+        l.append(x)
+        var r = self.apply(f, l, 0, 1)
+        self.give(l^)
+        return r
+
+    def inst(mut self, c: UInt32, x: UInt32) raises -> UInt32:
+        var ci = Int(c)
+        var env = self.push(self.c_env[ci], x)
+        if self.c_typed[ci]:
+            return self.infer(env, self.c_sub[ci], self.c_body[ci], ONLY)
+        return self.eval(env, self.c_sub[ci], self.c_body[ci])
+
+    def uses_arg(mut self, c: UInt32) raises -> Bool:
+        """Whether the closure's body reads its argument (bound variable 0)."""
+        var b = self.c_body.unsafe_get(Int(c))
+        if self.s[].lbr(b) == 0:
+            return False
+        var m = self.sup(b)
+        return (m & 1) != 0 or (m >> 63) != 0
+
+    def inst_pi(mut self, p: UInt32, x: UInt32) raises -> UInt32:
+        var c = self._vb(p)
+        var a = x if self.uses_arg(c) else self.dummy
+        if self._c_typed(c):
+            return self.inst(c, a)
+        var hit = self.insttab.get(UInt64(p), UInt64(a))
+        if hit != NONE:
+            return hit
+        var r = self.inst(c, a)
+        self.insttab.put(UInt64(p), UInt64(a), r)
+        return r
+
+    def find(mut self, name: UInt32) raises -> UInt32:
+        """TypeChecker.find_const, remembering found constants for the
+        session: a constant visible to one declaration is visible to every
+        later one."""
+        var hit = self.fctab.get(UInt64(name), 0)
+        if hit != NONE:
+            return hit
+        var i = self.tc[].find_const(name)
+        if i != NONE and i < self.tc[].cur:
+            self.fctab.put(UInt64(name), 0, i)
+        return i
+
+    def ctor_info(mut self, v: UInt32) raises -> Decl:
+        """The constructor at the head of v, or a declaration of another kind."""
+        var i = self.find(self._va(v))
+        if i == NONE:
+            return Decl.blank(D_AXIOM, NONE)
+        return self.tc[].decl(i)
+
+    def proj(mut self, sname: UInt32, idx: UInt32, sv: UInt32) raises -> UInt32:
+        if self.kind(sv) == V_CONST:
+            var d = self.ctor_info(sv)
+            if d.kind == D_CTOR and d.n0 == sname:
+                var j = Int(d.n2) + Int(idx)
+                if j < self.nargs(sv):
+                    return self.arg(sv, j)
+        return self.mk(V_PROJ, sname, idx, sv, 0, self._vopen(sv))
+
+    # ------------------------------------------------------------------
+    # constants
+
+    def const_type(mut self, i: UInt32, ll: UInt32) raises -> UInt32:
+        var hit = self.ctytab.get(UInt64(i), UInt64(ll))
+        if hit != NONE:
+            return hit
+        var d = self.tc[].decl(i)
+        var r = self.eval(0, self.sub(d, ll), d.type)
+        self.ctytab.put(UInt64(i), UInt64(ll), r)
+        return r
+
+    def is_delta(mut self, v: UInt32) raises -> UInt32:
+        if self.kind(v) != V_CONST:
+            return NONE
+        var i = self.find(self._va(v))
+        if i == NONE:
+            return NONE
+        var d = self.tc[].decl(i)
+        if (d.kind == D_DEF or d.kind == D_THM) and self.tc[].num_levels(self._vb(v)) == Int(d.lparams_len):
+            return i
+        return NONE
+
+    def unfold(mut self, v: UInt32) raises -> UInt32:
+        """The unfolding of a delta head applied to v's arguments, or NONE."""
+        var m = self.vals.unsafe_get(Int(v)).unf
+        if m != NONE:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_value(v, m, 2)
+            return NONE if m == NOV else m
+        var i = self.is_delta(v)
+        if i == NONE:
+            self.vals.unsafe_get(Int(v)).unf = NOV
+            return NONE
+        var ll = self._vb(v)
+        if self.dbg:
+            self._dbg_unfold(i)
+        if self.x_rules and not self.deriving:
+            self._hot_count(i, ll)
+        if self.trace:
+            self._trace1("unf", v)
+        var body = self.deltab.get(UInt64(i), UInt64(ll))
+        if body == NONE:
+            if self.dbg:
+                self.dc[7] += 1
+            var d = self.tc[].decl(i)
+            body = self.eval(0, self.sub(d, ll), d.value)
+            self.deltab.put(UInt64(i), UInt64(ll), body)
+        var l = self.take()
+        self.args_into(v, l)
+        var r = self.apply(body, l, 0, len(l))
+        self.give(l^)
+        self.vals.unsafe_get(Int(v)).unf = r
+        return r
+
+    # ------------------------------------------------------------------
+    # reduction
+
+    def whnf_core(mut self, v: UInt32) raises -> UInt32:
+        var k = self.kind(v)
+        if k != V_CONST and k != V_PROJ:
+            return v
+        var m = self.vals.unsafe_get(Int(v)).wc
+        if m != NONE:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_value(v, m, 0)
+            return m
+        return self._whnf_core_miss(v, k)
+
+    @no_inline
+    def _whnf_core_miss(mut self, v: UInt32, k: UInt8) raises -> UInt32:
+        self.tick()
+        if self.dbg:
+            self.dc[1] += 1
+        var r = v
+        if k == V_CONST:
+            var x = self.reduce_rec(v)
+            if x != NONE:
+                r = self.whnf_core(x)
+        else:
+            var f = self.reduce_proj(self._vc(v), self._va(v), self._vb(v))
+            if f != NONE:
+                var l = self.take()
+                self.args_into(v, l)
+                var x = self.apply(f, l, 0, len(l))
+                self.give(l^)
+                r = self.whnf_core(x)
+        self.vals.unsafe_get(Int(v)).wc = r
+        return r
+
+    def whnf(mut self, v: UInt32) raises -> UInt32:
+        var k = self.kind(v)
+        if k != V_CONST and k != V_PROJ:
+            return v
+        var m = self.vals.unsafe_get(Int(v)).wh
+        if m != NONE:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_value(v, m, 1)
+            return m
+        return self._whnf_miss(v)
+
+    @no_inline
+    def _whnf_miss(mut self, v: UInt32) raises -> UInt32:
+        var t = v
+        var r: UInt32
+        while True:
+            self.tick()
+            if self.dbg:
+                self.dc[2] += 1
+            var t1 = self.whnf_core(t)
+            var n = self.reduce_nat(t1)
+            if n != NONE:
+                r = n
+                break
+            if self.deriving and self._vopen(t1) and self.kind(t1) == V_CONST and self.is_nat_op(self._va(t1)):
+                return t1
+            var u = self.unfold_rule(t1) if self.x_rules else self.unfold(t1)
+            if u == NONE:
+                r = t1
+                break
+            t = u
+        self.vals.unsafe_get(Int(v)).wh = r
+        return r
+
+    def whnf_core_cheap(mut self, v: UInt32) raises -> UInt32:
+        """whnf_core with cheap projections: a projection's structure is
+        only put in whnf_core, not whnf, as the reference does in def_eq."""
+        if not self.x_cheap_proj:
+            return self.whnf_core(v)
+        var k = self.kind(v)
+        if k != V_CONST and k != V_PROJ:
+            return v
+        var m = self.vals.unsafe_get(Int(v)).wc
+        if m != NONE:
+            return m
+        var hit = self.wcc.get(UInt64(v), 0)
+        if hit != NONE:
+            return hit
+        self.tick()
+        var r = v
+        if k == V_CONST:
+            var x = self.reduce_rec(v)
+            if x != NONE:
+                r = self.whnf_core_cheap(x)
+        else:
+            var c = self.whnf_core_cheap(self._vc(v))
+            if self.kind(c) == V_STR:
+                c = self.whnf_core_cheap(self.str_to_ctor(c))
+            var f = NONE
+            if self.kind(c) == V_CONST:
+                var d = self.ctor_info(c)
+                var j = Int(d.n2) + Int(self._vb(v))
+                if d.kind == D_CTOR and d.n0 == self._va(v) and j < self.nargs(c):
+                    f = self.arg(c, j)
+            if f != NONE:
+                var l = self.take()
+                self.args_into(v, l)
+                var x = self.apply(f, l, 0, len(l))
+                self.give(l^)
+                r = self.whnf_core_cheap(x)
+        self.wcc.put(UInt64(v), 0, r)
+        return r
+
+    def reduce_proj(mut self, st: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
+        var c = self.whnf(st)
+        if self.kind(c) == V_STR:
+            c = self.whnf(self.str_to_ctor(c))
+        if self.kind(c) != V_CONST:
+            return NONE
+        var d = self.ctor_info(c)
+        if d.kind != D_CTOR or d.n0 != sname:
+            return NONE
+        var j = Int(d.n2) + Int(idx)
+        if j < self.nargs(c):
+            return self.arg(c, j)
+        return NONE
+
+    def nat_to_ctor(mut self, v: UInt32) raises -> UInt32:
+        var n = self.nat_limbs(v)
+        if len(n) == 0:
+            return self.mk_const(self.tc[].n_nat_zero, 0)
+        return self.apply1(self.mk_const(self.tc[].n_nat_succ, 0), self.nat_value(nat_sub(n, nat_small(1))))
+
+    def str_to_ctor(mut self, v: UInt32) raises -> UInt32:
+        """String.ofList of the literal's characters, as values."""
+        var x = self.s[].node(self._va(v))
+        var o = Int(self.s[].str_off[Int(x.a)])
+        var n = Int(self.s[].str_len[Int(x.a)])
+        var cs = List[UInt32]()
+        var i = 0
+        while i < n:
+            var c = UInt32(self.s[].str_bytes[o + i])
+            var len_: Int
+            var cp: UInt32
+            if c < 0x80:
+                len_ = 1
+                cp = c
+            elif (c & 0xE0) == 0xC0:
+                len_ = 2
+                cp = c & 0x1F
+            elif (c & 0xF0) == 0xE0:
+                len_ = 3
+                cp = c & 0x0F
+            elif (c & 0xF8) == 0xF0:
+                len_ = 4
+                cp = c & 0x07
+            else:
+                self.fail("string literal is not valid UTF-8")
+                return NONE
+            if i + len_ > n:
+                self.fail("string literal is not valid UTF-8")
+            for j in range(1, len_):
+                var cc = UInt32(self.s[].str_bytes[o + i + j])
+                if (cc & 0xC0) != 0x80:
+                    self.fail("string literal is not valid UTF-8")
+                cp = (cp << 6) | (cc & 0x3F)
+            cs.append(cp)
+            i += len_
+        var tc = self.tc
+        var char_t = self.mk_const(tc[].n_char, 0)
+        var cons = self.apply1(self.mk_const(tc[].n_list_cons, tc[].ll_zero), char_t)
+        var of_nat = self.mk_const(tc[].n_char_of_nat, 0)
+        var r = self.apply1(self.mk_const(tc[].n_list_nil, tc[].ll_zero), char_t)
+        var k = len(cs)
+        var l = self.take()
+        while k > 0:
+            k -= 1
+            var ch = self.apply1(of_nat, self.nat_value(nat_small(UInt64(cs[k]))))
+            l.clear()
+            l.append(ch)
+            l.append(r)
+            r = self.apply(cons, l, 0, 2)
+        self.give(l^)
+        return self.apply1(self.mk_const(tc[].n_string_of_list, 0), r)
+
+    def nat_value(mut self, limbs: List[UInt64]) raises -> UInt32:
+        """The literal value with these limbs (normalised, least significant
+        first). Large values live in this checker's pool, so they outlive
+        the store's scratch nodes."""
+        var n = len(limbs)
+        while n > 0 and limbs[n - 1] == 0:
+            n -= 1
+        if n == 0:
+            return self.mk(V_NAT, 0, 0, 0, 0, False)
+        if n == 1 and limbs[0] <= 0xFFFF_FFFF:
+            return self.mk(V_NAT, UInt32(limbs[0]), 0, 0, 0, False)
+        var h = UInt64(n)
+        for i in range(n):
+            h = _mix(h, limbs[i])
+        if (len(self.nl_off) + 1) * 2 > self.nl_mask + 1:
+            var m = (self.nl_mask + 1) * 2
+            self.nl_slots = List[UInt32](length=m, fill=NONE)
+            self.nl_mask = m - 1
+            for id in range(len(self.nl_off)):
+                var sl = Int(self.nl_hash[id]) & self.nl_mask
+                while self.nl_slots[sl] != NONE:
+                    sl = (sl + 1) & self.nl_mask
+                self.nl_slots[sl] = UInt32(id)
+        var slot = Int(h) & self.nl_mask
+        while self.nl_slots[slot] != NONE:
+            var id = Int(self.nl_slots[slot])
+            if self.nl_hash[id] == h and Int(self.nl_len[id]) == n:
+                var o = Int(self.nl_off[id])
+                var same = True
+                for i in range(n):
+                    if self.nl_items[o + i] != limbs[i]:
+                        same = False
+                        break
+                if same:
+                    return self.mk(V_NAT, UInt32(id), 1, 0, 0, False)
+            slot = (slot + 1) & self.nl_mask
+        var id = UInt32(len(self.nl_off))
+        self.nl_off.append(UInt32(len(self.nl_items)))
+        self.nl_len.append(UInt32(n))
+        self.nl_hash.append(h)
+        for i in range(n):
+            self.nl_items.append(limbs[i])
+        self.nl_slots[slot] = id
+        return self.mk(V_NAT, id, 1, 0, 0, False)
+
+    def nat_limbs(self, v: UInt32) -> List[UInt64]:
+        var out = List[UInt64]()
+        var a = self._va(v)
+        if self._vb(v) == 0:
+            if a != 0:
+                out.append(UInt64(a))
+            return out^
+        var o = Int(self.nl_off[Int(a)])
+        for i in range(Int(self.nl_len[Int(a)])):
+            out.append(self.nl_items[o + i])
+        return out^
+
+    def reduce_rec(mut self, v: UInt32) raises -> UInt32:
+        var name = self._va(v)
+        if self.tc[].quot_init and (name == self.tc[].n_quot_lift or name == self.tc[].n_quot_ind):
+            return self.reduce_quot(v, name)
+        if self.nargs(v) == 0:
+            return NONE
+        var ri = self.find(name)
+        if ri == NONE:
+            return NONE
+        var d = self.tc[].decl(ri)
+        if d.kind != D_REC:
+            return NONE
+        var major_idx = Int(d.n0 + d.n2 + d.n3 + d.n1)
+        if major_idx >= self.nargs(v):
+            return NONE
+        var major = self.arg(v, major_idx)
+        if d.k:
+            major = self.to_ctor_when_k(d, major)
+        major = self.whnf(major)
+        var mk = self.kind(major)
+        if mk == V_NAT:
+            major = self.nat_to_ctor(major)
+        elif mk == V_STR:
+            major = self.whnf(self.str_to_ctor(major))
+        else:
+            major = self.to_ctor_when_structure(d, major)
+        if self.kind(major) != V_CONST:
+            return NONE
+        var cname = self._va(major)
+        var rule_j = -1
+        for j in range(Int(d.list_len)):
+            if self.tc[].rule(d, j)[0] == cname:
+                rule_j = j
+                break
+        if rule_j < 0:
+            return NONE
+        var rl = self.tc[].rule(d, rule_j)
+        var nfields = Int(rl[1])
+        var margs = self.nargs(major)
+        if nfields > margs:
+            return NONE
+        var ll = self._vb(v)
+        if self.tc[].num_levels(ll) != Int(d.lparams_len):
+            return NONE
+        var rk1 = (UInt64(ri) << 32) | UInt64(rule_j)
+        var rhs = self.rhstab.get(rk1, UInt64(ll))
+        if rhs == NONE:
+            rhs = self.eval(0, self.sub(d, ll), rl[2])
+            self.rhstab.put(rk1, UInt64(ll), rhs)
+        var all = self.take()
+        var npre = Int(d.n0 + d.n2 + d.n3)
+        for j in range(npre):
+            all.append(self.arg(v, j))
+        for j in range(margs - nfields, margs):
+            all.append(self.arg(major, j))
+        for j in range(major_idx + 1, self.nargs(v)):
+            all.append(self.arg(v, j))
+        var r = self.apply(rhs, all, 0, len(all))
+        self.give(all^)
+        return r
+
+    def reduce_quot(mut self, v: UInt32, name: UInt32) raises -> UInt32:
+        var mk_pos = 5 if name == self.tc[].n_quot_lift else 4
+        if self.nargs(v) <= mk_pos:
+            return NONE
+        var mk = self.whnf(self.arg(v, mk_pos))
+        if self.kind(mk) != V_CONST or self._va(mk) != self.tc[].n_quot_mk or self.nargs(mk) != 3:
+            return NONE
+        var r = self.apply1(self.arg(v, 3), self.arg(mk, 2))
+        var rest = self.take()
+        for j in range(mk_pos + 1, self.nargs(v)):
+            rest.append(self.arg(v, j))
+        r = self.apply(r, rest, 0, len(rest))
+        self.give(rest^)
+        return r
+
+    def first_ctor_of(mut self, t: UInt32) raises -> UInt32:
+        """The first constructor of the inductive at the head of type t, as a
+        constant value at t's levels, or NONE."""
+        if self.kind(t) != V_CONST:
+            return NONE
+        var c = self.tc[].first_ctor(self._va(t))
+        if c == NONE:
+            return NONE
+        return self.mk_const(c, self._vb(t))
+
+    def to_ctor_when_k(mut self, d: Decl, e: UInt32) raises -> UInt32:
+        if self.deriving and self._vopen(e):
+            return e
+        var app_type = self.whnf(self.type_of(e))
+        if self.kind(app_type) != V_CONST or self._va(app_type) != self.tc[].major_induct(d):
+            return e
+        var c = self.first_ctor_of(app_type)
+        if c == NONE:
+            return e
+        var np = min(Int(d.n0), self.nargs(app_type))
+        var l = self.take()
+        self.args_into(app_type, l)
+        var new = self.apply(c, l, 0, np)
+        self.give(l^)
+        var new_type = self.type_of(new)
+        if not self.def_eq(app_type, new_type):
+            return e
+        return new
+
+    def to_ctor_when_structure(mut self, d: Decl, e: UInt32) raises -> UInt32:
+        var induct = self.tc[].major_induct(d)
+        if not self.tc[].is_non_rec_structure(induct):
+            return e
+        if self.kind(e) == V_CONST and self.ctor_info(e).kind == D_CTOR:
+            return e
+        if self.deriving and self._vopen(e):
+            return e
+        var e_type = self.whnf(self.type_of(e))
+        if self.kind(e_type) != V_CONST or self._va(e_type) != induct:
+            return e
+        if self.is_prop_type(e_type):
+            return e
+        return self.expand_eta_struct(e_type, e)
+
+    def expand_eta_struct(mut self, e_type: UInt32, e: UInt32) raises -> UInt32:
+        var I = self._va(e_type)
+        var c = self.tc[].first_ctor(I)
+        if c == NONE:
+            return e
+        var cv = self.tc[].get_const(c)
+        if cv.kind != D_CTOR:
+            self.fail("first constructor of a structure is not a constructor")
+        var l = self.take()
+        var np = min(Int(cv.n2), self.nargs(e_type))
+        for j in range(np):
+            l.append(self.arg(e_type, j))
+        for i in range(Int(cv.n3)):
+            l.append(self.proj(I, UInt32(i), e))
+        var r = self.apply(self.mk_const(c, self._vb(e_type)), l, 0, len(l))
+        self.give(l^)
+        return r
+
+    # ------------------------------------------------------------------
+    # Nat literals
+
+    def nat_val(mut self, v: UInt32) raises -> Tuple[Bool, List[UInt64]]:
+        var w = self.whnf(v)
+        if self.kind(w) == V_NAT:
+            return (True, self.nat_limbs(w))
+        if (
+            self.kind(w) == V_CONST and self._va(w) == self.tc[].n_nat_zero
+            and self._vb(w) == 0 and self.nargs(w) == 0
+        ):
+            return (True, List[UInt64]())
+        return (False, List[UInt64]())
+
+    def nat_lit(mut self, var r: List[UInt64]) raises -> UInt32:
+        self.tc[].check_nat_size(nat_size_bytes(r))
+        return self.nat_value(r)
+
+    def reduce_nat(mut self, v: UInt32) raises -> UInt32:
+        if self.kind(v) != V_CONST or self._vb(v) != 0:
+            return NONE
+        var n = self.nargs(v)
+        var name = self._va(v)
+        if n == 1:
+            if name != self.tc[].n_nat_succ:
+                return NONE
+            var x = self.nat_val(self.arg(v, 0))
+            if not x[0]:
+                return NONE
+            return self.nat_lit(nat_add(x[1], nat_small(1)))
+        if n != 2:
+            return NONE
+        var op = -1
+        for i in range(len(self.tc[].nat_bin_ops)):
+            if self.tc[].nat_bin_ops[i] == name:
+                op = i
+        if op < 0:
+            return NONE
+        var x1 = self.nat_val(self.arg(v, 0))
+        if not x1[0]:
+            return NONE
+        var x2 = self.nat_val(self.arg(v, 1))
+        if not x2[0]:
+            return NONE
+        var v1 = x1[1].copy()
+        var v2 = x2[1].copy()
+        if op == 7 or op == 8:
+            var c = nat_cmp(v1, v2)
+            var t = (c == 0) if op == 7 else (c <= 0)
+            return self.mk_const(self.tc[].n_bool_true if t else self.tc[].n_bool_false, 0)
+        var r: List[UInt64]
+        if op == 0:
+            r = nat_add(v1, v2)
+        elif op == 1:
+            r = nat_sub(v1, v2)
+        elif op == 2:
+            r = nat_mul(v1, v2)
+        elif op == 3:
+            var k = self.tc[].get_count_arg(v2, "Nat.pow")
+            if nat_cmp(v1, nat_small(1)) > 0 and k != 0 and UInt64(nat_size_bytes(v1)) > self.tc[].nat_max // k:
+                raise Error("kernel: the kernel refused to evaluate `Nat.pow` because the result would exceed the maximum numeral size")
+            r = nat_pow(v1, k)
+        elif op == 4:
+            r = nat_gcd(v1, v2)
+        elif op == 5:
+            r = nat_mod(v1, v2)
+        elif op == 6:
+            r = nat_div(v1, v2)
+        elif op == 9:
+            r = nat_land(v1, v2)
+        elif op == 10:
+            r = nat_lor(v1, v2)
+        elif op == 11:
+            r = nat_xor(v1, v2)
+        elif op == 12:
+            if len(v1) == 0:
+                r = List[UInt64]()
+            else:
+                var k = self.tc[].get_count_arg(v2, "Nat.shiftLeft")
+                self.tc[].check_nat_size(nat_size_bytes(v1) + Int(k // 8) + 1)
+                r = nat_shl(v1, k)
+        else:
+            r = nat_shr(v1, v2)
+        return self.nat_lit(r^)
+
+    # ------------------------------------------------------------------
+    # inference
+
+    def ensure_sort(mut self, t: UInt32) raises -> UInt32:
+        if self.kind(t) == V_SORT:
+            return self._va(t)
+        var w = self.whnf(t)
+        if self.kind(w) == V_SORT:
+            return self._va(w)
+        self.fail("type expected")
+        return NONE
+
+    def ensure_pi(mut self, t: UInt32) raises -> UInt32:
+        if self.kind(t) == V_PI:
+            return t
+        var w = self.whnf(t)
+        if self.kind(w) == V_PI:
+            return w
+        self.fail("function expected")
+        return NONE
+
+    def is_prop_type(mut self, t: UInt32) raises -> Bool:
+        """Whether the type t lives in Prop."""
+        return normalizes_to_zero(self.s, self.ensure_sort(self.type_of(t)))
+
+    def check_level(mut self, l: UInt32) raises:
+        if has_undef_param(self.s, l, self.tc[].lps):
+            self.fail("undefined universe level parameter")
+
+    def infer(mut self, env: UInt32, var sub: UInt32, e: UInt32, mode: UInt64) raises -> UInt32:
+        var k = self.s[].kind(e)
+        if k == E_BVAR:
+            var v = self.env_get(env, self.s[].a(e))
+            if self.kind(v) == V_LOCAL and self._vb(v) == 0:
+                return self._l_type(self._va(v))
+            return self.type_of(v)
+        if Int(e) >= self.loaded:
+            self.fail("scratch expression")
+        var en = env if self.s[].lbr(e) > 0 else UInt32(0)
+        if en != 0 and (k == E_LAM or k == E_PI or k == E_LET):
+            en = self.trim(en, e)
+        var k1 = (UInt64(e) << 32) | UInt64(en)
+        var hl = has_lparam(self.s, e)
+        var lp = self.lps_id if hl else UInt64(0)
+        if not hl and self.x_subnorm:
+            sub = 0
+        var kc = (lp << 32) | (UInt64(sub) << 1) | CHECK
+        var hit = self.inftab.get(k1, kc)
+        if hit != NONE:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_infer(sub, e, k, en, k1, kc, hit)
+            return hit
+        if mode == ONLY:
+            hit = self.inftab.get(k1, (UInt64(sub) << 1) | ONLY)
+            if hit != NONE:
+                comptime if Self.V:
+                    if self.fv_on:
+                        self._fv_infer(sub, e, k, en, k1, kc, hit)
+                return hit
+        return self._infer_miss(sub, e, mode, k, en, k1, kc)
+
+    @no_inline
+    def _infer_miss(mut self, sub: UInt32, e: UInt32, mode: UInt64, k: UInt32, en: UInt32, k1: UInt64, kc: UInt64) raises -> UInt32:
+        var kp = kc if mode == CHECK else (UInt64(sub) << 1) | ONLY
+        var proj = en != 0 and (k == E_APP or k == E_PROJ)
+        if proj and (not Self.V or not self.fv_noproj):
+            var ps = self.infp.find(UInt64(e), kp)
+            if ps.env != NONE and self.agree(ps.env, en, self.sup(e)):
+                self.inftab.put(k1, kp, ps.val)
+                return ps.val
+        self.tick()
+        if self.dbg:
+            self.dc[12] += 1
+        var r: UInt32
+        if k == E_SORT:
+            if mode == CHECK:
+                self.check_level(self.s[].a(e))
+            r = self.mk_sort(mk_succ(self.s, self.inst_level(sub, self.s[].a(e))))
+        elif k == E_CONST:
+            var name = self.s[].a(e)
+            var i = self.find(name)
+            if i == NONE:
+                self.fail("unknown constant")
+            var d = self.tc[].decl(i)
+            var ll = self.s[].b(e)
+            if Int(d.lparams_len) != self.tc[].num_levels(ll):
+                self.fail("incorrect number of universe levels")
+            if mode == CHECK:
+                var o = Int(self.s[].ll_off.unsafe_get(Int(ll)))
+                for j in range(Int(d.lparams_len)):
+                    self.check_level(self.s[].ll_items.unsafe_get(o + j))
+            r = self.const_type(i, self.inst_ll(sub, ll))
+        elif k == E_APP:
+            r = self.infer_app(en, sub, e, mode)
+        elif k == E_LAM:
+            if mode == CHECK:
+                _ = self.ensure_sort(self.infer(en, sub, self.s[].a(e), CHECK))
+            var dom = self.eval(en, sub, self.s[].a(e))
+            if mode == CHECK:
+                var d0 = self.depth
+                var x = self.enter(dom)
+                _ = self.infer(self.push(en, x), sub, self.s[].b(e), CHECK)
+                self.depth = d0
+            r = self.mk_pi(dom, self.clo(en, sub, self.s[].b(e), True))
+        elif k == E_PI:
+            var s1 = self.ensure_sort(self.infer(en, sub, self.s[].a(e), mode))
+            var dom = self.eval(en, sub, self.s[].a(e))
+            var d0 = self.depth
+            var x = self.enter(dom)
+            var s2 = self.ensure_sort(self.infer(self.push(en, x), sub, self.s[].b(e), mode))
+            self.depth = d0
+            r = self.mk_sort(mk_imax(self.s, s1, s2))
+        elif k == E_LET:
+            if mode == CHECK:
+                _ = self.ensure_sort(self.infer(en, sub, self.s[].a(e), CHECK))
+                var tv = self.eval(en, sub, self.s[].a(e))
+                var at = self.infer(en, sub, self.s[].b(e), CHECK)
+                if not self.def_eq(at, tv):
+                    self.fail("let value type mismatch")
+            var v = self.eval(en, sub, self.s[].b(e))
+            r = self.infer(self.push(en, v), sub, self.s[].c(e), mode)
+        elif k == E_PROJ:
+            if mode == CHECK:
+                _ = self.infer(en, sub, self.s[].a(e), CHECK)
+            var sv = self.eval(en, sub, self.s[].a(e))
+            r = self.proj_type(self.s[].b(e), self.s[].c(e), sv)
+        elif k == E_NAT:
+            self.tc[].check_nat_size(nat_size_bytes(lit_limbs(self.s, e)))
+            r = self.mk_const(self.tc[].n_nat, 0)
+        elif k == E_STR:
+            r = self.mk_const(self.tc[].n_string, 0)
+        else:
+            self.fail("unexpected expression kind")
+            return NONE
+        self.inftab.put(k1, kp, r)
+        if proj:
+            self.infp.put(UInt64(e), kp, en, r)
+        return r
+
+    def zeta(mut self, xid: UInt32, v: UInt32, t: UInt32) raises -> UInt32:
+        """t with the local xid replaced by the value v."""
+        if not self._vopen(t):
+            return t
+        var kx = (UInt64(xid) << 32) | UInt64(v)
+        var hit = self.zetatab.get(kx, UInt64(t))
+        if hit != NONE:
+            return hit
+        self.tick()
+        var k = self.kind(t)
+        var r = t
+        if k == V_PI:
+            r = self.mk_pi(self.zeta(xid, v, self._va(t)), self.zeta_clo(xid, v, self._vb(t)))
+        elif k == V_LAM:
+            r = self.mk_lam(self.zeta_lazy(xid, v, self._va(t)), self.zeta_clo(xid, v, self._vb(t)))
+        elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
+            var head: UInt32
+            if k == V_LOCAL:
+                head = v if self._va(t) == xid else self.mk(V_LOCAL, self._va(t), 0, 0, 0, True)
+            elif k == V_CONST:
+                head = self.mk(V_CONST, self._va(t), self._vb(t), 0, 0, False)
+            else:
+                head = self.proj(self._va(t), self._vb(t), self.zeta(xid, v, self._vc(t)))
+            var n = self.nargs(t)
+            if n == 0:
+                r = head
+            else:
+                var l = self.take()
+                for j in range(n):
+                    l.append(self.zeta(xid, v, self.arg(t, j)))
+                r = self.apply(head, l, 0, n)
+                self.give(l^)
+        self.zetatab.put(kx, UInt64(t), r)
+        return r
+
+    def zeta_env(mut self, xid: UInt32, v: UInt32, env: UInt32) raises -> UInt32:
+        if env == 0 or not self._e_open(env):
+            return env
+        var kx = (UInt64(xid) << 32) | UInt64(v)
+        var k2 = UInt64(env) | (UInt64(1) << 32)
+        var hit = self.zetatab.get(kx, k2)
+        if hit != NONE:
+            return hit
+        var tl = self.e_tail.unsafe_get(Int(env))
+        var hd = self.e_head.unsafe_get(Int(env))
+        var tl2 = self.zeta_env(xid, v, tl)
+        var hd2 = self.zeta(xid, v, hd)
+        var r = env if (tl2 == tl and hd2 == hd) else self.push(tl2, hd2)
+        self.zetatab.put(kx, k2, r)
+        return r
+
+    def zeta_clo(mut self, xid: UInt32, v: UInt32, c: UInt32) raises -> UInt32:
+        var ci = Int(c)
+        var env = self.c_env[ci]
+        var env2 = self.zeta_env(xid, v, env)
+        if env2 == env:
+            return c
+        return self.clo(env2, self.c_sub[ci], self.c_body[ci], self.c_typed[ci])
+
+    def zeta_lazy(mut self, xid: UInt32, v: UInt32, lz: UInt32) raises -> UInt32:
+        var env = self._z_env(lz)
+        var env2 = self.zeta_env(xid, v, env)
+        if env2 == env:
+            return lz
+        return self.lazy(env2, self._z_sub(lz), self._z_e(lz))
+
+    def infer_redex(mut self, env: UInt32, sub: UInt32, f: UInt32, a: UInt32) raises -> UInt32:
+        """The type of (fun x => body) a in Check mode: body is checked once
+        under a local, and a's value is substituted into its type, so a
+        ladder of redexes never infers the bodies below it again."""
+        var ty = self.s[].a(f)
+        var body = self.s[].b(f)
+        _ = self.ensure_sort(self.infer(env, sub, ty, CHECK))
+        var dom = self.eval(env, sub, ty)
+        var at = self.infer(env, sub, a, CHECK)
+        var ok: Bool
+        if self.is_eager_reduce(a):
+            var saved = self.eager
+            self.eager = True
+            ok = self.def_eq(at, dom)
+            self.eager = saved
+        else:
+            ok = self.def_eq(at, dom)
+        if not ok:
+            self.fail("application type mismatch")
+        var uses = False
+        if self.s[].lbr(body) > 0:
+            var m = self.sup(body)
+            uses = (m & 1) != 0 or (m >> 63) != 0
+        var d0 = self.depth
+        var x = self.enter(dom)
+        var t = self.infer(self.push(env, x), sub, body, CHECK)
+        self.depth = d0
+        if not uses:
+            return t
+        return self.zeta(self._va(x), self.eval(env, sub, a), t)
+
+    def infer_app(mut self, env: UInt32, sub: UInt32, e: UInt32, mode: UInt64) raises -> UInt32:
+        var args = self.take()
+        var f = e
+        while self.s[].kind(f) == E_APP:
+            args.append(self.s[].b(f))
+            f = self.s[].a(f)
+        var i = len(args)
+        var ft: UInt32
+        if mode == CHECK and self.x_redex and self.s[].kind(f) == E_LAM:
+            i -= 1
+            ft = self.infer_redex(env, sub, f, args[i])
+        else:
+            ft = self.infer(env, sub, f, mode)
+        while i > 0:
+            i -= 1
+            var a = args[i]
+            var p = self.ensure_pi(ft)
+            if mode == CHECK:
+                var at = self.infer(env, sub, a, CHECK)
+                var ok: Bool
+                if self.is_eager_reduce(a):
+                    var saved = self.eager
+                    self.eager = True
+                    ok = self.def_eq(at, self._va(p))
+                    self.eager = saved
+                else:
+                    ok = self.def_eq(at, self._va(p))
+                if not ok:
+                    self.fail("application type mismatch")
+            var c = self._vb(p)
+            var x = self.eval(env, sub, a) if self.uses_arg(c) else self.dummy
+            ft = self.inst_pi(p, x)
+        self.give(args^)
+        return ft
+
+    def is_eager_reduce(self, e: UInt32) -> Bool:
+        return self.tc[].is_eager_reduce(e)
+
+    def type_of(mut self, v: UInt32) raises -> UInt32:
+        var m = self.vals.unsafe_get(Int(v)).ty
+        if m != NONE:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_value(v, m, 3)
+            return m
+        return self._type_of_miss(v)
+
+    @no_inline
+    def _type_of_miss(mut self, v: UInt32) raises -> UInt32:
+        self.tick()
+        var k = self.kind(v)
+        var r: UInt32
+        if k == V_SORT:
+            r = self.mk_sort(mk_succ(self.s, self._va(v)))
+        elif k == V_NAT:
+            r = self.mk_const(self.tc[].n_nat, 0)
+        elif k == V_STR:
+            r = self.mk_const(self.tc[].n_string, 0)
+        elif k == V_PI:
+            var dom = self._va(v)
+            var s1 = self.ensure_sort(self.type_of(dom))
+            var d0 = self.depth
+            var b = self.inst(self._vb(v), self.enter(dom))
+            var s2 = self.ensure_sort(self.type_of(b))
+            self.depth = d0
+            r = self.mk_sort(mk_imax(self.s, s1, s2))
+        elif k == V_LAM:
+            var c = Int(self._vb(v))
+            var dom = self.force(self._va(v))
+            r = self.mk_pi(dom, self.clo(self.c_env[c], self.c_sub[c], self.c_body[c], True))
+        else:
+            var t: UInt32
+            if k == V_LOCAL:
+                t = self._l_type(self._va(v))
+            elif k == V_CONST:
+                var i = self.find(self._va(v))
+                if i == NONE:
+                    self.fail("unknown constant")
+                t = self.const_type(i, self._vb(v))
+            else:
+                t = self.proj_type(self._va(v), self._vb(v), self._vc(v))
+            for j in range(self.nargs(v)):
+                var p = self.ensure_pi(t)
+                t = self.inst_pi(p, self.arg(v, j))
+            r = t
+        self.vals.unsafe_get(Int(v)).ty = r
+        return r
+
+    def proj_type(mut self, sname: UInt32, idx32: UInt32, sv: UInt32) raises -> UInt32:
+        var idx = Int(idx32)
+        var st = self.type_of(sv)
+        var ty = self.whnf(st)
+        if self.kind(ty) != V_CONST:
+            self.fail("invalid projection")
+        var I_name = self._va(ty)
+        if I_name != sname:
+            self.fail("invalid projection")
+        var I_info = self.tc[].get_const(I_name)
+        if I_info.kind != D_INDUCT or I_info.list_len != 1:
+            self.fail("invalid projection")
+        self.tc[].note_metadata(I_info)
+        if self.nargs(ty) != Int(I_info.n0 + I_info.n1):
+            self.fail("invalid projection")
+        var ci = self.find(self.tc[].env[].ids[Int(I_info.list_off)])
+        if ci == NONE:
+            self.fail("unknown constructor")
+        var r = self.const_type(ci, self._vb(ty))
+        for i in range(Int(I_info.n0)):
+            var p = self.ensure_pi(r)
+            r = self.inst_pi(p, self.arg(ty, i))
+        var is_prop = self.is_prop_type(ty)
+        for i in range(idx):
+            var p = self.ensure_pi(r)
+            var c = self._vb(p)
+            if has_loose_bvar(self.s, self._c_body(c), 0):
+                if is_prop and not self.is_prop_type(self._va(p)):
+                    self.fail("invalid projection")
+                r = self.inst(c, self.proj(I_name, UInt32(i), sv))
+            else:
+                r = self.inst(c, self.dummy)
+        var p = self.ensure_pi(r)
+        var dom = self._va(p)
+        if is_prop and not self.is_prop_type(dom):
+            self.fail("invalid projection")
+        return dom
+
+    # ------------------------------------------------------------------
+    # definitional equality
+
+    def def_eq(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        if t == s:
+            return True
+        var a = min(t, s)
+        var b = max(t, s)
+        var hit = self.eqtab.get((UInt64(a) << 32) | UInt64(b), 0)
+        if hit != NONE:
+            comptime if Self.V:
+                if hit == 1 and self.fv_on:
+                    self._fv_eq(t, s, a, b)
+            return hit == 1
+        return self._def_eq_miss(t, s, a, b)
+
+    @no_inline
+    def _def_eq_miss(mut self, t: UInt32, s: UInt32, a: UInt32, b: UInt32) raises -> Bool:
+        if self.dbg:
+            self.dc[0] += 1
+        var r = self.def_eq_core(t, s)
+        if self.dbg and not r and (self.kind(t) == V_LAM or self.kind(s) == V_LAM):
+            self.dc[9] += 1
+        if r or (not self.deriving and self.kind(t) != V_LAM and self.kind(s) != V_LAM):
+            self.eqtab.put((UInt64(a) << 32) | UInt64(b), 0, UInt32(1) if r else UInt32(0))
+        return r
+
+    def levels_eq(mut self, l1: UInt32, l2: UInt32) raises -> Bool:
+        return l1 == l2 or self.tc[].is_def_eq_levels(l1, l2)
+
+    def lit_eq(self, t: UInt32, s: UInt32) -> Bool:
+        if self.kind(t) == V_NAT:
+            return t == s
+        return self.s[].lit_eq(self._va(t), self._va(s))
+
+    def quick(mut self, t: UInt32, s: UInt32) raises -> Int:
+        if t == s:
+            return L_TRUE
+        var a = min(t, s)
+        var b = max(t, s)
+        if self.eqtab.get((UInt64(a) << 32) | UInt64(b), 0) == 1:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_eq(t, s, a, b)
+            return L_TRUE
+        var k = self.kind(t)
+        if k == self.kind(s):
+            if k == V_LAM or k == V_PI:
+                return L_TRUE if self.def_eq_binding(t, s) else L_FALSE
+            if k == V_SORT:
+                return L_TRUE if is_equivalent(self.s, self._va(t), self._va(s)) else L_FALSE
+            if k == V_NAT or k == V_STR:
+                return L_TRUE if self.lit_eq(t, s) else L_FALSE
+        return L_UNDEF
+
+    def def_eq_binding(mut self, t0: UInt32, s0: UInt32) raises -> Bool:
+        var d0 = self.depth
+        var r = self._def_eq_binding(t0, s0)
+        self.depth = d0
+        return r
+
+    def _def_eq_binding(mut self, t0: UInt32, s0: UInt32) raises -> Bool:
+        var k = self.kind(t0)
+        var t = t0
+        var s = s0
+        while True:
+            var dt: UInt32
+            var ds: UInt32
+            if k == V_PI:
+                dt = self._va(t)
+                ds = self._va(s)
+            else:
+                if self._va(t) == self._va(s) and self._vb(t) == self._vb(s):
+                    return True
+                dt = self.force(self._va(t))
+                ds = self.force(self._va(s))
+            if dt != ds and not self.def_eq(dt, ds):
+                return False
+            var ct = self._vb(t)
+            var cs = self._vb(s)
+            if ct == cs:
+                return True
+            var x = self.enter(ds) if (self.uses_arg(ct) or self.uses_arg(cs)) else self.dummy
+            t = self.inst(ct, x)
+            s = self.inst(cs, x)
+            if self.kind(t) != k or self.kind(s) != k:
+                break
+        return self.def_eq(t, s)
+
+    def is_named(self, v: UInt32, name: UInt32) -> Bool:
+        return self.kind(v) == V_CONST and self._va(v) == name
+
+    def def_eq_core(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        self.tick()
+        var r = self.quick(t, s)
+        if r != L_UNDEF:
+            return r == L_TRUE
+        if (not self._vopen(t) or self.eager) and self.is_named(s, self.tc[].n_bool_true) and self.nargs(s) == 0:
+            var w = self.whnf(t)
+            if self.is_named(w, self.tc[].n_bool_true) and self.nargs(w) == 0:
+                return True
+        if self.x_early and self.kind(t) == V_CONST and self.kind(s) == V_CONST and self._va(t) == self._va(s):
+            var n = self.nargs(t)
+            if n > 0 and n == self.nargs(s):
+                var di = self.is_delta(t)
+                if di != NONE and self.levels_eq(self._vb(t), self._vb(s)):
+                    var dd = self.tc[].decl(di)
+                    var bud = self.x_budget if dd.kind == D_DEF and dd.hint == HINT_REGULAR else self.x_cheap
+                    if self.probe(t, s, di, bud):
+                        return True
+        if self.x_pi_first:
+            r = self.proof_irrel(t, s)
+            if r != L_UNDEF:
+                return r == L_TRUE
+        var t_n = self.whnf_core_cheap(t)
+        var s_n = self.whnf_core_cheap(s)
+        if t_n != t or s_n != s:
+            r = self.quick(t_n, s_n)
+            if r != L_UNDEF:
+                return r == L_TRUE
+        if not self.x_pi_first:
+            r = self.proof_irrel(t_n, s_n)
+            if r != L_UNDEF:
+                return r == L_TRUE
+        r = self.lazy_delta(t_n, s_n)
+        if r != L_UNDEF:
+            return r == L_TRUE
+        var kt = self.kind(t_n)
+        var ks = self.kind(s_n)
+        if kt == V_CONST and ks == V_CONST and self.nargs(t_n) == 0 and self.nargs(s_n) == 0:
+            if self._va(t_n) == self._va(s_n) and self.levels_eq(self._vb(t_n), self._vb(s_n)):
+                return True
+        if kt == V_LOCAL and ks == V_LOCAL and self.nargs(t_n) == 0 and self.nargs(s_n) == 0:
+            if self._va(t_n) == self._va(s_n):
+                return True
+        if kt == V_PROJ and ks == V_PROJ and self.nargs(t_n) == 0 and self.nargs(s_n) == 0:
+            if self._va(t_n) == self._va(s_n) and self._vb(t_n) == self._vb(s_n):
+                if self.x_projld:
+                    if self.lazy_delta_proj(self._vc(t_n), self._vc(s_n), self._va(t_n), self._vb(t_n)):
+                        return True
+                elif self.def_eq(self._vc(t_n), self._vc(s_n)):
+                    return True
+        var t_nn = self.whnf_core(t_n)
+        var s_nn = self.whnf_core(s_n)
+        if t_nn != t_n or s_nn != s_n:
+            return self.def_eq_core(t_nn, s_nn)
+        if self.def_eq_app(t_n, s_n):
+            return True
+        if self.eta(t_n, s_n) or self.eta(s_n, t_n):
+            return True
+        if self.eta_struct(t_n, s_n) or self.eta_struct(s_n, t_n):
+            return True
+        r = self.string_expand(t_n, s_n)
+        if r != L_UNDEF:
+            return r == L_TRUE
+        r = self.string_expand(s_n, t_n)
+        if r != L_UNDEF:
+            return r == L_TRUE
+        return self.unit_like(t_n, s_n)
+
+    def strip_pis(self, ty0: UInt32, n: Int) -> UInt32:
+        """The declared type ty0 with n leading Pi binders removed, or NONE."""
+        var ty = ty0
+        for _ in range(n):
+            if self.s[].kind(ty) != E_PI:
+                return NONE
+            ty = self.s[].b(ty)
+        return ty
+
+    def sort_after(mut self, name: UInt32, nargs: Int) raises -> Int:
+        """For a constant applied to nargs arguments: 1 when the result is a
+        sort, 2 when the result's type is an inductive in a sort that is
+        never Prop, 0 when the declared types do not show either."""
+        var i = self.find(name)
+        if i == NONE:
+            return 0
+        var ty = self.strip_pis(self.tc[].decl(i).type, nargs)
+        if ty == NONE:
+            return 0
+        var k = self.s[].kind(ty)
+        if k == E_SORT:
+            return 1
+        var h = ty
+        var hn = 0
+        while self.s[].kind(h) == E_APP:
+            h = self.s[].a(h)
+            hn += 1
+        if self.s[].kind(h) != E_CONST:
+            return 0
+        var j = self.find(self.s[].a(h))
+        if j == NONE:
+            return 0
+        var r = self.strip_pis(self.tc[].decl(j).type, hn)
+        if r != NONE and self.s[].kind(r) == E_SORT and is_not_zero(self.s, self.s[].a(r)):
+            return 2
+        return 0
+
+    def not_proof(mut self, v: UInt32) raises -> Bool:
+        """Whether v is certainly not a proof, judged from declared types
+        only, so proof irrelevance can be skipped."""
+        var k = self.kind(v)
+        if k == V_SORT or k == V_PI or k == V_NAT or k == V_STR:
+            return True
+        if k == V_CONST:
+            return self.sort_after(self._va(v), self.nargs(v)) != 0
+        if k == V_LOCAL and self.nargs(v) == 0:
+            var t = self.l_type.unsafe_get(Int(self._va(v)))
+            var tk = self.kind(t)
+            if tk == V_SORT:
+                return True
+            if tk == V_CONST:
+                return self.sort_kind_is_type(t)
+        return False
+
+    def sort_kind_is_type(mut self, t: UInt32) raises -> Bool:
+        """t is the type of a local: whether t's own type is a sort that is
+        never Prop, so the local is no proof."""
+        var i = self.find(self._va(t))
+        if i == NONE:
+            return False
+        var r = self.strip_pis(self.tc[].decl(i).type, self.nargs(t))
+        return r != NONE and self.s[].kind(r) == E_SORT and is_not_zero(self.s, self.s[].a(r))
+
+    def proof_irrel(mut self, t: UInt32, s: UInt32) raises -> Int:
+        if self.not_proof(t):
+            return L_UNDEF
+        var tt = self.type_of(t)
+        if not self.is_prop_type(tt):
+            return L_UNDEF
+        return L_TRUE if self.def_eq(tt, self.type_of(s)) else L_FALSE
+
+    def heads_eq(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        var k = self.kind(t)
+        if k != self.kind(s):
+            return False
+        if k == V_LOCAL:
+            return self._va(t) == self._va(s)
+        if k == V_CONST:
+            return self._va(t) == self._va(s) and self.levels_eq(self._vb(t), self._vb(s))
+        if k == V_PROJ:
+            return (
+                self._va(t) == self._va(s) and self._vb(t) == self._vb(s)
+                and self.def_eq(self._vc(t), self._vc(s))
+            )
+        return False
+
+    def args_eq(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        var n = self.nargs(t)
+        if n != self.nargs(s):
+            return False
+        for i in range(n):
+            if not self.def_eq(self.arg(t, i), self.arg(s, i)):
+                return False
+        return True
+
+    def relevance(mut self, i: UInt32, n: Int) raises -> UInt64:
+        """Bit j set when argument j (of n) of definition i may matter: its
+        body, under the first n lambdas, reads it. Arguments past 63 and
+        past the lambdas always matter."""
+        var hit = self.reltab.get(UInt64(i), UInt64(n))
+        if hit != NONE:
+            return self.rel_masks[Int(hit)]
+        var d = self.tc[].decl(i)
+        var body = d.value
+        var consumed = 0
+        while consumed < n and consumed < 63 and self.s[].kind(body) == E_LAM:
+            body = self.s[].b(body)
+            consumed += 1
+        var m = self.sup(body)
+        var r: UInt64
+        if (m >> 63) != 0:
+            r = ~UInt64(0)
+        else:
+            r = ~UInt64(0) << UInt64(consumed)
+            for j in range(consumed):
+                if ((m >> UInt64(consumed - 1 - j)) & 1) != 0:
+                    r |= UInt64(1) << UInt64(j)
+        self.reltab.put(UInt64(i), UInt64(n), UInt32(len(self.rel_masks)))
+        self.rel_masks.append(r)
+        return r
+
+    def probe(mut self, t: UInt32, s: UInt32, i: UInt32, budget: Int) raises -> Bool:
+        """args_eq_rel for two applications of definition i within a step
+        budget. Running out counts as a difference, so the caller unfolds."""
+        var a = min(t, s)
+        var b = max(t, s)
+        var fk = (UInt64(a) << 32) | UInt64(b)
+        if self.failtab.get(fk, 0) != NONE:
+            return False
+        if self.in_probe:
+            return self.args_eq_rel(t, s, i)
+        var sp = len(self.stack)
+        var d0 = self.depth
+        var e0 = self.eager
+        self._set_probe(True, budget)
+        var r = False
+        if self.trace:
+            self._trace2("probe+", t, s)
+        try:
+            r = self.args_eq_rel(t, s, i)
+        except e:
+            self._set_probe(False, 0)
+            if not self.probe_hit:
+                raise e^
+            self.probe_hit = False
+            self.n_probe_out += 1
+            if self.trace:
+                print("probe- out")
+            self.stack.resize(sp, 0)
+            self.depth = d0
+            self.eager = e0
+        if self.trace and self.in_probe:
+            print("probe-", r)
+        self._set_probe(False, 0)
+        if not r and not self.deriving:
+            self.failtab.put(fk, 0, 1)
+        return r
+
+    def prop_dom(mut self, e: UInt32, doms: List[UInt32]) raises -> Bool:
+        """Whether the binder domain e, under binders whose domains are doms
+        (innermost last), is a proposition by declared types alone: its head,
+        a constant or a bound variable, has a type that ends in Sort 0 after
+        its arguments."""
+        var loc = self.take()
+        var x = e
+        while self.s[].kind(x) == E_PI:
+            loc.append(self.s[].a(x))
+            x = self.s[].b(x)
+        var h = x
+        var k = 0
+        while self.s[].kind(h) == E_APP:
+            h = self.s[].a(h)
+            k += 1
+        var ty: UInt32
+        var hk = self.s[].kind(h)
+        if hk == E_CONST:
+            var j = self.find(self.s[].a(h))
+            if j == NONE:
+                self.give(loc^)
+                return False
+            ty = self.tc[].decl(j).type
+        elif hk == E_BVAR:
+            var idx = Int(self.s[].a(h))
+            var nl = len(loc)
+            if idx < nl:
+                ty = loc[nl - 1 - idx]
+            elif idx - nl < len(doms):
+                ty = doms[len(doms) - 1 - (idx - nl)]
+            else:
+                self.give(loc^)
+                return False
+        else:
+            self.give(loc^)
+            return False
+        self.give(loc^)
+        var r = self.strip_pis(ty, k)
+        return r != NONE and self.s[].kind(r) == E_SORT and normalizes_to_zero(self.s, self.s[].a(r))
+
+    def cmp_mask(mut self, i: UInt32, n: Int) raises -> UInt64:
+        """Bit j set when argument j (of n) of constant i must be compared
+        for two applications of i to be equal. Arguments a definition's body
+        never reads are skipped, and so are proofs whose proposition reads
+        only arguments that are compared or are such proofs themselves."""
+        var key2 = UInt64(n) | (UInt64(1) << 40)
+        var hit = self.reltab.get(UInt64(i), key2)
+        if hit != NONE:
+            return self.rel_masks[Int(hit)]
+        var d = self.tc[].decl(i)
+        var rel = ~UInt64(0)
+        if d.value != NONE and (d.kind == D_DEF or d.kind == D_THM or d.kind == D_OPAQUE):
+            rel = self.relevance(i, n)
+        var skip: UInt64 = 0
+        var doms = List[UInt32]()
+        var ty = d.type
+        var j = 0
+        while j < n and j < 63 and self.s[].kind(ty) == E_PI:
+            var dom = self.s[].a(ty)
+            if self.prop_dom(dom, doms):
+                var m = self.sup(dom)
+                var ok = (m >> 63) == 0
+                var q = 0
+                while ok and m != 0:
+                    if (m & 1) != 0:
+                        var idx = j - 1 - q
+                        if idx < 0 or (((rel >> UInt64(idx)) & 1) == 0 and ((skip >> UInt64(idx)) & 1) == 0):
+                            ok = False
+                    m >>= 1
+                    q += 1
+                if ok:
+                    skip |= UInt64(1) << UInt64(j)
+            doms.append(dom)
+            ty = self.s[].b(ty)
+            j += 1
+        var r = rel & ~skip
+        self.reltab.put(UInt64(i), key2, UInt32(len(self.rel_masks)))
+        self.rel_masks.append(r)
+        return r
+
+    def args_eq_rel(mut self, t: UInt32, s: UInt32, i: UInt32) raises -> Bool:
+        """args_eq for two applications of definition i, skipping arguments
+        its body never reads: unfolding both sides would make them equal."""
+        var n = self.nargs(t)
+        if n != self.nargs(s):
+            return False
+        var m = self.cmp_mask(i, n) if self.x_propskip else self.relevance(i, n)
+        for j in range(n):
+            if j < 63 and ((m >> UInt64(j)) & 1) == 0:
+                continue
+            if not self.def_eq(self.arg(t, j), self.arg(s, j)):
+                return False
+        return True
+
+    def def_eq_app(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        if not self.is_neu(t) or not self.is_neu(s):
+            return False
+        var n = self.nargs(t)
+        if n == 0 or n != self.nargs(s):
+            return False
+        if not self.heads_eq(t, s):
+            return False
+        if self.x_propskip and self.kind(t) == V_CONST:
+            var i = self.find(self._va(t))
+            if i != NONE:
+                return self.args_eq_rel(t, s, i)
+        return self.args_eq(t, s)
+
+    def is_nat_zero(self, v: UInt32) -> Bool:
+        if self.kind(v) == V_NAT:
+            return self._va(v) == 0 and self._vb(v) == 0
+        return self.is_named(v, self.tc[].n_nat_zero) and self._vb(v) == 0 and self.nargs(v) == 0
+
+    def nat_pred(mut self, v: UInt32) raises -> UInt32:
+        if self.kind(v) == V_NAT:
+            if self._va(v) == 0 and self._vb(v) == 0:
+                return NONE
+            return self.nat_value(nat_sub(self.nat_limbs(v), nat_small(1)))
+        if self.is_named(v, self.tc[].n_nat_succ) and self._vb(v) == 0 and self.nargs(v) == 1:
+            return self.arg(v, 0)
+        return NONE
+
+    def offset(mut self, t: UInt32, s: UInt32) raises -> Int:
+        if self.is_nat_zero(t) and self.is_nat_zero(s):
+            return L_TRUE
+        var pt = self.nat_pred(t)
+        if pt == NONE:
+            return L_UNDEF
+        var ps = self.nat_pred(s)
+        if ps == NONE:
+            return L_UNDEF
+        return L_TRUE if self.def_eq_core(pt, ps) else L_FALSE
+
+    def unfold_whnf(mut self, v: UInt32) raises -> UInt32:
+        var u = self.unfold(v)
+        if u == NONE:
+            self.fail("unfold failed after is_delta")
+        return self.whnf_core_cheap(u)
+
+    def remember(mut self, mut past: List[UInt32], v: UInt32, right: Bool, d: Decl):
+        if len(past) < PAST and d.kind == D_DEF and d.hint == HINT_REGULAR and self.kind(v) == V_CONST and self.nargs(v) > 0:
+            past.append((v << 1) | (UInt32(1) if right else UInt32(0)))
+
+    def met_past(mut self, t: UInt32, s: UInt32, past: List[UInt32]) raises -> Bool:
+        """A side that reaches a head the other side unfolded through equals
+        that earlier form when their arguments are equal."""
+        for q in range(len(past)):
+            var p = past[q] >> 1
+            var cur = t if (past[q] & 1) != 0 else s
+            if self.kind(cur) != V_CONST or self._va(cur) != self._va(p) or self.nargs(cur) != self.nargs(p):
+                continue
+            var di = self.find(self._va(p))
+            if di == NONE:
+                continue
+            if self.levels_eq(self._vb(cur), self._vb(p)) and self.probe(cur, p, di, self.x_budget):
+                return True
+        return False
+
+    @no_inline
+    def _tname(mut self, v: UInt32) -> String:
+        var k = self.kind(v)
+        if k == V_CONST:
+            return self.s[].name_to_string(self._va(v)) + " " + String(self.nargs(v))
+        if k == V_PI:
+            return "pi"
+        if k == V_LAM:
+            return "lam"
+        if k == V_SORT:
+            return "sort"
+        if k == V_LOCAL:
+            return "local " + String(self.nargs(v))
+        if k == V_PROJ:
+            return "proj " + String(self.nargs(v))
+        return "lit"
+
+    @no_inline
+    def _trace1(mut self, tag: String, t: UInt32):
+        print(tag, self._tname(t))
+
+    @no_inline
+    def _trace2(mut self, tag: String, t: UInt32, s: UInt32):
+        print(tag, self._tname(t), "|", self._tname(s))
+
+    def lazy_delta_step(mut self, mut t: UInt32, mut s: UInt32, mut past: List[UInt32]) raises -> Int:
+        if self.dbg:
+            self.dc[6] += 1
+        if self.trace:
+            self._trace2("lds", t, s)
+        var d_t = self.is_delta(t)
+        var d_s = self.is_delta(s)
+        if d_t == NONE and d_s == NONE:
+            return R_UNKNOWN
+        elif d_t != NONE and d_s == NONE:
+            t = self.unfold_whnf(t)
+        elif d_t == NONE and d_s != NONE:
+            s = self.unfold_whnf(s)
+        else:
+            var dt = self.tc[].decl(d_t)
+            var ds = self.tc[].decl(d_s)
+            var c = self.tc[]._hint_cmp(dt, ds)
+            if c < 0:
+                self.remember(past, t, False, dt)
+                t = self.unfold_whnf(t)
+            elif c > 0:
+                self.remember(past, s, True, ds)
+                s = self.unfold_whnf(s)
+            else:
+                if (
+                    self.nargs(t) > 0 and self.nargs(s) > 0 and d_t == d_s
+                    and dt.kind == D_DEF and dt.hint == HINT_REGULAR
+                ):
+                    if self.levels_eq(self._vb(t), self._vb(s)) and self.probe(t, s, d_t, self.x_budget):
+                        return R_EQUAL
+                t = self.unfold_whnf(t)
+                s = self.unfold_whnf(s)
+        var r = self.quick(t, s)
+        if r == L_TRUE:
+            return R_EQUAL
+        if r == L_FALSE:
+            return R_DIFF
+        return R_CONTINUE
+
+    def lazy_delta(mut self, mut t: UInt32, mut s: UInt32) raises -> Int:
+        var past = List[UInt32]()
+        while True:
+            var r = self.offset(t, s)
+            if r != L_UNDEF:
+                return r
+            if (not self._vopen(t) and not self._vopen(s)) or self.eager:
+                var tv = self.reduce_nat(t)
+                if tv != NONE:
+                    return L_TRUE if self.def_eq_core(tv, s) else L_FALSE
+                var sv = self.reduce_nat(s)
+                if sv != NONE:
+                    return L_TRUE if self.def_eq_core(t, sv) else L_FALSE
+            if self.x_past and len(past) > 0 and self.met_past(t, s, past):
+                return L_TRUE
+            var st = self.lazy_delta_step(t, s, past)
+            if st == R_UNKNOWN:
+                return L_UNDEF
+            if st == R_EQUAL:
+                return L_TRUE
+            if st == R_DIFF:
+                return L_FALSE
+
+    def proj_core(mut self, c: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
+        """reduce_proj_core: the field when c is a constructor application."""
+        var x = c
+        if self.kind(x) == V_STR:
+            x = self.whnf(self.str_to_ctor(x))
+        if self.kind(x) != V_CONST:
+            return NONE
+        var d = self.ctor_info(x)
+        if d.kind != D_CTOR or d.n0 != sname:
+            return NONE
+        var j = Int(d.n2) + Int(idx)
+        if j < self.nargs(x):
+            return self.arg(x, j)
+        return NONE
+
+    def lazy_delta_proj(mut self, t0: UInt32, s0: UInt32, sname: UInt32, idx: UInt32) raises -> Bool:
+        var t = t0
+        var s = s0
+        var past = List[UInt32]()
+        while True:
+            var st = self.lazy_delta_step(t, s, past)
+            if st == R_EQUAL:
+                return True
+            if st == R_UNKNOWN or st == R_DIFF:
+                var tp = self.proj_core(t, sname, idx)
+                if tp != NONE:
+                    var sp = self.proj_core(s, sname, idx)
+                    if sp != NONE:
+                        return self.def_eq_core(tp, sp)
+                return self.def_eq_core(t, s)
+
+    def eta(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        if self.kind(t) != V_LAM or self.kind(s) == V_LAM:
+            return False
+        var st = self.whnf(self.type_of(s))
+        if self.kind(st) != V_PI:
+            return False
+        var d = self._va(st)
+        var td = self.force(self._va(t))
+        if td != d and not self.def_eq(td, d):
+            return False
+        var d0 = self.depth
+        var x = self.enter(d)
+        var a = self.inst(self._vb(t), x)
+        var b = self.apply1(s, x)
+        var r = self.def_eq(a, b)
+        self.depth = d0
+        return r
+
+    def eta_struct(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        if self.kind(s) != V_CONST:
+            return False
+        var c = self.ctor_info(s)
+        if c.kind != D_CTOR:
+            return False
+        var np = Int(c.n2)
+        if self.nargs(s) != np + Int(c.n3):
+            return False
+        if not self.tc[].is_non_rec_structure(c.n0):
+            return False
+        if not self.def_eq(self.type_of(t), self.type_of(s)):
+            return False
+        for i in range(Int(c.n3)):
+            var p = self.proj(c.n0, UInt32(i), t)
+            if not self.def_eq(p, self.arg(s, np + i)):
+                return False
+        return True
+
+    def string_expand(mut self, t: UInt32, s: UInt32) raises -> Int:
+        if (
+            self.kind(t) == V_STR and self.is_named(s, self.tc[].n_string_of_list)
+            and self._vb(s) == 0 and self.nargs(s) == 1
+        ):
+            return L_TRUE if self.def_eq_core(self.whnf(self.str_to_ctor(t)), s) else L_FALSE
+        return L_UNDEF
+
+    def unit_like(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        var tt = self.whnf(self.type_of(t))
+        if self.kind(tt) != V_CONST or not self.tc[].is_non_rec_structure(self._va(tt)):
+            return False
+        var I_info = self.tc[].get_const(self._va(tt))
+        var ctor = self.tc[].get_const(self.tc[].env[].ids[Int(I_info.list_off)])
+        if ctor.n3 != 0:
+            return False
+        return self.def_eq_core(tt, self.type_of(s))
+
+
+
+    # ------------------------------------------------------------------
+    # cache verification (--verify-caches, --verify-sample N, ...)
+    #
+    # Every Nth hit of a cache or memo is recomputed one level deep: the
+    # entry itself is bypassed, nested lookups still use the caches. The
+    # recomputation must give the same value, or one def_eq to it.
+
+    @no_inline
+    def _fv_pick(mut self) -> Bool:
+        if self.fv_depth > 0:
+            return False
+        self.tc[].hits += 1
+        self.fv_seen += 1
+        if self.fv_seen % self.tc[].verify_every != 0:
+            return False
+        self.tc[].verified += 1
+        return True
+
+    @no_inline
+    def _fv_mismatch(mut self, what: String, a: UInt32, b: UInt32):
+        self.tc[].mismatches += 1
+        print("fast cache mismatch:", what, "in", self.s[].name_to_string(self.fv_name), a, b)
+
+    @no_inline
+    def _fv_same(mut self, a: UInt32, b: UInt32) -> Bool:
+        """a and b are equal values, or def_eq outside any probe budget."""
+        if a == b:
+            return True
+        if a == NONE or b == NONE:
+            return False
+        var ip = self.in_probe
+        var pl = self._probe_left()
+        var sp = len(self.stack)
+        var d0 = self.depth
+        var e0 = self.eager
+        self._set_probe(False, 0)
+        self.fv_depth += 1
+        var ok = False
+        try:
+            ok = self.def_eq(a, b)
+        except:
+            ok = False
+            self.stack.resize(sp, 0)
+        self.fv_depth -= 1
+        self._set_probe(ip, pl)
+        self.probe_hit = False
+        self.depth = d0
+        self.eager = e0
+        return ok
+
+    @no_inline
+    def _fv_eval(mut self, sub: UInt32, e: UInt32, k: UInt32, en: UInt32, k1: UInt64, hit: UInt32) raises:
+        if not self._fv_pick():
+            return
+        self.fv_depth += 1
+        var saved = self.fv_noproj
+        self.fv_noproj = True
+        var r: UInt32 = NONE
+        try:
+            r = self._eval_miss(sub, e, k, en, k1)
+        except err:
+            self.fv_depth -= 1
+            self.fv_noproj = saved
+            self.evtab.put(k1, UInt64(sub), hit)
+            raise err^
+        self.fv_depth -= 1
+        self.fv_noproj = saved
+        self.evtab.put(k1, UInt64(sub), hit)
+        if not self._fv_same(r, hit):
+            self._fv_mismatch("eval", r, hit)
+
+    @no_inline
+    def _fv_infer(mut self, sub: UInt32, e: UInt32, k: UInt32, en: UInt32, k1: UInt64, kc: UInt64, hit: UInt32) raises:
+        if not self._fv_pick():
+            return
+        self.fv_depth += 1
+        var saved = self.fv_noproj
+        self.fv_noproj = True
+        var r: UInt32 = NONE
+        try:
+            r = self._infer_miss(sub, e, ONLY, k, en, k1, kc)
+        except err:
+            self.fv_depth -= 1
+            self.fv_noproj = saved
+            raise err^
+        self.fv_depth -= 1
+        self.fv_noproj = saved
+        if not self._fv_same(r, hit):
+            self._fv_mismatch("infer", r, hit)
+
+    @no_inline
+    def _fv_value(mut self, v: UInt32, m: UInt32, which: Int) raises:
+        """Recompute a per-value memo: 0 whnf_core, 1 whnf, 2 unfold, 3 type."""
+        if not self._fv_pick():
+            return
+        ref rec = self.vals.unsafe_get(Int(v))
+        if which == 0:
+            rec.wc = NONE
+        elif which == 1:
+            rec.wh = NONE
+        elif which == 2:
+            rec.unf = NONE
+        else:
+            rec.ty = NONE
+        self.fv_depth += 1
+        var r: UInt32 = NONE
+        try:
+            if which == 0:
+                r = self.whnf_core(v)
+            elif which == 1:
+                r = self.whnf(v)
+            elif which == 2:
+                r = self.unfold(v)
+            else:
+                r = self.type_of(v)
+        except err:
+            self.fv_depth -= 1
+            self._fv_restore(v, m, which)
+            raise err^
+        self.fv_depth -= 1
+        self._fv_restore(v, m, which)
+        var want = NONE if (which == 2 and m == NOV) else m
+        if not self._fv_same(r, want):
+            self._fv_mismatch("memo " + String(which), r, want)
+
+    def _fv_restore(mut self, v: UInt32, m: UInt32, which: Int):
+        ref rec = self.vals.unsafe_get(Int(v))
+        if which == 0:
+            rec.wc = m
+        elif which == 1:
+            rec.wh = m
+        elif which == 2:
+            rec.unf = m
+        else:
+            rec.ty = m
+
+    @no_inline
+    def _fv_eq(mut self, t: UInt32, s: UInt32, a: UInt32, b: UInt32) raises:
+        if not self._fv_pick():
+            return
+        var key = (UInt64(a) << 32) | UInt64(b)
+        self.eqtab.put(key, 0, NONE)
+        self.fv_depth += 1
+        var r = False
+        try:
+            r = self.def_eq_core(t, s)
+        except err:
+            self.fv_depth -= 1
+            self.eqtab.put(key, 0, 1)
+            raise err^
+        self.fv_depth -= 1
+        self.eqtab.put(key, 0, 1)
+        if not r:
+            self._fv_mismatch("def_eq", t, s)
+
+    # ------------------------------------------------------------------
+    # derived rules
+    #
+    # Evaluating f x̄ on fresh locals and splitting on the constructors of
+    # each local a recursor blocks on gives a tree of guards whose leaves
+    # are reducts of f x̄[σ]. Reduction commutes with substitution, so a
+    # leaf instantiated at arguments that pass the guards is a reduct of
+    # the call. Only whnf fires rules: lazy delta keeps unfolding one step.
+
+    def is_nat_op(self, name: UInt32) -> Bool:
+        for j in range(len(self.tc[].nat_bin_ops)):
+            if self.tc[].nat_bin_ops[j] == name:
+                return True
+        return False
+
+    def nat_backed(self, name: UInt32) -> Bool:
+        if self.is_nat_op(name):
+            return True
+        var p = self.s[].nm[].n_parent[Int(name)]
+        return p != NONE and self.is_nat_op(p)
+
+    def _hot_count(mut self, i: UInt32, ll: UInt32):
+        var st = self.hot.get(UInt64(i), UInt64(ll))
+        if st == NONE:
+            self.hot.put(UInt64(i), UInt64(ll), 1)
+        elif st < HOT:
+            self.hot.put(UInt64(i), UInt64(ll), st + 1)
+
+    def unfold_rule(mut self, v: UInt32) raises -> UInt32:
+        """unfold for whnf: a derived rule may jump several steps at once.
+        A fired result is not memoised as v's unfolding."""
+        if self.deriving:
+            return self.unfold(v)
+        var m = self.vals.unsafe_get(Int(v)).unf
+        if m != NONE:
+            return NONE if m == NOV else m
+        var i = self.is_delta(v)
+        if i == NONE:
+            return self.unfold(v)
+        var ll = self._vb(v)
+        var st = self.hot.get(UInt64(i), UInt64(ll))
+        if st == NONE or st == H_NEVER or (st < H_RULE and st < HOT):
+            return self.unfold(v)
+        if st < H_RULE:
+            st = self.derive(i, ll)
+            self.hot.put(UInt64(i), UInt64(ll), st)
+            if st == H_NEVER:
+                return self.unfold(v)
+        var r = self.fire(st & ~H_RULE, v)
+        if r == NONE:
+            return self.unfold(v)
+        if self.x_verify_rules:
+            self._check_rule(v, r)
+        return r
+
+    @no_inline
+    def _check_rule(mut self, v: UInt32, r: UInt32) raises:
+        self.n_rule_checks += 1
+        var u = self.unfold(v)
+        var ok = u != NONE and self.def_eq(r, u)
+        if not ok:
+            print("rule mismatch:", self.s[].name_to_string(self._va(v)))
+            raise Error("lojok: derived rule disagrees with unfolding")
+
+    @no_inline
+    def derive(mut self, i: UInt32, ll: UInt32) raises -> UInt32:
+        var d = self.tc[].decl(i)
+        if self.nat_backed(d.name):
+            return H_NEVER
+        var arity = 0
+        var e = d.value
+        while self.s[].kind(e) == E_LAM:
+            arity += 1
+            e = self.s[].b(e)
+        if arity == 0 or arity > MAX_ARITY or self.derivations >= MAX_DERIVATIONS:
+            return H_NEVER
+        self.derivations += 1
+        var f = self.deltab.get(UInt64(i), UInt64(ll))
+        if f == NONE:
+            f = self.eval(0, self.sub(d, ll), d.value)
+            self.deltab.put(UInt64(i), UInt64(ll), f)
+        var sp = len(self.stack)
+        var d0 = self.depth
+        var e0 = self.eager
+        var ip = self.in_probe
+        var pl = self._probe_left()
+        var budget = min(DERIVE_BUDGET, pl) if ip else DERIVE_BUDGET
+        self._set_probe(True, budget)
+        self.deriving = True
+        self.ds_id.clear()
+        self.ds_local.clear()
+        self.ds_head.clear()
+        self.ds_k.clear()
+        self.ds_n.clear()
+        var id0 = UInt32(len(self.l_type))
+        for _ in range(arity):
+            self._ds_push()
+        var nodes = len(self.n_kind)
+        var branches = len(self.b_ctor)
+        var root = NONE
+        try:
+            root = self.explore(f, arity, 0, nodes)
+        except:
+            root = NONE
+            self.stack.resize(sp, 0)
+        self.depth = d0
+        self.eager = e0
+        self.deriving = False
+        self.probe_hit = False
+        self._set_probe(ip, (pl - (budget - self._probe_left())) if ip else pl)
+        if root == NONE or self.n_kind[Int(root)] == N_MISS:
+            self.n_kind.resize(nodes, 0)
+            self.n_a.resize(nodes, 0)
+            self.n_b.resize(nodes, 0)
+            self.n_c.resize(nodes, 0)
+            self.b_ctor.resize(branches, 0)
+            self.b_ls.resize(branches, 0)
+            self.b_nargs.resize(branches, 0)
+            self.b_id0.resize(branches, 0)
+            self.b_node.resize(branches, 0)
+            self.n_derive_fails += 1
+            return H_NEVER
+        self.n_derives += 1
+        self.r_arity.append(UInt32(arity))
+        self.r_id0.append(id0)
+        self.r_root.append(root)
+        return H_RULE | UInt32(len(self.r_arity) - 1)
+
+    def _ds_push(mut self) raises:
+        var x = self.local(self.dummy)
+        self.ds_id.append(self._va(x))
+        self.ds_local.append(x)
+        self.ds_head.append(NONE)
+        self.ds_k.append(0)
+        self.ds_n.append(0)
+
+    def _ds_truncate(mut self, k: Int):
+        self.ds_id.resize(k, 0)
+        self.ds_local.resize(k, 0)
+        self.ds_head.resize(k, 0)
+        self.ds_k.resize(k, 0)
+        self.ds_n.resize(k, 0)
+
+    def _node(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32) -> UInt32:
+        self.n_kind.append(k)
+        self.n_a.append(a)
+        self.n_b.append(b)
+        self.n_c.append(c)
+        return UInt32(len(self.n_kind) - 1)
+
+    def resolve(mut self, i: Int) raises -> UInt32:
+        var h = self.ds_head[i]
+        if h == NONE:
+            return self.ds_local[i]
+        var k = Int(self.ds_k[i])
+        var n = Int(self.ds_n[i])
+        var l = self.take()
+        for j in range(k, k + n):
+            l.append(self.resolve(j))
+        var r = self.apply(h, l, 0, n)
+        self.give(l^)
+        return r
+
+    def explore(mut self, f: UInt32, arity: Int, depth: Int, base: Int) raises -> UInt32:
+        if len(self.n_kind) - base >= MAX_NODES:
+            self.fail("derive nodes")
+        var args = self.take()
+        for j in range(arity):
+            args.append(self.resolve(j))
+        var app = self.apply(f, args, 0, arity)
+        self.give(args^)
+        var r = self.whnf(app)
+        var leaf_k = N_LEAF if self.template_size(r) <= TEMPLATE_NODES else N_MISS
+        if depth >= MAX_SPLITS:
+            return self._node(leaf_k, r, 0, 0)
+        var bl = self.blocker(r)
+        if bl[0] < 0:
+            return self._node(leaf_k, r, 0, 0)
+        var slot = bl[0]
+        var rd = self.tc[].decl(bl[1])
+        var rll = bl[2]
+        var ind = self.tc[].major_induct(rd)
+        var idecl = self.tc[].get_const(ind)
+        if idecl.kind != D_INDUCT:
+            return self._node(leaf_k, r, 0, 0)
+        var nl = Int(idecl.lparams_len)
+        var nls = self.tc[].num_levels(rll)
+        var cls = rll
+        if nls == nl + 1:
+            var items = self.tc[].levels(rll)
+            var tail = List[UInt32]()
+            for j in range(1, len(items)):
+                tail.append(items[j])
+            cls = self.s[].level_list(tail)
+        elif nls != nl:
+            return self._node(leaf_k, r, 0, 0)
+        var nctors = Int(idecl.list_len)
+        if nctors > MAX_CTORS:
+            return self._node(leaf_k, r, 0, 0)
+        var bc = List[UInt32]()
+        var bn = List[UInt32]()
+        var bi = List[UInt32]()
+        var bnode = List[UInt32]()
+        for q in range(nctors):
+            var c = self.tc[].env[].ids[Int(idecl.list_off) + q]
+            var cd = self.tc[].get_const(c)
+            if cd.kind != D_CTOR:
+                return self._node(leaf_k, r, 0, 0)
+            var n = Int(cd.n2) + Int(cd.n3)
+            var k = len(self.ds_id)
+            for _ in range(n):
+                self._ds_push()
+            self.ds_head[slot] = self.mk_const(c, cls)
+            self.ds_k[slot] = UInt32(k)
+            self.ds_n[slot] = UInt32(n)
+            var node = self.explore(f, arity, depth + 1, base)
+            self.ds_head[slot] = NONE
+            var bid0 = self.ds_id[k] if k < len(self.ds_id) else UInt32(0)
+            self._ds_truncate(k)
+            bc.append(c)
+            bn.append(UInt32(n))
+            bi.append(bid0)
+            bnode.append(node)
+        var start = len(self.b_ctor)
+        for q in range(nctors):
+            self.b_ctor.append(bc[q])
+            self.b_ls.append(cls)
+            self.b_nargs.append(bn[q])
+            self.b_id0.append(bi[q])
+            self.b_node.append(bnode[q])
+        return self._node(N_SPLIT, UInt32(slot), UInt32(start), UInt32(nctors))
+
+    def blocker(mut self, r0: UInt32) raises -> Tuple[Int, UInt32, UInt32]:
+        """The unsplit slot whose local is the major a recursor in r0 waits
+        on, with the recursor and its levels."""
+        var r = r0
+        for _ in range(BLOCKER_DEPTH):
+            var k = self.kind(r)
+            if k == V_CONST:
+                var ri = self.find(self._va(r))
+                if ri == NONE:
+                    return (-1, NONE, NONE)
+                var d = self.tc[].decl(ri)
+                if d.kind != D_REC:
+                    return (-1, NONE, NONE)
+                var mi = Int(d.n0 + d.n2 + d.n3 + d.n1)
+                if mi >= self.nargs(r):
+                    return (-1, NONE, NONE)
+                var m = self.whnf(self.arg(r, mi))
+                if self.kind(m) == V_LOCAL and self.nargs(m) == 0:
+                    var id = self._va(m)
+                    for j in range(len(self.ds_id)):
+                        if self.ds_id[j] == id and self.ds_head[j] == NONE:
+                            return (j, ri, self._vb(r))
+                    return (-1, NONE, NONE)
+                r = m
+            elif k == V_PROJ:
+                r = self.whnf(self._vc(r))
+            else:
+                return (-1, NONE, NONE)
+        return (-1, NONE, NONE)
+
+    def template_size(self, v: UInt32) -> Int:
+        var n = 0
+        self._tsize(v, n)
+        return n
+
+    def _tsize(self, v: UInt32, mut n: Int):
+        if not self._vopen(v) or n > TEMPLATE_NODES:
+            return
+        n += 1
+        var k = self.kind(v)
+        if k == V_LOCAL or k == V_CONST or k == V_PROJ:
+            if k == V_PROJ:
+                self._tsize(self._vc(v), n)
+            for j in range(self.nargs(v)):
+                self._tsize(self.arg(v, j), n)
+        elif k == V_PI:
+            self._tsize(self._va(v), n)
+            n += Int(self._e_size(self._c_env(self._vb(v))))
+        elif k == V_LAM:
+            n += Int(self._e_size(self._z_env(self._va(v)))) + Int(self._e_size(self._c_env(self._vb(v))))
+
+    @no_inline
+    def fire(mut self, rule: UInt32, v: UInt32) raises -> UInt32:
+        var ri = Int(rule)
+        var arity = Int(self.r_arity[ri])
+        if self.nargs(v) < arity:
+            return NONE
+        var base = len(self.sb_ids)
+        var saved_base = self.sb_base
+        var saved_fid = self.sb_fid
+        if saved_fid == 0 and self.sbtab.count > (1 << 16):
+            self.sbtab.reset()
+        self.sb_next += 1
+        self.sb_fid = self.sb_next
+        self.sb_base = base
+        var r = NONE
+        try:
+            r = self._fire(ri, arity, v, base)
+        except e:
+            self.sb_ids.resize(base, 0)
+            self.sb_vals.resize(base, 0)
+            self.sb_base = saved_base
+            self.sb_fid = saved_fid
+            raise e^
+        self.sb_ids.resize(base, 0)
+        self.sb_vals.resize(base, 0)
+        self.sb_base = saved_base
+        self.sb_fid = saved_fid
+        if r == NONE:
+            self.n_fire_misses += 1
+        return r
+
+    def _fire(mut self, ri: Int, arity: Int, v: UInt32, base: Int) raises -> UInt32:
+        var na = self.nargs(v)
+        var id0 = self.r_id0[ri]
+        for j in range(arity):
+            self.sb_ids.append(id0 + UInt32(j))
+            self.sb_vals.append(self.arg(v, j))
+        var node = Int(self.r_root[ri])
+        while True:
+            var nk = self.n_kind[node]
+            if nk == N_MISS:
+                return NONE
+            if nk == N_LEAF:
+                self.n_fires += 1
+                var x = self.subst(self.n_a[node])
+                if na == arity:
+                    return x
+                var rest = self.take()
+                for j in range(arity, na):
+                    rest.append(self.arg(v, j))
+                var y = self.apply(x, rest, 0, len(rest))
+                self.give(rest^)
+                return y
+            var w = self.whnf(self.sb_vals[base + Int(self.n_a[node])])
+            var b = self.guard_match(w, Int(self.n_b[node]), Int(self.n_c[node]))
+            if b == NONE:
+                return NONE
+            node = Int(b)
+
+    def guard_match(mut self, w0: UInt32, start: Int, n: Int) raises -> UInt32:
+        var w = w0
+        if self.kind(w) == V_STR:
+            w = self.whnf(self.str_to_ctor(w))
+        if self.kind(w) == V_NAT:
+            var zero = self._va(w) == 0 and self._vb(w) == 0
+            var c = self.tc[].n_nat_zero if zero else self.tc[].n_nat_succ
+            for q in range(start, start + n):
+                if self.b_ctor[q] == c:
+                    if not zero:
+                        if self.b_nargs[q] != 1:
+                            return NONE
+                        self.sb_ids.append(self.b_id0[q])
+                        self.sb_vals.append(self.nat_pred(w))
+                    elif self.b_nargs[q] != 0:
+                        return NONE
+                    return self.b_node[q]
+            return NONE
+        if self.kind(w) != V_CONST:
+            return NONE
+        var c = self._va(w)
+        for q in range(start, start + n):
+            if self.b_ctor[q] == c:
+                if self.b_ls[q] != self._vb(w) or UInt32(self.nargs(w)) != self.b_nargs[q]:
+                    return NONE
+                var id0 = self.b_id0[q]
+                for j in range(self.nargs(w)):
+                    self.sb_ids.append(id0 + UInt32(j))
+                    self.sb_vals.append(self.arg(w, j))
+                return self.b_node[q]
+        return NONE
+
+    def _sb_lookup(self, id: UInt32) -> UInt32:
+        for j in range(self.sb_base, len(self.sb_ids)):
+            if self.sb_ids[j] == id:
+                return self.sb_vals[j]
+        return NONE
+
+    def subst(mut self, t: UInt32) raises -> UInt32:
+        """t with the bound locals of the current fire replaced."""
+        if not self._vopen(t):
+            return t
+        var hit = self.sbtab.get(UInt64(t), self.sb_fid << 1)
+        if hit != NONE:
+            return hit
+        self.tick()
+        var k = self.kind(t)
+        var r = t
+        if k == V_PI:
+            r = self.mk_pi(self.subst(self._va(t)), self.subst_clo(self._vb(t)))
+        elif k == V_LAM:
+            r = self.mk_lam(self.subst_lazy(self._va(t)), self.subst_clo(self._vb(t)))
+        elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
+            var head: UInt32
+            if k == V_LOCAL:
+                var b = self._sb_lookup(self._va(t))
+                head = b if b != NONE else self.mk(V_LOCAL, self._va(t), 0, 0, 0, True)
+            elif k == V_CONST:
+                head = self.mk(V_CONST, self._va(t), self._vb(t), 0, 0, False)
+            else:
+                head = self.proj(self._va(t), self._vb(t), self.subst(self._vc(t)))
+            var n = self.nargs(t)
+            if n == 0:
+                r = head
+            else:
+                var l = self.take()
+                for j in range(n):
+                    l.append(self.subst(self.arg(t, j)))
+                r = self.apply(head, l, 0, n)
+                self.give(l^)
+        self.sbtab.put(UInt64(t), self.sb_fid << 1, r)
+        return r
+
+    def subst_env(mut self, env: UInt32) raises -> UInt32:
+        if env == 0 or not self._e_open(env):
+            return env
+        var hit = self.sbtab.get(UInt64(env), (self.sb_fid << 1) | 1)
+        if hit != NONE:
+            return hit
+        var tl = self.e_tail.unsafe_get(Int(env))
+        var hd = self.e_head.unsafe_get(Int(env))
+        var tl2 = self.subst_env(tl)
+        var hd2 = self.subst(hd)
+        var r = env if (tl2 == tl and hd2 == hd) else self.push(tl2, hd2)
+        self.sbtab.put(UInt64(env), (self.sb_fid << 1) | 1, r)
+        return r
+
+    def subst_clo(mut self, c: UInt32) raises -> UInt32:
+        var ci = Int(c)
+        var env = self.c_env[ci]
+        var env2 = self.subst_env(env)
+        if env2 == env:
+            return c
+        return self.clo(env2, self.c_sub[ci], self.c_body[ci], self.c_typed[ci])
+
+    def subst_lazy(mut self, lz: UInt32) raises -> UInt32:
+        var env = self._z_env(lz)
+        var env2 = self.subst_env(env)
+        if env2 == env:
+            return lz
+        return self.lazy(env2, self._z_sub(lz), self._z_e(lz))
+
+    # ------------------------------------------------------------------
+    # declarations
+    def check_decl(mut self, d: Decl) raises:
+        """Accept d or raise. The caller has run TypeChecker.begin."""
+        if self.prof_ns == 0:
+            self._check_decl(d)
+            return
+        var i0 = self._instr()
+        var v0 = len(self.vals)
+        self._check_decl(d)
+        var dt = self._instr() - i0
+        if dt >= self.prof_ns:
+            print("prof", dt, self.steps, len(self.vals) - v0, self.s[].name_to_string(d.name))
+            if self.dbg:
+                print("  defeq", self.dc[0], "whnf_core", self.dc[1], "whnf_it", self.dc[2], "unfold", self.dc[3], "eval", self.dc[4], "lazy_step", self.dc[6], "delta_body", self.dc[7], "eq_hit", self.dc[8], "lam_neq", self.dc[9], "ev_closed", self.dc[10], "ev_distinct", self.dc[11], "infer", self.dc[12])
+                var top2 = List[Tuple[Int, UInt32]]()
+                for e in self.dunf2.items():
+                    top2.append((e.value, e.key))
+                sort(top2)
+                var j2 = len(top2)
+                var shown2 = 0
+                while j2 > 0 and shown2 < 6:
+                    j2 -= 1
+                    shown2 += 1
+                    print("   ev", top2[j2][0], top2[j2][1], self.s[].kind(top2[j2][1]), show(self.s, top2[j2][1], 6))
+                var top = List[Tuple[Int, UInt32]]()
+                for e in self.dunf.items():
+                    top.append((e.value, e.key))
+                sort(top)
+                var j = len(top)
+                var shown = 0
+                while j > 0 and shown < 12:
+                    j -= 1
+                    shown += 1
+                    print("   unf", top[j][0], self.s[].name_to_string(self.tc[].decl(top[j][1]).name))
+        if self.dbg:
+            for q in range(16):
+                self.dc[q] = 0
+            self.dunf.clear()
+            self.dunf2.clear()
+
+    def _check_decl(mut self, d: Decl) raises:
+        self.begin(d)
+        var o = Int(d.lparams_off)
+        var n = Int(d.lparams_len)
+        for i in range(n):
+            for j in range(i + 1, n):
+                if self.tc[].env[].ids.unsafe_get(o + i) == self.tc[].env[].ids.unsafe_get(o + j):
+                    self.fail("duplicate universe level parameter")
+        var srt = self.ensure_sort(self.infer(0, 0, d.type, CHECK))
+        if d.kind == D_AXIOM:
+            return
+        if d.kind == D_THM and not normalizes_to_zero(self.s, srt):
+            self.fail("theorem type is not Prop")
+        var vt = self.infer(0, 0, d.value, CHECK)
+        var tv = self.eval(0, 0, d.type)
+        if not self.def_eq(vt, tv):
+            self.fail("declaration type mismatch")

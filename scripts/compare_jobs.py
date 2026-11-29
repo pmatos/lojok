@@ -8,6 +8,9 @@ with one thread and with N threads at each chunk size, and compares the exit
 code and the dump (`--dump`), then the exit code and the deterministic `--stats`
 lines of a full check: the verdict, the counts of checked, unknown and skipped
 declarations, cache hits and literal operations, and the largest declaration.
+The -j 1 run that these are compared with checks in file order
+(LOJOK_REORDER=0), as -j N does; the default -j 1 run, in dependency order,
+must give the same exit code and verdict.
 Tiny chunk sizes put chunk boundaries everywhere, so they exercise the
 parallel loader's merge on small files. --keep-going compares every failure
 instead of the first (LOJOK_KEEP_GOING=1).
@@ -34,8 +37,10 @@ def stable_lines(stdout):
     return b"\n".join(out + lines[-1:])
 
 
-def run(checker, args, path, dump, timeout, keep_going):
+def run(checker, args, path, dump, timeout, keep_going, file_order=False):
     env = dict(os.environ, MODULAR_THREAD_BUSY_WAIT_US="0")
+    if file_order:
+        env["LOJOK_REORDER"] = "0"
     if keep_going:
         env["LOJOK_KEEP_GOING"] = "1"
     cmd = [str(checker), *args] + (["--dump"] if dump else ["--stats", *EXTRA]) + [str(path)]
@@ -50,8 +55,13 @@ def compare(a, path):
     bad = []
     timed_out = False
     for dump in (False,) if a.no_dump else (True, False):
-        ref = run(a.checker, [], path, dump, a.timeout, a.keep_going)
+        ref = run(a.checker, [], path, dump, a.timeout, a.keep_going, file_order=True)
         timed_out |= ref[0] == "timeout"
+        if not dump:
+            dep = run(a.checker, [], path, dump, a.timeout, a.keep_going)
+            if (dep[0], dep[1].splitlines()[-1:]) != (ref[0], ref[1].splitlines()[-1:]):
+                bad.append(f"{path}: -j 1 in dependency order gives exit {dep[0]}, in file order exit {ref[0]}")
+                bad.append(f"  dependency order:\n{dep[1].decode()}\n  file order:\n{ref[1].decode()}")
         for threads in a.threads or [3, 8]:
             for c in a.chunk or [1, 300, 64 * 1024 * 1024]:
                 got = run(a.checker, ["-j", str(threads), "--chunk", str(c)], path, dump, a.timeout, a.keep_going)

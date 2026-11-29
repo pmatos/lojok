@@ -67,6 +67,7 @@ comptime MAX_LBR = (1 << 20) - 1
 comptime _KIND_BITS = 4
 comptime _FLAG_SHIFT = 4
 comptime _LBR_SHIFT = 11
+comptime MASK_WIDE: UInt32 = 0x8000_0000
 
 
 @always_inline
@@ -174,6 +175,9 @@ struct Store(Movable):
     var l_b: List[UInt32]
     var l_hash: List[UInt32]
     var l_has_param: List[Bool]
+    var l_norm: List[UInt32]
+    var verify_levels: Bool
+    var level_mismatches: Int
     var l_table: IdTable
 
     # level lists; id 0 is the empty list
@@ -186,6 +190,11 @@ struct Store(Movable):
     # expressions
     var nodes: Pointer[Node, MutUntrackedOrigin]
     var hashes: Pointer[UInt32, MutUntrackedOrigin]
+    var masks: Pointer[UInt32, MutUntrackedOrigin]
+    """Each loaded node's loose bound variables, as the fast engine reads
+    them: bit i for index i below 31, bit 31 for every index from 31 up.
+    finish() fills it while track_masks is set (the loader's nodes)."""
+    var track_masks: Bool
     var cap: Int
     """Reserved node slots; the loader may fill them up to here."""
     var limit: Int
@@ -218,6 +227,9 @@ struct Store(Movable):
         self.l_b = List[UInt32]()
         self.l_hash = List[UInt32]()
         self.l_has_param = List[Bool]()
+        self.l_norm = List[UInt32]()
+        self.verify_levels = False
+        self.level_mismatches = 0
         self.l_table = IdTable(1024)
         self.ll_off = List[UInt32]()
         self.ll_len = List[UInt32]()
@@ -230,6 +242,8 @@ struct Store(Movable):
         self.count = 0
         self.nodes = Pointer[Node, MutUntrackedOrigin].unsafe_dangling()
         self.hashes = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
+        self.masks = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
+        self.track_masks = False
         self.sc_slots = List[UInt64](length=1 << 16, fill=0)
         self.sc_mask = (1 << 16) - 1
         self.sc_gen = 1
@@ -245,12 +259,15 @@ struct Store(Movable):
         self.limit = expr_capacity
         self.nodes = Pointer[Node, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 16))
         self.hashes = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4))
+        self.masks = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4))
+        self.track_masks = True
         # name 0 is anonymous, level 0 is zero, level list 0 is empty
         self.l_kind.append(L_ZERO)
         self.l_a.append(NONE)
         self.l_b.append(NONE)
         self.l_hash.append(fold(mix(0, 0x4C564C30)))
         self.l_has_param.append(False)
+        self.l_norm.append(0)
         self.ll_off.append(0)
         self.ll_len.append(0)
         self.ll_hash.append(fold(mix(0, 0x4C4C4953)))
@@ -272,6 +289,9 @@ struct Store(Movable):
         self.l_b = fork_of.l_b.copy()
         self.l_hash = fork_of.l_hash.copy()
         self.l_has_param = fork_of.l_has_param.copy()
+        self.l_norm = fork_of.l_norm.copy()
+        self.verify_levels = fork_of.verify_levels
+        self.level_mismatches = 0
         self.l_table = fork_of.l_table.copy()
         self.ll_off = fork_of.ll_off.copy()
         self.ll_len = fork_of.ll_len.copy()
@@ -280,6 +300,8 @@ struct Store(Movable):
         self.ll_table = fork_of.ll_table.copy()
         self.nodes = fork_of.nodes
         self.hashes = fork_of.hashes
+        self.masks = fork_of.masks
+        self.track_masks = False
         self.cap = fork_of.cap
         self.limit = base + size
         self.owns_nodes = False
@@ -470,6 +492,7 @@ struct Store(Movable):
         self.l_b.append(b)
         self.l_hash.append(hash)
         self.l_has_param.append(has_param)
+        self.l_norm.append(NONE)
         t[].slots.unsafe_set(slot, lid)
         t[].count += 1
         return lid
@@ -624,8 +647,20 @@ struct Store(Movable):
             )
             self.nodes[unsafe_offset=e] = Node(info, n.a, n.b, n.c)
             self.hashes[unsafe_offset=e] = fold(h)
+            if self.track_masks:
+                var m: UInt32 = 0
+                if (info >> _LBR_SHIFT) != 0:
+                    var mb = self._cmask(n.b, e)
+                    if k != E_APP:
+                        mb = (mb >> 1) | (mb & MASK_WIDE)
+                    m = self._cmask(n.a, e) | mb
+                self.masks[unsafe_offset=e] = m
             return
         self._finish_other(e)
+
+    @always_inline
+    def _cmask(self, c: UInt32, e: Int) -> UInt32:
+        return self.masks[unsafe_offset=Int(c)] if Int(c) < e else 0xFFFF_FFFF
 
     @inline(.never)
     def _finish_other(self, e: Int) raises:
@@ -634,6 +669,8 @@ struct Store(Movable):
         if k == E_COPY:
             self.nodes[unsafe_offset=e] = self.nodes[unsafe_offset=Int(n.a)]
             self.hashes[unsafe_offset=e] = self.hashes[unsafe_offset=Int(n.a)]
+            if self.track_masks:
+                self.masks[unsafe_offset=e] = self._cmask(n.a, e)
             return
         var h = mix(0xB0, UInt64(k))
         var flags = UInt32(0)
@@ -697,6 +734,24 @@ struct Store(Movable):
             raise Error("too many bound variables")
         self.nodes[unsafe_offset=e] = Node(self._info(k, flags, lbr), n.a, n.b, n.c)
         self.hashes[unsafe_offset=e] = fold(h)
+        if self.track_masks:
+            var m: UInt32 = 0
+            if lbr != 0:
+                if k == E_BVAR:
+                    m = (UInt32(1) << n.a) if n.a < 31 else MASK_WIDE
+                elif k == E_APP:
+                    m = self._cmask(n.a, e) | self._cmask(n.b, e)
+                elif k == E_LAM or k == E_PI:
+                    var mb = self._cmask(n.b, e)
+                    m = self._cmask(n.a, e) | (mb >> 1) | (mb & MASK_WIDE)
+                elif k == E_LET:
+                    var mc = self._cmask(n.c, e)
+                    m = self._cmask(n.a, e) | self._cmask(n.b, e) | (mc >> 1) | (mc & MASK_WIDE)
+                elif k == E_PROJ:
+                    m = self._cmask(n.a, e)
+                else:
+                    m = 0xFFFF_FFFF
+            self.masks[unsafe_offset=e] = m
 
     def finish_range(self, e0: Int, e1: Int) raises:
         """finish() every node in [e0, e1), prefetching the operands of

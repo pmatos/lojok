@@ -15,3 +15,12 @@ tar -xzf .tools/uv.tar.gz -C .tools --strip-components=1
 rm .tools/uv.tar.gz
 PATH="$root/.tools:$PATH" scripts/build.sh
 test -x build/lojok
+# The profile-guided build needs LLVM's opt and llc, which the arena's shell
+# has. Should it fail, the plain build stays.
+if [[ -f pgo/lojok.profdata ]]; then
+  if PATH="$root/.tools:$PATH" scripts/pgo.sh build build/lojok.pgo; then
+    mv build/lojok.pgo build/lojok
+  else
+    echo "arena-build: the profile-guided build failed; keeping the plain build" >&2
+  fi
+fi

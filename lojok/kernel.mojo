@@ -182,12 +182,30 @@ struct TypeChecker(Movable):
     var n_quot_ind: UInt32
     var n_eq: UInt32
     var n_nested: UInt32
+    var nested_in_export: Bool
+    """Whether the export has the name `_nested`; without it no constant can
+    use the reserved prefix."""
     var n_inhabited_dummy: UInt32
     var n_out_param: UInt32
     var n_semi_out_param: UInt32
     var n_opt_param: UInt32
     var n_auto_param: UInt32
     var n_dontcare: UInt32
+    var engine: Int
+    """0: reference engine, 1: fast engine with fallback, 2: both, compared."""
+    var fast: Int
+    """Address of this checker's FastChecker, or 0."""
+    var fast_log: Bool
+    var occ_memo: Dict[UInt32, Bool]
+    """Whether a term mentions one of the occ_len type names of the block
+    being checked (inductive._mentions_any)."""
+    var occ_len: Int
+    var tmp_base: Int
+    """Ids of generated constants never repeat (TMP_BIT + tmp_base + index),
+    so the fast engine's caches, keyed by constant id, outlive a block."""
+    var deferred_recs: List[UInt32]
+    """Recursors of the block being checked whose type check waits until the
+    block is published (see _check_block)."""
     var ll_zero: UInt32
 
     def __init__(out self, s: SPtr, env: EPtr, verify: Bool) raises:
@@ -274,13 +292,22 @@ struct TypeChecker(Movable):
         self.n_quot_lift = intern_name(s, "Quot.lift")
         self.n_quot_ind = intern_name(s, "Quot.ind")
         self.n_eq = intern_name(s, "Eq")
+        var nb = s[].num_names()
         self.n_nested = intern_name(s, "_nested")
+        self.nested_in_export = Int(self.n_nested) < nb
         self.n_inhabited_dummy = intern_name(s, "_inhabitedExprDummy")
         self.n_out_param = intern_name(s, "outParam")
         self.n_semi_out_param = intern_name(s, "semiOutParam")
         self.n_opt_param = intern_name(s, "optParam")
         self.n_auto_param = intern_name(s, "autoParam")
         self.n_dontcare = intern_name(s, "dontcare")
+        self.engine = 0
+        self.fast = 0
+        self.tmp_base = 0
+        self.occ_memo = Dict[UInt32, Bool]()
+        self.occ_len = -1
+        self.fast_log = False
+        self.deferred_recs = List[UInt32]()
         var zero = List[UInt32]()
         zero.append(0)
         self.ll_zero = s[].level_list(zero)
@@ -291,17 +318,26 @@ struct TypeChecker(Movable):
             if q.kind != D_QUOT or q.quot_kind != QUOT_TYPE:
                 self.quot_index = NONE
 
+    def begin_decl(mut self, cur: UInt32, d: Decl):
+        """begin with d's universe parameters, read in place."""
+        self.begin(cur, List[UInt32]())
+        for i in range(Int(d.lparams_len)):
+            self.lps.append(self.env[].ids.unsafe_get(Int(d.lparams_off) + i))
+
     def begin(mut self, cur: UInt32, lps: List[UInt32], block: UInt32 = NONE):
         """Start a declaration. Caches belong to one declaration, as in the
         official kernel, where each declaration gets a new checker."""
         self.cur = cur
         self.cur_block = block
+        self.tmp_base += len(self.tmp)
         self.tmp.clear()
-        self.tmp_by_name = Dict[UInt32, Int]()
+        self.tmp_by_name.clear()
         self.unknown = False
         self.reason = String()
         self.read_unverified = False
-        self.lps = lps.copy()
+        self.lps.clear()
+        for x in lps:
+            self.lps.append(x)
         self.check_lps = False
         self.fv_type.clear()
         self.fv_val.clear()
@@ -312,10 +348,13 @@ struct TypeChecker(Movable):
         # which hits a sampled verification picks depends only on the item,
         # not on the items this checker happened to check before
         self.vseen = Int(cur) % self.verify_every
+        self.deferred_recs.clear()
+        self.occ_len = -1
         self.clear_caches()
 
     def end_block(mut self):
         """Drop the generated constants: they live in scratch memory."""
+        self.tmp_base += len(self.tmp)
         self.tmp.clear()
         self.tmp_by_name = Dict[UInt32, Int]()
         self.cur_block = NONE
@@ -365,7 +404,7 @@ struct TypeChecker(Movable):
         if len(self.tmp) > 0:
             var t = self.tmp_by_name.get(name)
             if t:
-                return TMP_BIT + UInt32(t.value())
+                return TMP_BIT + UInt32(self.tmp_base + t.value())
         var i = self.env[].lookup(name)
         if name == self.n_quot_mk or name == self.n_quot_lift or name == self.n_quot_ind:
             # LeanChecker removes these three names, whatever their records
@@ -399,11 +438,13 @@ struct TypeChecker(Movable):
 
     def decl(self, i: UInt32) -> Decl:
         if i >= TMP_BIT:
-            return self.tmp[Int(i - TMP_BIT)]
+            return self.tmp[Int(i - TMP_BIT) - self.tmp_base]
         return self.env[].decls[Int(i)]
 
-    def add_tmp(mut self, var d: Decl):
+    def add_tmp(mut self, var d: Decl) raises:
         """Make a generated constant visible, as `add_core` does."""
+        if self.tmp_base + len(self.tmp) >= (1 << 30):
+            self.unsupported("too many generated constants")
         self.tmp_by_name[d.name] = len(self.tmp)
         self.tmp.append(d^)
 
@@ -423,7 +464,7 @@ struct TypeChecker(Movable):
         return (self.env[].rules[o], self.env[].rules[o + 1], self.env[].rules[o + 2])
 
     def decl_lparams(self, d: Decl) -> List[UInt32]:
-        var out = List[UInt32]()
+        var out = List[UInt32](capacity=Int(d.lparams_len))
         for i in range(Int(d.lparams_len)):
             out.append(self.env[].ids[Int(d.lparams_off) + i])
         return out^
@@ -757,19 +798,7 @@ struct TypeChecker(Movable):
 
     def infer_app(mut self, e: UInt32, infer_only: Bool) raises -> UInt32:
         if not infer_only:
-            var f_type = self.ensure_pi_core(self.infer_type_core(self.s[].a(e), infer_only))
-            var a_type = self.infer_type_core(self.s[].b(e), infer_only)
-            var d_type = self.s[].a(f_type)
-            if self.is_eager_reduce(self.s[].b(e)):
-                var saved = self.eager
-                self.eager = True
-                var ok = self.is_def_eq(a_type, d_type)
-                self.eager = saved
-                if not ok:
-                    raise Error("kernel: application type mismatch")
-            elif not self.is_def_eq(a_type, d_type):
-                raise Error("kernel: application type mismatch")
-            return instantiate1(self.s, self.s[].b(f_type), self.s[].b(e))
+            return self._check_app(e)
         var args = List[UInt32]()
         var f = get_app_args(self.s, e, args)
         var f_type = self.infer_type_core(f, True)
@@ -784,6 +813,36 @@ struct TypeChecker(Movable):
                 f_type = self.s[].b(f_type)
                 j = i
         return instantiate_rev_n(self.s, f_type, args, j, nargs - j)
+
+    def _check_app(mut self, e: UInt32) raises -> UInt32:
+        """infer_app in checking mode for a whole spine f a1 ... an. The
+        official kernel recurses on app_fn and instantiates the result type
+        after every argument; this does the same checks in the same order but
+        instantiates the arguments still pending only when the type is not a
+        Pi, and once at the end, which builds the same terms."""
+        var args = List[UInt32]()
+        var f = get_app_args(self.s, e, args)
+        var f_type = self.ensure_pi_core(self.infer_type_core(f, False))
+        var j = 0
+        var n = len(args)
+        for i in range(n):
+            if i > 0 and kind(self.s, f_type) != E_PI:
+                f_type = self.ensure_pi_core(instantiate_rev_n(self.s, f_type, args, j, i - j))
+                j = i
+            var a = args[i]
+            var a_type = self.infer_type_core(a, False)
+            var d_type = instantiate_rev_n(self.s, self.s[].a(f_type), args, j, i - j)
+            if self.is_eager_reduce(a):
+                var saved = self.eager
+                self.eager = True
+                var ok = self.is_def_eq(a_type, d_type)
+                self.eager = saved
+                if not ok:
+                    raise Error("kernel: application type mismatch")
+            elif not self.is_def_eq(a_type, d_type):
+                raise Error("kernel: application type mismatch")
+            f_type = self.s[].b(f_type)
+        return instantiate_rev_n(self.s, f_type, args, j, n - j)
 
     def infer_let(mut self, e0: UInt32, infer_only: Bool) raises -> UInt32:
         var fvars = List[UInt32]()
@@ -1462,12 +1521,13 @@ struct TypeChecker(Movable):
 
     def is_def_eq_levels(mut self, l1: UInt32, l2: UInt32) raises -> Bool:
         """Level lists, given as level-list ids."""
-        var a = self.levels(l1)
-        var b = self.levels(l2)
-        if len(a) != len(b):
+        var n = Int(self.s[].ll_len.unsafe_get(Int(l1)))
+        if n != Int(self.s[].ll_len.unsafe_get(Int(l2))):
             return False
-        for i in range(len(a)):
-            if not is_equivalent(self.s, a[i], b[i]):
+        var o1 = Int(self.s[].ll_off.unsafe_get(Int(l1)))
+        var o2 = Int(self.s[].ll_off.unsafe_get(Int(l2)))
+        for i in range(n):
+            if not is_equivalent(self.s, self.s[].ll_items.unsafe_get(o1 + i), self.s[].ll_items.unsafe_get(o2 + i)):
                 return False
         return True
 

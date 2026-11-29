@@ -15,12 +15,13 @@ what lojok can faithfully read; any other message is a rejection.
 """
 
 from std.bit import count_trailing_zeros
+from std.os import getenv
 from std.memory import pack_bits, bitcast
 
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR,
     D_REC, HINT_OPAQUE, HINT_ABBREV, HINT_REGULAR, SAFE, UNSAFE, PARTIAL,
-    QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND,
+    QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND, DEP_NAME, DEP_MANY,
 )
 from lojok.io import BytePtr, MappedFile, drop_pages
 
@@ -384,6 +385,17 @@ struct Parser[PAR: Bool](Movable):
     var level_map: List[UInt32]
     var expr_map: List[UInt32]
     var max_id: UInt64
+    var dsum: List[UInt32]
+    """Per node, the declarations under it: 0 for none, j + 1 for just j,
+    DEP_MANY | r for several, where declaration r is the one whose lines
+    made the node (see _dep_order in check.mojo)."""
+    var dstamp: List[UInt32]
+    var dlo: Int
+    var dhere: UInt32
+    var record_deps: Bool
+    var lv_buf: List[UInt32]
+    var fd_all: List[UInt64]
+    var fd_lps: List[UInt64]
     # parallel mode
     var start: Int
     var stop: Int
@@ -441,6 +453,19 @@ struct Parser[PAR: Bool](Movable):
             self.name_map[0] = 0
             self.level_map[0] = 0
         self.max_id = UInt64(size) + 1_000_000
+        self.dsum = List[UInt32]()
+        self.dstamp = List[UInt32]()
+        self.dlo = 0
+        self.dhere = 0
+        self.record_deps = String(getenv("LOJOK_REORDER")) != "0"
+        self.lv_buf = List[UInt32](capacity=16)
+        self.fd_all = List[UInt64](capacity=16)
+        self.fd_lps = List[UInt64](capacity=16)
+        comptime if not Self.PAR:
+            if self.record_deps:
+                self.dsum = List[UInt32](capacity=est)
+                for _ in range(st[].count):
+                    self.dsum.append(DEP_MANY)
         self.start = start
         self.stop = stop
         self.failed = False
@@ -517,13 +542,84 @@ struct Parser[PAR: Bool](Movable):
         self.st[].count += 1
         self.st[].set_node(idx, kind, a, b, c)
         self.st[].finish(idx)
+        if self.record_deps:
+            self._dep_node(idx, kind & 0xF, a, b, c)
         return idx
+
+    @always_inline
+    def _dep_mark(mut self, j: UInt32, here: UInt32):
+        if self.dstamp.unsafe_get(Int(j)) != here + 1:
+            self.dstamp.unsafe_set(Int(j), here + 1)
+            self.env.deps.append(j)
+
+    @always_inline
+    def _dep_kid(mut self, c: UInt32, mut acc: UInt32, here: UInt32):
+        if Int(c) >= len(self.dsum):
+            acc = DEP_MANY
+            return
+        var sm = self.dsum.unsafe_get(Int(c))
+        if sm == 0:
+            return
+        acc = sm if (acc == 0 or acc == sm) else DEP_MANY
+        if Int(c) < self.dlo:
+            self._dep_mark(sm & ~DEP_MANY if (sm & DEP_MANY) != 0 else sm - 1, here)
+
+    @always_inline
+    def _dep_name(mut self, n: UInt32, mut acc: UInt32, here: UInt32):
+        var j = self.env.lookup(n)
+        if j == NONE:
+            acc = DEP_MANY
+            self.env.deps.append(n | DEP_NAME)
+            return
+        acc = j + 1 if (acc == 0 or acc == j + 1) else DEP_MANY
+        self._dep_mark(j, here)
+
+    @always_inline
+    def _dep_node(mut self, idx: Int, k: UInt32, a: UInt32, b: UInt32, c: UInt32):
+        """Summarise a new node for the dependency order (sequential only)."""
+        var here = self.dhere
+        var acc: UInt32 = 0
+        if k == E_APP or k == E_LAM or k == E_PI:
+            self._dep_kid(a, acc, here)
+            self._dep_kid(b, acc, here)
+        elif k == E_CONST:
+            self._dep_name(a, acc, here)
+        elif k == E_LET:
+            self._dep_kid(a, acc, here)
+            self._dep_kid(b, acc, here)
+            self._dep_kid(c, acc, here)
+        elif k == E_PROJ:
+            self._dep_kid(a, acc, here)
+            self._dep_name(b, acc, here)
+        self.dsum.append((DEP_MANY | here) if (acc & DEP_MANY) != 0 else acc)
+
+    def _dep_root(mut self, e: UInt32, here: UInt32):
+        if e == NONE or Int(e) >= self.dlo or Int(e) >= len(self.dsum):
+            return
+        var sm = self.dsum.unsafe_get(Int(e))
+        if sm != 0:
+            self._dep_mark(sm & ~DEP_MANY if (sm & DEP_MANY) != 0 else sm - 1, here)
 
     def _add_decl(mut self, var d: Decl) raises:
         comptime if Self.PAR:
             self.env.decls.append(d^)
         else:
+            if not self.record_deps:
+                _ = self.env.add(d^)
+                return
+            var here = UInt32(len(self.env.decls))
+            self.dstamp.append(0)
+            self._dep_root(d.type, here)
+            self._dep_root(d.value, here)
+            if d.kind == D_REC:
+                for r in range(Int(d.list_len)):
+                    var o = 3 * (Int(d.list_off) + r) + 2
+                    if o < len(self.env.rules):
+                        self._dep_root(self.env.rules[o], here)
             _ = self.env.add(d^)
+            self.env.dep_end.append(UInt32(len(self.env.deps)))
+            self.dlo = self.st[].count
+            self.dhere = UInt32(len(self.env.decls))
 
     # ------------------------------------------------------------------
     # record handlers, shared by the fast and slow paths
@@ -608,10 +704,10 @@ struct Parser[PAR: Bool](Movable):
             var e = self._put(id, E_CONST, n, li, 0)
             self.c_fix_const.append(UInt32(e))
             return
-        var lv = List[UInt32](capacity=len(self.ids))
+        self.lv_buf.clear()
         for i in range(len(self.ids)):
-            lv.append(self._level(UInt64(self.ids[i])))
-        var ll = self.st[].level_list(lv)
+            self.lv_buf.append(self._level(UInt64(self.ids[i])))
+        var ll = self.st[].level_list(self.lv_buf)
         _ = self._put(id, E_CONST, n, ll, 0)
 
     @always_inline
@@ -867,10 +963,21 @@ struct Parser[PAR: Bool](Movable):
         d.all_len = UInt32(len(all))
 
     def _fast_decl(mut self, s: Int, end: Int) raises -> Bool:
+        var all = self.fd_all^
+        self.fd_all = List[UInt64]()
+        var lps = self.fd_lps^
+        self.fd_lps = List[UInt64]()
+        var r = self._fast_decl_in(s, end, all, lps)
+        self.fd_all = all^
+        self.fd_lps = lps^
+        return r
+
+    def _fast_decl_in(mut self, s: Int, end: Int, mut all: List[UInt64], mut lps: List[UInt64]) raises -> Bool:
+        """_fast_decl with reused buffers."""
         var p = self.p
         var z = self.size
-        var all = List[UInt64]()
-        var lps = List[UInt64]()
+        all.clear()
+        lps.clear()
         var q = _lit['{"thm":{"all":'](p, s, end, z)
         if q >= 0:
             q = self._fast_ids(q, end, all)
@@ -1615,6 +1722,12 @@ struct Parser[PAR: Bool](Movable):
                 if pos - dropped >= _DROP_BYTES:
                     drop_pages(Int(p) + dropped, pos - dropped)
                     dropped = pos
+        comptime if not Self.PAR:
+            self.dsum = List[UInt32]()
+            self.dstamp = List[UInt32]()
+            self.expr_map = List[UInt32]()
+            self.name_map = List[UInt32]()
+            self.level_map = List[UInt32]()
 
 
 @always_inline

@@ -70,6 +70,11 @@ struct Decl(ImplicitlyCopyable, Movable):
         )
 
 
+comptime DEP_NAME: UInt32 = 1 << 31
+comptime DEP_MANY: UInt32 = 1 << 31
+"""In a node's dependency summary: the node names several declarations."""
+
+
 struct Env(Copyable, Movable):
     var decls: List[Decl]
     var ids: List[UInt32]
@@ -91,6 +96,12 @@ struct Env(Copyable, Movable):
     var missing_at: List[UInt32]
     """For each name id, the first block whose check generated that
     constant while the export lacks it, or NONE."""
+    var deps: List[UInt32]
+    """What the sequential loader saw each declaration use: declaration
+    indices, and name ids with DEP_NAME set for constants not yet declared.
+    Approximate: it serves only to order the checks."""
+    var dep_end: List[UInt32]
+    """For each declaration, the end of its entries in deps."""
 
     def __init__(out self):
         self.decls = List[Decl]()
@@ -102,6 +113,8 @@ struct Env(Copyable, Movable):
         self.verified = List[Bool]()
         self.block_ok_at = List[UInt32]()
         self.missing_at = List[UInt32]()
+        self.deps = List[UInt32]()
+        self.dep_end = List[UInt32]()
 
     def add(mut self, var d: Decl) raises -> UInt32:
         """Append a declaration. Raises if its name is already declared."""

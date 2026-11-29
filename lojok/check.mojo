@@ -24,11 +24,13 @@ from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
 from lojok.expr import expr_eq, show
+from lojok.fast import FastChecker, TPtr
 from lojok.inductive import IndDecl, add_inductive
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
 from lojok.quot import check_quot
-from lojok.store import Store, NONE, E_SORT
+from lojok.env import DEP_NAME
+from lojok.store import Store, NONE, E_SORT, E_APP, E_LAM, E_PI, E_LET, E_PROJ, E_COPY, E_CONST
 from lojok.threads import Pool, CHECKER_STACK_BYTES, nap_us
 
 comptime OK = 0
@@ -39,6 +41,11 @@ comptime PENDING = 4
 comptime ERROR = 5
 comptime NOT_RUN = 6
 comptime CANCELLED = 7
+
+comptime FPtr = Pointer[FastChecker[False], MutUntrackedOrigin]
+comptime FPtrV = Pointer[FastChecker[True], MutUntrackedOrigin]
+comptime FAST_ACCEPTED = 1
+comptime FAST_FELL_BACK = 2
 
 
 struct CheckResult(Movable):
@@ -59,6 +66,8 @@ struct CheckResult(Movable):
     var peak_nodes: Int
     """The most scratch nodes one declaration used, and which one."""
     var peak_decl: String
+    var fast_accepts: Int
+    var fast_fallbacks: Int
 
     def __init__(out self):
         self.verdict = 0
@@ -76,6 +85,8 @@ struct CheckResult(Movable):
         self.nat_big_ops = 0
         self.peak_nodes = 0
         self.peak_decl = String()
+        self.fast_accepts = 0
+        self.fast_fallbacks = 0
 
 
 def _check_decl(mut tc: TypeChecker, d: Decl) raises:
@@ -229,9 +240,43 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
         env[].decls[j].is_reflexive = g.is_reflexive
     env[].block_ok[Int(block)] = True
     env[].block_ok_at[Int(block)] = tc.cur
+    if len(tc.deferred_recs) > 0:
+        var deferred = tc.deferred_recs.copy()
+        tc.end_block()
+        for j in deferred:
+            _check_rec_type(tc, Int(j))
     if missing.byte_length() > 0:
         tc.unsupported("the export lacks the generated constant '" + missing + "'")
     return OK
+
+
+def _check_rec_type(mut tc: TypeChecker, j: Int) raises:
+    """check_recursors' type check of a published recursor j: its type is
+    the generated one (_same_generated), and now names only published
+    constants. The fast engine checks it as the type of an axiom; when it
+    does not accept, the reference engine checks it."""
+    var e = tc.env[].decls[j]
+    if not tc.env[].verified[j]:
+        raise Error("internal: a deferred recursor was not verified")
+    var lps = tc.decl_lparams(e)
+    var ax = e
+    ax.kind = D_AXIOM
+    ax.value = NONE
+    tc.begin(UInt32(j), lps)
+    var accepted = False
+    try:
+        if tc.verify:
+            FPtrV(unsafe_from_address=tc.fast)[].check_decl(ax)
+        else:
+            FPtr(unsafe_from_address=tc.fast)[].check_decl(ax)
+        accepted = True
+    except err:
+        if String(err).startswith("cancel:"):
+            raise err^
+    if accepted and tc.engine == 1:
+        return
+    tc.begin(UInt32(j), lps)
+    _ = tc.check(e.type)
 
 
 def _block_end(env: EPtr, b0: Int) -> Int:
@@ -264,6 +309,7 @@ struct Outcome(Copyable, Movable):
     var nat_ops: Int
     var nat_big_ops: Int
     var forward_refs: Int
+    var fast: Int
 
     def __init__(out self, status: Int = NOT_RUN):
         self.status = status
@@ -278,6 +324,52 @@ struct Outcome(Copyable, Movable):
         self.nat_ops = 0
         self.nat_big_ops = 0
         self.forward_refs = 0
+        self.fast = 0
+
+
+def _check_decl_fast(mut tc: TypeChecker, d: Decl, i: Int) raises -> Int:
+    """Check d with the fast engine and fall back to the reference engine
+    when it does not accept. With engine 2 both run, and a fast accept that
+    the reference does not share is an internal error."""
+    var s = tc.s
+    var mark = s[].mark()
+    var fw0 = tc.forward_refs
+    var nat0 = tc.nat_ops
+    var big0 = tc.nat_big_ops
+    var accepted = False
+    var why = String()
+    try:
+        if tc.verify:
+            FPtrV(unsafe_from_address=tc.fast)[].check_decl(d)
+        else:
+            FPtr(unsafe_from_address=tc.fast)[].check_decl(d)
+        accepted = True
+    except e:
+        why = String(e)
+        if why.startswith("cancel:"):
+            raise e^
+    if accepted and tc.engine == 1:
+        return FAST_ACCEPTED
+    if tc.fast_log and not accepted:
+        print("fast fallback", s[].name_to_string(d.name), why)
+    s[].reset(mark)
+    tc.forward_refs = fw0
+    tc.nat_ops = nat0
+    tc.nat_big_ops = big0
+    tc.begin_decl(UInt32(i), d)
+    if accepted:
+        try:
+            _check_decl(tc, d)
+        except e:
+            var m = String(e)
+            if m.startswith("cancel:"):
+                raise e^
+            raise Error("internal: the fast engine accepted what the reference does not: " + m)
+        if tc.unknown:
+            raise Error("internal: the fast engine accepted what the reference leaves unknown: " + tc.reason)
+        return FAST_ACCEPTED
+    _check_decl(tc, d)
+    return FAST_FELL_BACK
 
 
 def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Bool) raises -> Outcome:
@@ -295,7 +387,8 @@ def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Boo
     var fw0 = tc.forward_refs
     var status = OK
     var err = String()
-    tc.begin(UInt32(i), tc.decl_lparams(d))
+    var fast = 0
+    tc.begin_decl(UInt32(i), d)
     try:
         if is_block:
             status = _check_block(tc, i, next)
@@ -303,6 +396,8 @@ def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Boo
             if d.name != tc.n_quot or d.quot_kind != QUOT_TYPE:
                 tc.unsupported("a quotient declaration with an unexpected name or kind")
             check_quot(tc)
+        elif tc.fast != 0:
+            fast = _check_decl_fast(tc, d, i)
         else:
             _check_decl(tc, d)
     except e:
@@ -324,6 +419,7 @@ def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Boo
             status = UNKNOWN
             tc.reason = "failure depends on unverified inductive metadata"
     var o = Outcome(status)
+    o.fast = fast
     o.err = err^
     o.reason = tc.reason
     o.unverified_fail = tc.read_unverified and not tc.unknown
@@ -338,7 +434,8 @@ def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Boo
             env[].rules.resize(rules_len, 0)
     s[].reset(mark)
     o.hits = tc.hits
-    o.mismatches = tc.mismatches
+    o.mismatches = tc.mismatches + s[].level_mismatches
+    s[].level_mismatches = 0
     o.verified = tc.verified
     o.abandoned = tc.abandoned
     tc.hits = 0
@@ -382,8 +479,13 @@ struct _Selection:
                 raise Error("LOJOK_SHARD must be K/N with 0 <= K < N")
 
     def select(self, tc: TypeChecker, i: Int, d: Decl, is_block: Bool) -> Int:
-        if self.only.byte_length() > 0 and d.kind != D_QUOT and tc.s[].name_to_string(d.name) != self.only:
-            return SEL_SILENT
+        if self.only.byte_length() > 0 and d.kind != D_QUOT:
+            var nm = tc.s[].name_to_string(d.name)
+            if self.only.endswith("*"):
+                if not nm.startswith(self.only[byte = 0 : self.only.byte_length() - 1]):
+                    return SEL_SILENT
+            elif nm != self.only:
+                return SEL_SILENT
         if _is_quot_part(tc, d):
             # LeanChecker removes these names from replay; the quotient
             # post-check compares them when `Quot` is checked
@@ -429,6 +531,10 @@ def _absorb(
     res.cache_verified += o.verified
     res.cache_abandoned += o.abandoned
     res.forward_refs += o.forward_refs
+    if o.fast == FAST_ACCEPTED:
+        res.fast_accepts += 1
+    elif o.fast == FAST_FELL_BACK:
+        res.fast_fallbacks += 1
     if o.status == FAILED:
         res.verdict = 1
         res.message = "'" + s[].name_to_string(d.name) + "': " + o.err.removeprefix("kernel: ")
@@ -569,14 +675,52 @@ def check_env(
     var sel = _Selection(only)
     var failures = 0
     var tc = TypeChecker(s, env, verify)
+    s[].verify_levels = verify
     tc.verify_every = verify_every
     tc.shallow = vmode == 1
     tc.fresh = vmode == 2
     tc.verify_budget = verify_budget
     tc.slow_tick = verify_budget > 0
+    var eng = String(getenv("LOJOK_ENGINE"))
+    tc.engine = 0 if eng == "ref" else (2 if eng == "both" else 1)
+    tc.fast_log = getenv("LOJOK_FAST_LOG").byte_length() > 0
+    s[].track_masks = False
     if threads > 1 and not trace and only.byte_length() == 0:
-        return _check_parallel(s, env, tc, sel, threads, keep_going)
+        if tc.verify:
+            var rv = _check_parallel[True](s, env, tc, sel, threads, keep_going)
+            return rv^
+        var r = _check_parallel[False](s, env, tc, sel, threads, keep_going)
+        return r^
+    if tc.verify:
+        return _check_seq[True](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
+    return _check_seq[False](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
+
+
+def _check_seq[V: Bool](
+    s: SPtr, env: EPtr, mut tc: TypeChecker, mut sel: _Selection, trace: Bool, keep_going: Bool,
+    var res: CheckResult, var block_status: List[UInt8], var quot_status: Int, var failures: Int,
+    only_given: Bool,
+) raises -> CheckResult:
+    """The sequential loop of check_env, with the fast engine's cache
+    verification compiled in only when V."""
+    var n = len(env[].decls)
+    var fc = FastChecker[V](TPtr(unsafe_from_address=Int(Pointer(to=tc))))
+    if tc.engine != 0:
+        tc.fast = Int(Pointer(to=fc))
     var i = 0
+    if String(getenv("LOJOK_REORDER")) != "0" and sel.only.byte_length() == 0 and not sel.blocks_only and sel.shard_n == 1:
+        var order = _dep_order(s, env, tc)
+        env[].deps = List[UInt32]()
+        env[].dep_end = List[UInt32]()
+        if len(order) > 0:
+            if _check_ordered(s, env, tc, sel, trace, keep_going, res, block_status, quot_status, failures, order):
+                if tc.fast_log:
+                    fc.report()
+                _ = fc.accepts
+                return res^
+            i = n
+    env[].deps = List[UInt32]()
+    env[].dep_end = List[UInt32]()
     while i < n:
         var d = env[].decls[i]
         var next = i + 1
@@ -596,10 +740,308 @@ def check_env(
         var o = _check_item(tc, i, next, d, False)
         _record(tc, d, o.status, block_status, quot_status)
         if _absorb(res, o, s, d, i, next, keep_going, failures):
+            _ = fc.accepts
             return res^
         i = next
-    return _finish(res^, s, env, tc, block_status, quot_status, only.byte_length() == 0, keep_going, failures)
+    if tc.fast_log:
+        fc.report()
+    _ = fc.accepts
+    return _finish(res^, s, env, tc, block_status, quot_status, only_given, keep_going, failures)
 
+
+comptime _MANY: UInt32 = 1 << 31
+
+
+comptime _U32Ptr = Pointer[UInt32, MutUntrackedOrigin]
+
+
+@always_inline
+def _dep_mark(dv: Int, u: Int, stp: _U32Ptr, mut deps: List[UInt32]) -> Bool:
+    if dv > u:
+        return False
+    if dv != u and stp[dv] != UInt32(u):
+        stp[dv] = UInt32(u)
+        deps.append(UInt32(dv))
+    return True
+
+
+@always_inline
+def _dep_kid(c: UInt32, e: Int, lo: Int, u: Int, sp: _U32Ptr, up: _U32Ptr, stp: _U32Ptr, mut deps: List[UInt32], mut acc: UInt32) -> Bool:
+    """Join child c's summary into acc and record what an older child
+    reaches. False when that is a later item."""
+    if Int(c) >= e:
+        acc = _MANY
+        return True
+    var sm = sp[Int(c)]
+    if sm == 0:
+        return True
+    acc = sm if (acc == 0 or acc == sm) else _MANY
+    if Int(c) >= lo:
+        return True
+    return _dep_mark(Int(up[Int(sm & ~_MANY if (sm & _MANY) != 0 else sm - 1)]), u, stp, deps)
+
+
+@always_inline
+def _dep_name(name: UInt32, u: Int, bnp: _U32Ptr, nb: Int, up: _U32Ptr, stp: _U32Ptr, mut deps: List[UInt32], mut acc: UInt32) -> Bool:
+    var j = bnp[Int(name)] if Int(name) < nb else NONE
+    if j == NONE:
+        acc = _MANY
+        return True
+    acc = j + 1 if (acc == 0 or acc == j + 1) else _MANY
+    return _dep_mark(Int(up[Int(j)]), u, stp, deps)
+
+
+def _dep_order(s: SPtr, env: EPtr, tc: TypeChecker) raises -> List[Int]:
+    """The start of every item (declaration, block or the quotient) in
+    dependency order: each item soon after the last item it uses, as
+    nano-lean orders them. Empty when some item uses a later one.
+
+    One pass over the loaded nodes, which come after their children, gives
+    each node a summary of the constants under it: none, the one
+    declaration j as j + 1, or _MANY | r for the declaration r whose lines
+    built it, which uses all of them. An item depends on the declarations
+    its own nodes name and on the summaries of the older nodes it reaches.
+    Everything up to the constants the kernel knows by name keeps its place."""
+    var n = len(env[].decls)
+    var starts = List[Int]()
+    var unit_of = List[UInt32](length=n, fill=0)
+    var i = 0
+    while i < n:
+        var d = env[].decls[i]
+        var nx = i + 1
+        if d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC:
+            nx = _block_end(env, i)
+        for j in range(i, nx):
+            unit_of[j] = UInt32(len(starts))
+        starts.append(i)
+        i = nx
+    var m = len(starts)
+    var pin = 0
+    var known = List[UInt32]()
+    for nm in [tc.n_bool_true, tc.n_bool_false, tc.n_eager, tc.n_nat_zero, tc.n_nat_succ, tc.n_string_of_list,
+               tc.n_nat, tc.n_string, tc.n_char, tc.n_char_of_nat, tc.n_list_cons, tc.n_list_nil, tc.n_quot, tc.n_eq]:
+        known.append(nm)
+    for nm in tc.nat_bin_ops:
+        known.append(nm)
+    for nm in known:
+        var j = env[].lookup(nm)
+        if j != NONE:
+            pin = max(pin, Int(unit_of[Int(j)]) + 1)
+
+    var deps = List[UInt32]()
+    var dstart = List[Int](length=m + 1, fill=0)
+    var stamp = List[UInt32](length=m, fill=NONE)
+    if len(env[].dep_end) == n:
+        var q0 = 0
+        for u in range(m):
+            dstart[u] = len(deps)
+            var last = starts[u + 1] if u + 1 < m else n
+            for k in range(starts[u], last):
+                var q1 = Int(env[].dep_end[k])
+                for q in range(q0, q1):
+                    var x = env[].deps[q]
+                    var j = x
+                    if (x & DEP_NAME) != 0:
+                        j = env[].lookup(x & ~DEP_NAME)
+                        if j == NONE:
+                            continue
+                    var dv = Int(unit_of[Int(j)])
+                    if dv > u:
+                        return List[Int]()
+                    if dv != u and stamp[dv] != UInt32(u):
+                        stamp[dv] = UInt32(u)
+                        deps.append(UInt32(dv))
+                q0 = q1
+        dstart[m] = len(deps)
+        return _topo_order(starts, deps, dstart, pin)
+    var cnt = s[].count
+    var bound = List[Int](length=n + 1, fill=-1)
+    var hi = -1
+    for k in range(n):
+        var d = env[].decls[k]
+        if d.type != NONE and Int(d.type) < cnt:
+            hi = max(hi, Int(d.type))
+        if d.value != NONE and Int(d.value) < cnt:
+            hi = max(hi, Int(d.value))
+        if d.kind == D_REC:
+            for r in range(Int(d.list_len)):
+                var rhs = env[].rules[3 * (Int(d.list_off) + r) + 2]
+                if Int(rhs) < cnt:
+                    hi = max(hi, Int(rhs))
+        bound[k + 1] = hi
+    # bound[k + 1] is the last node of declaration k's lines; its nodes are
+    # those after bound[k]
+
+    var sum = List[UInt32](length=cnt, fill=0)
+    var nb = len(env[].by_name)
+    var bnp = _U32Ptr(unsafe_from_address=Int(env[].by_name.unsafe_ptr()))
+    var np = s[].nodes
+    var sp = _U32Ptr(unsafe_from_address=Int(sum.unsafe_ptr()))
+    var up = _U32Ptr(unsafe_from_address=Int(unit_of.unsafe_ptr()))
+    var stp = _U32Ptr(unsafe_from_address=Int(stamp.unsafe_ptr()))
+    var cur_u = 0
+    var r = -1
+    var lo = 0
+    var next_bound = bound[0] if n > 0 else -1
+    var e = 0
+    while e < cnt:
+        if next_bound < e:
+            if r >= n - 1:
+                break
+            r += 1
+            next_bound = bound[r + 1]
+            var u = Int(up[r])
+            while cur_u < u:
+                cur_u += 1
+                dstart[cur_u] = len(deps)
+            lo = bound[r] + 1
+            var d = env[].decls[r]
+            var nroots = 2 + (Int(d.list_len) if d.kind == D_REC else 0)
+            for q in range(nroots):
+                var c: UInt32
+                if q == 0:
+                    c = d.type
+                elif q == 1:
+                    c = d.value
+                else:
+                    c = env[].rules[3 * (Int(d.list_off) + q - 2) + 2]
+                if c != NONE and Int(c) < lo:
+                    var sm = sp[Int(c)]
+                    if sm != 0:
+                        var dv = Int(up[Int(sm & ~_MANY if (sm & _MANY) != 0 else sm - 1)])
+                        if dv > u:
+                            return List[Int]()
+                        if dv != u and stp[dv] != UInt32(u):
+                            stp[dv] = UInt32(u)
+                            deps.append(UInt32(dv))
+            continue
+        var nd = np[unsafe_offset=e]
+        var k = nd.info & 0xF
+        var acc: UInt32 = 0
+        var ok = True
+        if k == E_APP or k == E_LAM or k == E_PI:
+            ok = _dep_kid(nd.a, e, lo, cur_u, sp, up, stp, deps, acc) and _dep_kid(nd.b, e, lo, cur_u, sp, up, stp, deps, acc)
+        elif k == E_CONST:
+            ok = _dep_name(nd.a, cur_u, bnp, nb, up, stp, deps, acc)
+        elif k == E_LET:
+            ok = (
+                _dep_kid(nd.a, e, lo, cur_u, sp, up, stp, deps, acc)
+                and _dep_kid(nd.b, e, lo, cur_u, sp, up, stp, deps, acc)
+                and _dep_kid(nd.c, e, lo, cur_u, sp, up, stp, deps, acc)
+            )
+        elif k == E_PROJ:
+            ok = _dep_kid(nd.a, e, lo, cur_u, sp, up, stp, deps, acc) and _dep_name(nd.b, cur_u, bnp, nb, up, stp, deps, acc)
+        elif k == E_COPY:
+            ok = _dep_kid(nd.a, e, lo, cur_u, sp, up, stp, deps, acc)
+        if not ok:
+            return List[Int]()
+        sp[e] = (_MANY | UInt32(r)) if (acc & _MANY) != 0 else acc
+        e += 1
+    while cur_u < m:
+        cur_u += 1
+        dstart[cur_u] = len(deps)
+    _ = len(sum)
+    _ = len(stamp)
+    _ = len(unit_of)
+    _ = len(env[].by_name)
+
+    return _topo_order(starts, deps, dstart, pin)
+
+
+def _topo_order(starts: List[Int], deps: List[UInt32], dstart: List[Int], pin: Int) raises -> List[Int]:
+    """Items [0, pin) in file order, then the rest so that each comes right
+    after the last item it depends on: a depth-first topological order."""
+    var m = len(starts)
+    var indeg = List[UInt32](length=m, fill=0)
+    var ustart = List[Int](length=m + 1, fill=0)
+    for u in range(pin, m):
+        for q in range(dstart[u], dstart[u + 1]):
+            var dv = Int(deps[q])
+            if dv >= pin:
+                indeg[u] += 1
+                ustart[dv + 1] += 1
+    for u in range(m):
+        ustart[u + 1] += ustart[u]
+    var fill = ustart.copy()
+    var users = List[UInt32](length=ustart[m], fill=0)
+    for u in range(pin, m):
+        for q in range(dstart[u], dstart[u + 1]):
+            var dv = Int(deps[q])
+            if dv >= pin:
+                users[fill[dv]] = UInt32(u)
+                fill[dv] += 1
+    var order = List[Int](capacity=m)
+    for u in range(pin):
+        order.append(starts[u])
+    var ready = List[UInt32]()
+    var u2 = m - 1
+    while u2 >= pin:
+        if indeg[u2] == 0:
+            ready.append(UInt32(u2))
+        u2 -= 1
+    while len(ready) > 0:
+        var u = Int(ready.pop())
+        order.append(starts[u])
+        var q = ustart[u + 1] - 1
+        while q >= ustart[u]:
+            var w = Int(users[q])
+            indeg[w] -= 1
+            if indeg[w] == 0:
+                ready.append(UInt32(w))
+            q -= 1
+    if len(order) != m:
+        raise Error("internal: dependency cycle")
+    return order^
+
+
+def _check_ordered(
+    s: SPtr, env: EPtr, mut tc: TypeChecker, mut sel: _Selection, trace: Bool, keep_going: Bool,
+    mut res: CheckResult, mut block_status: List[UInt8], mut quot_status: Int, mut failures: Int, order: List[Int],
+) raises -> Bool:
+    """Check the items in the given order and absorb their outcomes in file
+    order, so the verdict is the first failure in file order. An outcome
+    other than OK waits until every item has run; an OK outcome only adds
+    counts. Without keep_going, an item after a failure is not checked.
+    True when checking stops."""
+    var n = len(env[].decls)
+    var held_at = List[Int]()
+    var held_next = List[Int]()
+    var held = List[Outcome]()
+    var stop = n
+    for k in order:
+        if k > stop:
+            continue
+        var d = env[].decls[k]
+        var is_block = d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC
+        var next = _block_end(env, k) if is_block else k + 1
+        var how = sel.select(tc, k, d, is_block)
+        if how == SEL_SILENT:
+            continue
+        if how == SEL_SKIP:
+            res.skipped += 1
+            continue
+        if trace:
+            print("check", k, s[].name_to_string(d.name), "nodes", s[].count)
+        var o = _check_item(tc, k, next, d, False)
+        _record(tc, d, o.status, block_status, quot_status)
+        if o.status == OK:
+            _ = _absorb(res, o, s, d, k, next, keep_going, failures)
+            continue
+        if o.status == FAILED and not keep_going:
+            stop = min(stop, k)
+        held_at.append(k)
+        held_next.append(next)
+        held.append(o^)
+    var keys = List[Int]()
+    for j in range(len(held_at)):
+        keys.append((held_at[j] << 32) | j)
+    sort(keys)
+    for key in keys:
+        var j = key & 0xFFFF_FFFF
+        var k = held_at[j]
+        if _absorb(res, held[j], s, env[].decls[k], k, held_next[j], keep_going, failures):
+            return True
+    return False
 
 def _finish(
     var res: CheckResult, s: SPtr, env: EPtr, tc: TypeChecker, block_status: List[UInt8], quot_status: Int,
@@ -640,11 +1082,13 @@ def _finish(
     return res^
 
 
-def _check_parallel(
+def _check_parallel[V: Bool](
     s: SPtr, env: EPtr, tc: TypeChecker, sel: _Selection, threads: Int, keep_going: Bool,
 ) raises -> CheckResult:
     var res = CheckResult()
     var n = len(env[].decls)
+    env[].deps = List[UInt32]()
+    env[].dep_end = List[UInt32]()
     var failures = 0
     var block_status = List[UInt8](length=Int(env[].num_blocks), fill=UInt8(PENDING))
     var quot_status = PENDING
@@ -682,7 +1126,15 @@ def _check_parallel(
         t.shallow = tc.shallow
         t.fresh = tc.fresh
         t.verify_budget = tc.verify_budget
+        t.engine = tc.engine
+        t.fast_log = tc.fast_log
         tcs.append(t^)
+    var fcs = List[FastChecker[V]](capacity=w)
+    for k in range(w):
+        fcs.append(FastChecker[V](TPtr(unsafe_from_address=Int(tcs.unsafe_ptr()) + k * size_of[TypeChecker]()), w))
+    for k in range(w):
+        if tc.engine != 0:
+            tcs[k].fast = Int(fcs.unsafe_ptr()) + k * size_of[FastChecker[V]]()
     var pstore = Store(fork_of=s[], base=loaded, size=region, copy_names=True)
     var penv = env[].copy()
     var psp = SPtr(unsafe_from_address=Int(Pointer(to=pstore)))
@@ -762,6 +1214,7 @@ def _check_parallel(
         i = next
     var r = _finish(res^, s, pep, mtc, block_status, quot_status, True, keep_going, failures)
     _ = tasks^
+    _ = fcs^
     _ = tcs^
     _ = stores^
     _ = mtc^

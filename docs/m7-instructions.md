@@ -1,0 +1,470 @@
+# M7: instruction count
+
+M7's exit criterion is speed tier 3 for instructions: lojok checks mathlib
+at `-j 1` with fewer user-space instructions than every other arena
+checker. The best is nano-lean v0.4.4, at 377.8 G in the arena. The user decided on 2026-11-27 that wall time
+is reported at `-j 8` but is not a target.
+
+## Where the instructions go
+
+`perf stat -e instructions:u`, one thread. nano-lean v0.4.2 and gruszka
+`edd7d47` were built here with their own PGO scripts. "Load" is
+nano-lean's `--import-only`, gruszka's `susz pack --threads 1`, and
+lojok's `--only Nat.add`, which loads the file and checks the quotient
+and one declaration.
+
+The table below was measured before the fast engine. The reference engine
+alone needed these totals:
+
+| Corpus | lojok load | lojok total | nano-lean load | nano-lean total | gruszka pack | gruszka check |
+|---|---:|---:|---:|---:|---:|---:|
+| init | 2.45 G | 158.4 G | 2.40 G | 23.9 G | 2.01 G | 21.5 G |
+| cslib | 17.5 G | 1,639 G | 17.7 G | not measured | not measured | not measured |
+| mathlib | not measured | 6,778 G | not measured | not measured | not measured | not measured |
+
+The loader is already at nano-lean's cost. The gap is checking.
+
+### Status on 2026-11-28
+
+The arena now runs nano-lean v0.4.4, which needs 377.8 G on mathlib there
+(four threads) and 374.1 G here (373.8 G at `-j 1`). The 391.5 G
+measured earlier was v0.4.2. Mathlib at `-j 1`, fast engine, dependency
+order, all measured here:
+
+| Build | Mathlib | Peak RSS |
+|---|---:|---:|
+| No PGO (`scripts/build.sh`) | 448.4 G | 7.7 GB |
+| CSPGO, LLVM 21, built as the arena builds it | 372.3 G | 7.7 GB |
+| nano-lean v0.4.4, `-j 4` as in the arena | 374.1 G | 5.3 GB |
+
+lojok needs 1.8 G (0.5%) fewer instructions than nano-lean here. nano-lean
+costs about 1% more in the arena than here, so the margin there is thin
+and depends on the runner's CPU, because both are built for the build
+machine's CPU. The arena-style binary was built by `scripts/arena-build.sh`
+inside the arena's `nix develop` shell in Ubuntu 22.04, with a profile from
+`scripts/pgo-train.sh`, and run here through the host's loader.
+
+| Phase | nano-lean v0.4.4 | lojok |
+|---|---:|---:|
+| Load (`--import-only`, `--only Nat.add`), lojok without PGO | 44.0 G | 48.5 G |
+| Total | 373.8 G | 372.3 G |
+
+Verification of the final code:
+
+- `scripts/run_tests.py`: 404 tests, 393 correct, 11 declined, both for
+  the plain build and for the arena-style CSPGO binary (which also
+  accepts mathlib).
+- A planted bug, one wrong normal form stored in the level memo, is
+  accepted by a plain run of init and caught by `--verify-shallow 1`,
+  which exits 3.
+- Mathlib at `-j 1`: `--verify-fresh 1 --verify-budget 10000` and
+  `--verify-shallow 1` each verified about 395 M hits, with no mismatch
+  and none abandoned. `LOJOK_FAST_VERIFY_RULES=1`: no fallback.
+- init, std, cslib, cedar, con-leche, navier-stokes-euler and
+  reachability at `-j 1`, both modes: no mismatch (85 fresh
+  recomputations abandoned on navier-stokes-euler).
+- Every other test: `--verify-caches` found no mismatch, and
+  `LOJOK_ENGINE=both` found no fast accept that the reference rejects.
+  Three perf tests need `--verify-budget 10000` to finish under
+  `--verify-caches`.
+- `scripts/compare_jobs.py` on all 397 test files: every exit code,
+  verdict and dump matches between `-j 1` and `-j 3` or `-j 8`, and the
+  dependency order matches file order. Only the cache-hit count and the
+  scratch peak differ, in 1,380 runs, and they already differed at the
+  start of this round. At `-j N` the main thread checks inductive blocks
+  with a checker that has no fast engine, so constructor and recursor
+  types go straight to the reference engine; at `-j 1` the fast engine
+  checks them first. Proposed, for the user: stop comparing those two
+  lines in `compare_jobs.py`, or attach a fast engine to the block
+  checker. Until then the script reports these 1,380 lines. The two
+  eta-struct corner cases time out at `-j 1`, as they do for leanchecker.
+
+How much the count depends on the CPU the build targets (mathlib, host
+LLVM 23 for lojok, the same training for each target, run on this
+machine, an AMD Zen 5 with AVX-512):
+
+| Target | lojok | nano-lean v0.4.4 (`-j 4`) |
+|---|---:|---:|
+| native (Zen 5) | 372.3 G | 374.1 G |
+| `znver4` | 372.1 G | 439.9 G |
+| `x86-64-v3` (no AVX-512) | 376.2 G | 446.2 G |
+
+lojok's count hardly depends on the target, nano-lean's does. The arena
+reports 377.8 G for nano-lean, close to its native count here, so the
+runner (a Namespace `ubuntu-22.04-amd64-8x16` machine) behaves like this
+one. On such a runner lojok should lead by about 0.5%; that is not
+confirmed in the arena.
+
+The arena-style build over the day: 384.3 G (f90), 376.1 G, 373.9 G,
+372.4 G, 372.3 G (final). PGO roughly doubles a saving made without it.
+
+Mathlib without PGO, by change, since the dependency order became the
+default at `-j 1`:
+
+| Change | Mathlib |
+|---|---:|
+| Start of this round, dependency order at `-j 1` | 500.8 G |
+| Table index from the high bits of a product hash, spine hash, cheaper step counting, support masks computed while loading, constructor types in blocks checked by the fast engine | 478.3 G |
+| Cache slots in zeroed anonymous memory | 478.3 G |
+| Level normal forms memoised per level id | 464.6 G |
+| Level-list instantiation reuses one buffer | 461.8 G |
+| Level lists compared and checked in place | 459.0 G |
+| Universe-parameter keys without a heap list | 456.6 G |
+| Sessions end at 7/8 of the value limit; spine items up to 2^25 | 453.2 G |
+| Closure table pre-sized | 453.1 G |
+| Universe substitutions stored as offsets into existing pools | 452.5 G |
+| Parameter list and constant table reused for each declaration | 451.6 G |
+| Loader buffers reused; `prop_dom` without a copy | 450.0 G |
+| Environment-cell table with 16-byte slots | 449.9 G |
+| Sessions end at 31/32 of the value limit; thunk table pre-sized | 448.6 G |
+| Projected eval cache twice as large | 448.4 G |
+
+Sessions used to end only after the value count passed 2^24, which is
+exactly where the value table reaches half load and doubles. Raising the
+spine limit made sessions end on the value count, so the value table
+doubled to 2^26 slots (0.8 GB more) and peak RSS reached 9.5 GB. Ending
+the session just below the doubling point keeps every table at its
+initial size.
+
+A callgrind profile of mathlib (`--target-cpu x86-64-v3` build) showed
+the allocator at about 23 G before the level changes: 57 M
+allocations at about 400 instructions each, most of them short lists in
+level code. After the allocation changes in the table it is about 3 G. The level memo is sound because levels are hash-consed,
+immutable and never freed, so a level id always names the same level.
+Under every `--verify-*` mode each memo hit is recomputed without the
+memo and a difference counts as a cache mismatch.
+
+The earlier status, before reordering and before these changes:
+
+| Corpus | lojok load | lojok total | nano-lean load | nano-lean total |
+|---|---:|---:|---:|---:|
+| init | 2.63 G | 21.8 G (PGO) | 2.40 G | 23.9 G |
+| mathlib | 44.6 G | 478.5 G (PGO) | 43.8 G | 391.5 G (v0.4.2) |
+
+Every mathlib declaration is accepted by the fast engine, with no
+fallback to the reference engine.
+
+Mathlib totals by build before reordering, all at `-j 1` with
+`perf stat -e instructions:u`:
+
+| Change | Mathlib |
+|---|---:|
+| First fast engine with sessions | 1,534 G |
+| Probes, `met_past`, projected caches | 866 G |
+| Jump pointers, Prop-argument skipping, zeta for redexes | 720 G |
+| Exact support masks for wide expressions | 695 G |
+| Split of cache hits from misses | 651 G |
+| Structures of two projections compared with `def_eq` | 643 G |
+| Level substitutions keyed by parameter names | 594 G |
+| Sessions of 2^23 values | 580 G |
+| Derived rules off by default | 587 G |
+| Sessions of 2^24 values, caches twice as large for one worker | 568 G |
+| Profile-guided build, trained on init and std | 478.5 G |
+
+At `-j 8`, mathlib took 46 s of wall time and 696.9 G instructions summed
+over threads, with a peak RSS of 10.3 GB (without PGO). On 2026-11-28,
+with the final code, it takes 38.7 s, 597.0 G and 9.9 GB (without PGO).
+Each worker gets a share of the session budget, 2^21 values for 8
+workers, and caches of the default size.
+
+### Profile-guided build
+
+Mojo has no PGO flag, so `scripts/pgo.sh` takes Mojo's unoptimised LLVM IR
+(`mojo build --emit llvm`) and optimises it with LLVM's `opt` and `llc`,
+using the profile in `pgo/lojok.profdata`. Without a profile, that path
+gives the same count as `mojo build` (25.96 G against 25.93 G on init), so
+the gain is the profile's.
+
+| Build | init | mathlib |
+|---|---:|---:|
+| `mojo build` | 25.93 G | 568.1 G |
+| PGO, trained on init (LLVM 23) | 21.78 G | 480.6 G |
+| PGO, trained on init and std (LLVM 23) | 21.68 G | 478.5 G |
+| PGO, trained on init (LLVM 21, the arena's shell) | 22.12 G | not measured |
+
+Training now has two stages (`scripts/pgo.sh train`): an ordinary
+profile, then a context-sensitive one taken after inlining (CSPGO).
+`scripts/pgo.sh build` adds the context-sensitive pass when the profile
+holds such data. On the same source, CSPGO took mathlib from 403.6 G to
+402.1 G with LLVM 23. Training on mathlib itself instead of init and std
+saved another 0.8 G; the committed profile is trained on init and std.
+
+The arena's `nix develop` shell has LLVM 21's `opt`, `llc` and
+`llvm-profdata` but not clang's profile runtime. So the profile is trained
+offline (`scripts/pgo-train.sh`, in Docker, with the arena's LLVM and
+nixpkgs' clang 21) and committed; the arena build only optimises with it
+(`scripts/arena-build.sh` calls `scripts/pgo.sh build` and keeps the plain
+build if that fails). LLVM 21 cannot read two things in the IR of Mojo's
+newer LLVM: the `nocreateundeforpoison` attribute and the one-operand
+lifetime intrinsics. `scripts/pgo.sh` drops the attribute, which is an
+optimisation hint, and gives the intrinsics LLVM 21's "unknown size"
+operand. The profile only fits IR from the same source and Mojo nightly;
+`scripts/pgo.sh build` reports how many functions changed since it was
+trained.
+
+nano-lean and gruszka are also built with PGO in the arena. A plain
+`cargo build --release` of nano-lean needs 30.4 G on init where its PGO
+build needs 25.4 G (without reordering).
+
+### What nano-lean has that lojok lacks
+
+nano-lean was measured here with its features turned off one at a time:
+
+| nano-lean variant | Mathlib |
+|---|---:|
+| Default (derived rules, reordering) | 391.5 G |
+| No reordering | 430.1 G |
+| No derived rules | 474.4 G |
+| Neither | 521.3 G |
+| No reordering, no PGO (`cargo build --release`) | 514.1 G |
+
+- **Reordering** moves each declaration next to the declarations it uses,
+  so session caches stay warm. It is worth 39 G to nano-lean. In lojok,
+  nano-lean's own order (fed in by name) took mathlib from 568.1 G to
+  530.8 G, and lojok's own dependency order (below) to 532.9 G. It breaks
+  the rule that facts flow only forward in file order. The user ruled on
+  2026-11-27 that speed matters more, so it is now the default at `-j 1`.
+- **Derived rules** are worth 91 G to nano-lean without reordering but
+  only 7 G to lojok (561.1 G against 568.1 G). Both fire about as often:
+  2.84 M fires in nano-lean, 3.77 M in lojok. A fire saves nano-lean
+  about 32 K instructions and lojok about 2 K, because lojok's per-value
+  whnf memo and larger caches already avoid most of the unfolding that a
+  rule skips. nano-lean's sessions are 64 MiB and lojok's 2^24 values.
+  On init, lojok without rules (25.9 G) already matches nano-lean with
+  rules (25.4 G, no reordering). `LOJOK_FAST_VERIFY_RULES=1` checked all
+  3,463,270 fires on mathlib against plain unfolding with no mismatch.
+- **Inductive blocks** cost nano-lean about 3 G in all and lojok about
+  25 G. lojok checks blocks with the reference engine; most of it is
+  substitution in `infer` for `check_constructors` and `check_recursors`
+  (the v4.36.0 kernel's defensive recursor check). Keeping caches across
+  the constructors of one recursor saved only 0.2 G.
+- **The rest** is cost per declaration. Counted per declaration (both
+  builds without PGO, both in file order), lojok's checking takes 497.4 G
+  and nano-lean's 465.6 G, blocks included. lojok is worse on
+  declarations that cost nano-lean 1 M to 10 M instructions (+13.5 G over
+  86 K declarations), and better or worse by a few per cent elsewhere.
+  Summed, lojok is 68.5 G worse where it is worse and 33.9 G better where
+  it is better. Table growth inside one declaration accounts for 1.5 G of
+  outliers such as `Std.WP.WP.noConfusionType` (330 M in a full run,
+  0.55 M cold).
+
+### Reordering in lojok
+
+At `-j 1` lojok checks the items (declarations, blocks, the quotient)
+in a dependency order (`LOJOK_REORDER=0` restores file order) and then absorbs their outcomes in file order, so
+the verdict and message are those of the first failure in file order.
+Without `LOJOK_KEEP_GOING`, no item after a failure is checked.
+
+The order is nano-lean's: everything up to the last constant that the
+kernel knows by name keeps its place, and every other item comes right
+after the last item it uses (a depth-first topological order). Its
+dependencies come from the sequential loader. Every new node gets a
+summary of the declarations under it, as in nano-lean's importer: none,
+one declaration, or "many", which stands for the declaration whose lines
+made the node. A declaration depends on the declarations that its own
+nodes name and on what the summaries of the older nodes it uses stand for.
+The order is approximate but deterministic, and it does not depend on the
+thread count. If an item would depend on a later one, lojok keeps file
+order. The parallel loader records no dependencies, so lojok then
+computes them in one pass over the loaded nodes.
+
+| Mathlib, no PGO | Instructions | Peak RSS |
+|---|---:|---:|
+| File order | 568.1 G | 7.83 GB |
+| Order computed after loading but not used | 575.8 G | 7.83 GB |
+| Dependency order, computed after loading | 532.9 G | 7.96 GB |
+
+Callgrind on one sixty-fourth of mathlib (`LOJOK_SHARD=0/64`, every
+inductive block, 166.5 G) puts about 70% of the checking in substitution:
+
+| Self cost | Share of the run |
+|---|---:|
+| `instantiate` (`_inst`) | 22% |
+| `add_node` (hash-consing the new terms) | 11% |
+| `Memo.put` (substitution memo) | 6% |
+| `instantiate_lparams` | 6% |
+| allocator and TLS | 5% |
+| `expr_eq`, `abstract` | 3% |
+
+Its callers are inference (`instantiate1` on binder bodies, 14%), beta
+reduction in `whnf_core` (13%), `instantiate_rev_n` (6%), and definition
+unfolding through `instantiate_lparams` (14% inclusive, 16.7 K
+instructions a call).
+
+## Approach
+
+Tuning substitution does not close a gap of 7 to 17 times: pestka, the
+best substitution kernel, needs 1,461 G. lojok gets a second engine that
+works on values, as nano-lean and gruszka do (normalisation by
+evaluation), and keeps the reference engine.
+
+**The failure rule.** The fast engine may only accept. When it fails a
+declaration, declines, hits a limit or meets something it does not
+support, the reference engine checks that declaration from scratch and
+its result counts. Every reject therefore still comes from the reference
+engine, and parity is at risk only where the fast engine accepts and
+v4.36.0 does not. That happens only where v4.36.0's algorithm is
+incomplete, which is what the `either` corner cases test, or where
+v4.36.0 does not terminate. The fast engine must still be sound on its
+own: a fast accept of an ill-typed declaration is a false accept.
+
+**Parity rules for the fast engine.**
+- Follow v4.36.0's conversion order: quick check, `Bool.true`, cheap
+  `whnf_core` and quick check, proof irrelevance, lazy delta with the
+  official hint order, same head, full `whnf_core`, then congruence,
+  function eta, struct eta, String expansion and unit-like eta.
+- Use v4.36.0's eta rules exactly. Never close equalities transitively.
+- Always reduce a recursor's major premise; no struct eta on a Prop major.
+- Fold Nat operations only on closed values, with the official set and guards.
+- Shortcuts may only change how fast a "true" is found, never turn a
+  v4.36.0 "false" into "true". Skipping an argument that the body never
+  reads is such a shortcut only if v4.36.0 would reach "true" by
+  unfolding; each one gets a corner-case argument before it lands.
+
+**Harness first.** `--engine ref|fast|both`. In `both` mode every
+declaration is checked by both engines and a fast accept where the
+reference rejects counts as a mismatch, which exits 3. The harness must
+catch a planted bug before the engine is trusted. Every fast-engine cache
+gets a verify mode, as every reference cache has.
+
+## Stages
+
+Each stage records instructions on init, cslib and mathlib, before and after.
+
+| Stage | Content | Mathlib target |
+|---|---|---:|
+| 0 | Engine switch, failure rule, `both` mode, planted-bug test | 6,778 G |
+| 1 | Values, closures, environments, eval, whnf, conversion and inference for definitions and theorems; blocks stay on the reference engine | 1,500 G |
+| 2 | Trimmed environments, eval and infer memos keyed by environment, conversion locals shared across sibling scopes, pair caches | 700 G |
+| 3 | Sessions that keep values across declarations, forward-only; argument relevance; profile-guided work | 395 G |
+
+## Techniques and why they are sound
+
+The fast engine only accepts, so each shortcut must never make an unequal
+pair equal or an ill-typed term well-typed. A shortcut may find "true"
+sooner, or miss a "true" and leave it to unfolding or to the fallback.
+
+- **Probes.** Two applications of the same definition compare their
+  arguments within a step budget. Equal arguments make the applications
+  equal by congruence. Running out of budget means "unknown": both sides
+  unfold. Exhaustion is remembered in `failtab`, so the pair is not
+  probed again.
+- **`met_past`.** Lazy delta keeps up to four forms that one side unfolded
+  through. When the other side reaches one of those heads with equal
+  arguments, both sides are equal, because the earlier form reduces to the
+  current side.
+- **Projected caches** (`evp`, `infp`). A result computed under one
+  environment is reused under another that agrees on every slot the
+  expression reads. Evaluation and inference read no other slot.
+- **Argument skipping** (`cmp_mask`). An argument the body never reads
+  cannot change the unfolding. A proof argument whose proposition depends
+  only on compared or skipped arguments has a type that is equal on both
+  sides, so the two proofs are equal by proof irrelevance.
+- **Redexes in inference.** `(fun x => b) a` is checked once under a local
+  and the value of `a` is substituted into the type of `b`. That is the
+  type the reference computes by instantiating the body.
+- **Wide support masks.** Expressions with bound variables of index 31 or
+  more get exact 64-bit masks, so trimming and the projected caches stay
+  exact.
+- **Two projections.** When both sides are the same projection, the
+  structures are compared with `def_eq`. Equal structures have equal
+  projections. Toggle: `LOJOK_X_PROJLD=1` restores lazy delta on the
+  structures.
+- **Level substitutions.** An expression without universe parameters is
+  evaluated and inferred under the empty substitution. Substitutions are
+  keyed by parameter names, exactly for up to four names, and a
+  substitution that maps each parameter to itself is empty. Each of these
+  leaves the instantiation unchanged. Toggle: `LOJOK_X_NOSUBNORM=1`.
+  A first version also dropped the substitution of a foreign expression
+  inside a declaration without parameters. It produced wrong types, and
+  82 mathlib declarations fell back with a type mismatch. That bug is
+  fixed, and a fallback count above zero on mathlib is now treated as a
+  bug.
+- **Sessions.** Values and caches live for a session of up to 31/32 of
+  2^24 values and 2^25 spine items. A cache entry may serve any later-checked
+  declaration: it is a definitional fact about constants that the
+  declaration can already see.
+- **Derived rules** (on by default, `LOJOK_X_RULES=0` turns them off). A definition
+  unfolded 32 times in a session gets a decision tree of constructor
+  guards with reducts at the leaves. Reduction commutes with
+  substitution, so a leaf instantiated at arguments that pass the guards
+  is a reduct of the call. K-like and structure eta reductions on open
+  majors are disabled while deriving, because the slots have no real
+  types. `LOJOK_FAST_VERIFY_RULES=1` compares every fire with plain
+  unfolding: 247,380 fires on init with an earlier build, no mismatch.
+  On 2026-11-28 it ran on mathlib with the final code: a disagreeing
+  fire raises and falls back to the reference engine, and there were no
+  fallbacks. The rules save 7.2 G on mathlib (463.8 G without them, no
+  PGO).
+
+Tried and rejected:
+
+- Cheap projections in `whnf_core` (init rose to 287 G).
+- Larger or unlimited budgets for cheap probes.
+- Exact memo tables, a whnf memo for every value on the reduction path,
+  and per-declaration probe failures: no gain.
+- Sessions of 2^24 values: 23 G less on mathlib, but peak RSS was 7.5 GB.
+- Caches twice as large (`LOJOK_X_CSCALE=1`) with 2^23-value sessions:
+  582.8 G and 6.2 GB, 4.5 G less than the default. Not yet adopted,
+  because it doubles each worker's caches at `-j N`.
+- On 2026-11-28, without gain or worse: reserving the session lists up
+  front, a four-times larger trim cache, rule thresholds of 8, 16 and 64,
+  doubling any cache other than `evp`, pooling the lazy-delta lists,
+  loader line counters in locals (+1.2 G), and freeing the loader's maps
+  before checking (25 MB less peak RSS).
+
+## Decisions
+
+- Wall time is not a target (user, 2026-11-27).
+- The fast engine is the default, provisionally. `LOJOK_ENGINE=ref`
+  selects the reference engine and `LOJOK_ENGINE=both` runs both. In
+  `both` mode the reference engine confirmed every fast accept on all
+  401 tests, mathlib included, and `compare_jobs` found no mismatch
+  between thread counts. On 2026-11-28 `both` mode was rerun on every
+  test except the large corpora.
+- nano-lean's derived rules are on by default. They are worth 1.6% on
+  mathlib.
+- lojok reorders declarations at `-j 1` (user, 2026-11-27: speed
+  matters more than file order). `scripts/compare_jobs.py` runs its
+  `-j 1` reference in file order and requires the dependency-order run
+  to give the same verdict.
+- The fast engine's caches have verify modes: `--verify-caches`,
+  `--verify-sample`, `--verify-shallow` and `--verify-fresh` recompute
+  fast-engine hits (eval, infer and the per-value memos) as well as the
+  reference engine's and the level memo's. The flags select one mode
+  each; the last one given wins, so shallow and fresh are separate runs.
+- Sessions now end at 31/32 of 2^24 values or at 2^25 spine items
+  (`LOJOK_X_VSLACK`, default 32; `LOJOK_X_SPX`, default 1), which keeps
+  every table at its initial size and peak RSS at 7.7 GB.
+- Open, for the user: larger sessions. They save instructions but raise
+  peak RSS above the 8 GB target. Measured on mathlib at `-j 1` without
+  PGO, final code:
+
+  | Setting | Mathlib | Change | Peak RSS |
+  |---|---:|---:|---:|
+  | Default | 448.4 G | | 7.67 GB |
+  | Sessions of 2^25 values (`LOJOK_X_SESSION=25 LOJOK_X_SPX=0`) | 445.1 G | −3.2 G | 10.10 GB |
+
+  Before the session limits above, 2^25-value sessions saved 7.1 G with
+  CSPGO. The runner has 16 GB, so they would fit there.
+- Fixed (an M6 bug): `--dump -j 3 --chunk 300` on
+  `tests/parallel/hang-decl-after-failure.ndjson` crashed with SIGSEGV
+  in about 1 run in 100 on a busy machine. The fault showed up in the
+  Mojo runtime's allocator, called from the second `Store.__init__` in
+  `main`, but the bug was lojok's. When a chunk fails to commit,
+  `load_parallel` stops waiting for the remaining chunks. Mojo destroys
+  `parsers` after its last use, which was then before `pool.join()`,
+  so workers still parsing later chunks wrote into freed parsers and
+  corrupted the allocator's free list. `load_parallel` now keeps
+  `parsers` alive until after the join. A build that aborts the commit
+  at chunk 0 crashed 177 times in 1,500 runs before the fix and 0 times
+  in 3,000 after it. The final build also ran 3,000 times without a
+  crash. The fix does not touch the `-j 1` path: the retrained profile
+  gives the same 372.29 G on mathlib.
+- Open, for the user: two smaller levers. Building with nixpkgs' LLVM 23
+  instead of the arena shell's LLVM 21 saved 0.6 G (375.5 G against
+  376.1 G on an earlier source), at the cost of a download during the
+  arena build; it is not used. Training the profile on mathlib as well as
+  init and std saved 0.8 G on an earlier source, but on the final code
+  it gives 376.6 G, 4.3 G more than init and std alone, so the committed
+  profile is trained on init and std.

@@ -23,6 +23,7 @@ milestones and the definition of parity.
 | [docs/m4-parity.md](docs/m4-parity.md) | Parity on every non-corpus test, the cache-verification modes, the substitution memo |
 | [docs/m5-scale.md](docs/m5-scale.md) | Speed tiers 1 and 2 on every corpus, allocation work, fresh cache verification |
 | [docs/m6-parallel.md](docs/m6-parallel.md) | Parallel checking: the block frontier, cancellation, worker stores, D4 |
+| [docs/m7-instructions.md](docs/m7-instructions.md) | The fast engine, mathlib instruction counts against nano-lean, PGO, open decisions |
 | `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
 
 ## How the arena scores us
@@ -47,7 +48,7 @@ These are not negotiable. A false accept is the worst possible outcome.
 ## Parallelism rules
 
 - The verdict is the first failing declaration in file order. It must not depend on the thread count or on scheduling.
-- Facts may only flow forward in file order. A cache entry made while checking declaration N may only serve declarations after N, or N itself.
+- At `-j 1` lojok checks items in a deterministic dependency order (`LOJOK_REORDER=0` restores file order), and absorbs their outcomes in file order. A cache entry may serve any later-checked item: cached facts are definitional facts about constants the item can already see. Within the parallel checker, facts flow only forward in file order: a cache entry made while checking declaration N may only serve declarations after N, or N itself. The user ruled on 2026-11-27 that speed matters more than file order.
 - The shared environment is immutable once published. Mutable state is per worker.
 - `ulimit -s` only sets the main thread's stack. Worker threads need an explicit stack size.
 - Every parallel feature has a `-j 1` mode, and CI compares verdicts between `-j 1` and `-j N`.
@@ -84,6 +85,9 @@ build/lojok --only NAME FILE        # check one declaration (and the quotient)
 LOJOK_KEEP_GOING=1 build/lojok FILE # report every failing declaration, not just the first
 LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quotient
 LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
+LOJOK_REORDER=0 build/lojok FILE   # check in file order instead of dependency order (-j 1)
+scripts/pgo.sh build [OUT]          # profile-guided build with pgo/lojok.profdata (arena-build.sh does this)
+scripts/pgo-train.sh                # retrain pgo/lojok.profdata with the arena's LLVM, in Docker
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker v4.36.0 (cached)
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`

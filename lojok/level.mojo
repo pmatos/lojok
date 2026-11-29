@@ -171,20 +171,41 @@ def _mk_max_list(s: SPtr, args: List[UInt32]) -> UInt32:
 
 
 def normalize(s: SPtr, l: UInt32) -> UInt32:
+    """Memoised per level id: levels are immutable and never freed. Under
+    cache verification every hit is recomputed without the memo."""
+    var m = s[].l_norm.unsafe_get(Int(l))
+    if m != NONE:
+        if s[].verify_levels and _normalize[False](s, l) != m:
+            s[].level_mismatches += 1
+        return m
+    var r = _normalize[True](s, l)
+    s[].l_norm.unsafe_set(Int(l), r)
+    return r
+
+
+@always_inline
+def _norm_sub[memo: Bool](s: SPtr, l: UInt32) -> UInt32:
+    comptime if memo:
+        return normalize(s, l)
+    else:
+        return _normalize[False](s, l)
+
+
+def _normalize[memo: Bool](s: SPtr, l: UInt32) -> UInt32:
     var p = to_offset(s, l)
     var r = p.base
     var k = lkind(s, r)
     if k == L_ZERO or k == L_PARAM:
         return l
     if k == L_IMAX:
-        var l1 = normalize(s, la(s, r))
-        var l2 = normalize(s, lb(s, r))
+        var l1 = _norm_sub[memo](s, la(s, r))
+        var l2 = _norm_sub[memo](s, lb(s, r))
         return mk_succ_n(s, mk_imax(s, l1, l2), p.k)
-    var todo = List[UInt32]()
-    var args = List[UInt32]()
+    var todo = List[UInt32](capacity=8)
+    var args = List[UInt32](capacity=8)
     _push_max_args(s, r, todo)
     for i in range(len(todo)):
-        _push_max_args(s, normalize(s, todo[i]), args)
+        _push_max_args(s, _norm_sub[memo](s, todo[i]), args)
     # insertion sort: argument lists are short
     for i in range(1, len(args)):
         var x = args[i]
@@ -193,7 +214,7 @@ def normalize(s: SPtr, l: UInt32) -> UInt32:
             args[j] = args[j - 1]
             j -= 1
         args[j] = x
-    var rargs = List[UInt32]()
+    var rargs = List[UInt32](capacity=len(args))
     var i = 0
     if is_explicit(s, args[i]):
         while i + 1 < len(args) and is_explicit(s, args[i + 1]):
@@ -268,6 +289,30 @@ def instantiate(s: SPtr, l: UInt32, ps: List[UInt32], ls: List[UInt32]) -> UInt3
         return l if a == la(s, l) else mk_succ(s, a)
     var a = instantiate(s, la(s, l), ps, ls)
     var b = instantiate(s, lb(s, l), ps, ls)
+    if a == la(s, l) and b == lb(s, l):
+        return l
+    if k == L_MAX:
+        return mk_max(s, a, b)
+    return mk_imax(s, a, b)
+
+
+def instantiate_at(s: SPtr, l: UInt32, ps: List[UInt32], p_off: Int, n: Int, l_off: Int) -> UInt32:
+    """instantiate with the names ps[p_off:p_off + n] and the levels
+    s.ll_items[l_off:l_off + n], read in place."""
+    if not has_param(s, l):
+        return l
+    var k = lkind(s, l)
+    if k == L_PARAM:
+        var nm = la(s, l)
+        for i in range(n):
+            if ps.unsafe_get(p_off + i) == nm:
+                return s[].ll_items.unsafe_get(l_off + i)
+        return l
+    if k == L_SUCC:
+        var a = instantiate_at(s, la(s, l), ps, p_off, n, l_off)
+        return l if a == la(s, l) else mk_succ(s, a)
+    var a = instantiate_at(s, la(s, l), ps, p_off, n, l_off)
+    var b = instantiate_at(s, lb(s, l), ps, p_off, n, l_off)
     if a == la(s, l) and b == lb(s, l):
         return l
     if k == L_MAX:

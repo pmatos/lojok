@@ -125,11 +125,20 @@ def get_app_num_args(s: SPtr, e: UInt32) -> Int:
 def get_app_args(s: SPtr, e: UInt32, mut out: List[UInt32]) -> UInt32:
     """Clear `out`, fill it with the arguments in order, return the head."""
     out.clear()
+    var n = 0
     var x = e
     while kind(s, x) == E_APP:
-        out.append(s[].b(x))
+        n += 1
         x = s[].a(x)
-    out.reverse()
+    if n == 0:
+        return x
+    out.resize(n, 0)
+    x = e
+    var i = n
+    while i > 0:
+        i -= 1
+        out.unsafe_set(i, s[].b(x))
+        x = s[].a(x)
     return x
 
 
@@ -418,10 +427,11 @@ def abstract(s: SPtr, e: UInt32, fvars: List[UInt32], n: Int) raises -> UInt32:
 
 
 def level_list_items(s: SPtr, ll: UInt32, mut out: List[UInt32]):
-    out.clear()
     var o = Int(s[].ll_off.unsafe_get(Int(ll)))
-    for i in range(Int(s[].ll_len.unsafe_get(Int(ll)))):
-        out.append(s[].ll_items.unsafe_get(o + i))
+    var n = Int(s[].ll_len.unsafe_get(Int(ll)))
+    out.resize(n, 0)
+    for i in range(n):
+        out.unsafe_set(i, s[].ll_items.unsafe_get(o + i))
 
 
 def _inst_lp(
