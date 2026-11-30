@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Retrain pgo/lojok.profdata with the arena's own LLVM, which is the one
-# that reads the profile when the arena builds lojok. Runs the working tree,
-# uncommitted changes included, in Ubuntu 22.04 with the arena's nix shell.
+# Retrain pgo/lojok.profdata with the LLVM that reads the profile when the
+# arena builds lojok: nixpkgs' LLVM 23 at the revision in arena-build.sh.
+# Runs the working tree, uncommitted changes included, in Ubuntu 22.04 with
+# the arena's nix shell.
 #   scripts/pgo-train.sh [ARENA_REV] [FILE...]
 # The default training inputs are tests/generated/init.ndjson and std.ndjson.
 # Needs docker. Retrain after changing the source or the Mojo nightly.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 arena_rev="${1:-fdc02de}"
+nixpkgs_rev="$(sed -n 's/^NIXPKGS_REV=//p' "$root/scripts/arena-build.sh")"
 shift || true
 inputs=("$@")
 [[ ${#inputs[@]} -gt 0 ]] || inputs=("$root/tests/generated/init.ndjson" "$root/tests/generated/std.ndjson")
@@ -24,7 +26,7 @@ cat > "$work/inner.sh" <<EOF
 set -euo pipefail
 cp -r /w/src /work && cd /work
 bash scripts/arena-build.sh > /w/out/build.log 2>&1
-PATH=/work/.tools:\$PATH CLANG="\$CL/bin/clang" scripts/pgo.sh train ${args[*]}
+PATH=\$LLVM/bin:/work/.tools:\$PATH CLANG="\$CL/bin/clang" scripts/pgo.sh train ${args[*]}
 cp pgo/lojok.profdata /w/out/lojok.profdata
 EOF
 docker run --rm -v "$work:/w" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash -euc '
@@ -34,7 +36,8 @@ docker run --rm -v "$work:/w" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash -euc
     curl -sSfL https://install.determinate.systems/nix | sh -s -- install linux --init none --no-confirm >/dev/null
   fi
   . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
-  export CL="$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/nixos-26.05#llvmPackages_21.clang")"
+  export CL="$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/'"$nixpkgs_rev"'#llvmPackages_23.clang")"
+  export LLVM="$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/'"$nixpkgs_rev"'#llvmPackages_23.llvm.out")"
   nix develop "github:leanprover/lean-kernel-arena/'"$arena_rev"'" -c bash /w/inner.sh
 '
 mkdir -p "$root/pgo"

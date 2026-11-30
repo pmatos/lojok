@@ -24,6 +24,39 @@ alone needed these totals:
 
 The loader is already at nano-lean's cost. The gap is checking.
 
+### Status on 2026-11-30
+
+Three rulings changed the build (Roadmap D6–D8): sessions of 2^25 values
+with a 24 GB memory target (first 12 GB), a profile-guided build with
+nixpkgs' LLVM 23 instead of the arena shell's LLVM 21, and no cache-hit
+or scratch-peak comparison in `scripts/compare_jobs.py`. Mathlib at `-j 1`, fast engine,
+dependency order:
+
+| Build | Mathlib | Peak RSS |
+|---|---:|---:|
+| CSPGO, LLVM 23, built as the arena builds it | 368.9 G | about 10.2 GB |
+| CSPGO, LLVM 21, sessions of 2^24 values (2026-11-28) | 372.3 G | 7.7 GB |
+| nano-lean v0.4.4, `-j 4` as in the arena | 374.1 G | 5.3 GB |
+
+Two runs of the arena-style binary gave 368,895,793,098 and
+368,895,143,654 instructions. lojok now needs 5.2 G (1.4%) fewer than
+nano-lean here.
+
+Verification of this code:
+
+- `scripts/run_tests.py` with the plain build: 404 tests, 393 correct,
+  11 declined. Mathlib peak RSS 9,748 MiB.
+- Mathlib at `-j 1`, plain build: `--verify-shallow 1` verified
+  394,271,205 hits and `--verify-fresh 1 --verify-budget 10000`
+  394,271,202, with no mismatch, none abandoned and no fast-engine
+  fallback. Both runs accepted.
+- `scripts/compare_jobs.py` on all 397 test files: no mismatch. The two
+  eta-struct corner cases time out at `-j 1`, as before.
+- Mathlib at `-j 8`, plain build: accepted, peak RSS 11,999,176 KiB
+  (12.3 GB). With sessions of 2^(24 − ⌈log2 N⌉) values it was 9.93 GB.
+  The arena runs `-j 1` (Roadmap D4). The human chose to keep these
+  sessions and to raise the memory target to 24 GB.
+
 ### Status on 2026-11-28
 
 The arena now runs nano-lean v0.4.4, which needs 377.8 G on mathlib there
@@ -74,9 +107,8 @@ Verification of the final code:
   start of this round. At `-j N` the main thread checks inductive blocks
   with a checker that has no fast engine, so constructor and recursor
   types go straight to the reference engine; at `-j 1` the fast engine
-  checks them first. Proposed, for the user: stop comparing those two
-  lines in `compare_jobs.py`, or attach a fast engine to the block
-  checker. Until then the script reports these 1,380 lines. The two
+  checks them first. On 2026-11-30 the human ruled that the script stops
+  comparing those two lines (Roadmap D8). The two
   eta-struct corner cases time out at `-j 1`, as they do for leanchecker.
 
 How much the count depends on the CPU the build targets (mathlib, host
@@ -381,9 +413,10 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   fixed, and a fallback count above zero on mathlib is now treated as a
   bug.
 - **Sessions.** Values and caches live for a session of up to 31/32 of
-  2^24 values and 2^25 spine items. A cache entry may serve any later-checked
-  declaration: it is a definitional fact about constants that the
-  declaration can already see.
+  2^25 values and 2^25 spine items (2^24 values until 2026-11-30). With
+  N worker threads each worker gets 2^(25 − ⌈log2 N⌉) values, at least
+  2^20. A cache entry may serve any later-checked declaration: it is a
+  definitional fact about constants that the declaration can already see.
 - **Derived rules** (on by default, `LOJOK_X_RULES=0` turns them off). A definition
   unfolded 32 times in a session gets a decision tree of constructor
   guards with reducts at the leaves. Reduction commutes with
@@ -433,20 +466,16 @@ Tried and rejected:
   fast-engine hits (eval, infer and the per-value memos) as well as the
   reference engine's and the level memo's. The flags select one mode
   each; the last one given wins, so shallow and fresh are separate runs.
-- Sessions now end at 31/32 of 2^24 values or at 2^25 spine items
-  (`LOJOK_X_VSLACK`, default 32; `LOJOK_X_SPX`, default 1), which keeps
-  every table at its initial size and peak RSS at 7.7 GB.
-- Open, for the user: larger sessions. They save instructions but raise
-  peak RSS above the 8 GB target. Measured on mathlib at `-j 1` without
-  PGO, final code:
+- Sessions end at 31/32 of their value limit or at the spine limit
+  (`LOJOK_X_VSLACK`, default 32; `LOJOK_X_SPX`, default 0), which keeps
+  every table at its initial size. On 2026-11-30 the human raised the
+  memory target to 12 GB, later 24 GB, and adopted sessions of 2^25
+  values (Roadmap D6). Measured on mathlib at `-j 1` before that ruling:
 
-  | Setting | Mathlib | Change | Peak RSS |
+  | Setting | Mathlib, no PGO | Change | Peak RSS |
   |---|---:|---:|---:|
-  | Default | 448.4 G | | 7.67 GB |
-  | Sessions of 2^25 values (`LOJOK_X_SESSION=25 LOJOK_X_SPX=0`) | 445.1 G | −3.2 G | 10.10 GB |
-
-  Before the session limits above, 2^25-value sessions saved 7.1 G with
-  CSPGO. The runner has 16 GB, so they would fit there.
+  | Sessions of 2^24 values, spine limit 2^25 | 448.4 G | | 7.67 GB |
+  | Sessions of 2^25 values, spine limit 2^25 (now the default) | 445.1 G | −3.2 G | 10.10 GB |
 - Fixed (an M6 bug): `--dump -j 3 --chunk 300` on
   `tests/parallel/hang-decl-after-failure.ndjson` crashed with SIGSEGV
   in about 1 run in 100 on a busy machine. The fault showed up in the
@@ -461,10 +490,14 @@ Tried and rejected:
   in 3,000 after it. The final build also ran 3,000 times without a
   crash. The fix does not touch the `-j 1` path: the retrained profile
   gives the same 372.29 G on mathlib.
-- Open, for the user: two smaller levers. Building with nixpkgs' LLVM 23
-  instead of the arena shell's LLVM 21 saved 0.6 G (375.5 G against
-  376.1 G on an earlier source), at the cost of a download during the
-  arena build; it is not used. Training the profile on mathlib as well as
-  init and std saved 0.8 G on an earlier source, but on the final code
-  it gives 376.6 G, 4.3 G more than init and std alone, so the committed
-  profile is trained on init and std.
+- On 2026-11-30 the human ruled that the arena build uses nixpkgs'
+  LLVM 23 (Roadmap D7, against the recommendation to re-measure the gain
+  first), and that it needs no LLVM 21 profile as a second fallback.
+  `scripts/arena-build.sh` downloads LLVM 23 at a pinned nixpkgs
+  revision from cache.nixos.org, the cache that also supplies the arena
+  shell, and `scripts/pgo-train.sh` trains with the same LLVM. If the
+  download fails, the arena gets the plain build (about 448 G). Earlier
+  measurements: LLVM 23 saved 0.6 G against LLVM 21 on an earlier source.
+  Training the profile on mathlib as well as init and std saved 0.8 G on
+  an earlier source, but on the 2026-11-28 code it gave 4.3 G more than
+  init and std alone, so the profile is trained on init and std.

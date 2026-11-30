@@ -565,13 +565,13 @@ struct FastChecker[V: Bool](Movable):
 
     def __init__(out self, tc: TPtr, workers: Int = 1):
         self.tc = tc
-        # one checker gets 2^24-value sessions and caches four times the base; workers
+        # one checker gets 2^25-value sessions and caches four times the base; workers
         # share that budget, so memory does not grow with the thread count
         var wk = 0
         while (1 << wk) < workers:
             wk += 1
         var xs = _env_int("LOJOK_X_CSCALE", 2 if workers <= 1 else 0)
-        self.x_session = _env_int("LOJOK_X_SESSION", max(20, 24 - wk))
+        self.x_session = _env_int("LOJOK_X_SESSION", max(20, 25 - wk))
         # the big tables start at about the size a session of this input
         # reaches, so they are not rehashed while they grow
         var lg = 0
@@ -741,7 +741,7 @@ struct FastChecker[V: Bool](Movable):
         self.st = List[Int](length=16, fill=0)
         self.fallbacks = 0
         self.ll_buf = List[UInt32](capacity=16)
-        self.x_spx = _env_int("LOJOK_X_SPX", 1)
+        self.x_spx = _env_int("LOJOK_X_SPX", 0)
         # end a session before the value table reaches half load and doubles
         self.val_cap = (1 << self.x_session) - (1 << self.x_session) // _env_int("LOJOK_X_VSLACK", 32)
 

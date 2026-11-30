@@ -76,7 +76,7 @@ decision D1.
 2. Fewer instructions than `official-nightly` on every corpus.
 3. Fewer instructions than every other checker on mathlib (under 377.8 G on 2026-11-28, nano-lean v0.4.4), and a lower mathlib wall time than every other checker (under 26 s today). See decision D0.
 
-**Memory:** under 8 GB peak on mathlib, half the runner's RAM.
+**Memory:** under 24 GB peak on mathlib (decision D6; 8 GB until 2026-11-30). The arena runner has 16 GB of RAM, so a run above that is killed there.
 
 ## Architecture (provisional)
 
@@ -238,4 +238,7 @@ D3, D4 and D5 are settled by measurement, not by preference (decided 2026-11-21)
 | D2 | Reduction engine: official substitution algorithm, NbE, or both? | Both. Build the reference engine first (M2–M4) for parity and as a test oracle. Then build the NbE engine (M7) and switch to it one feature at a time, with differential testing. All three instruction leaders use NbE. pestka, which substitutes, needs about 3× gruszka's instructions, though the two also differ in language and caching. |
 | D3 | Bignum: own implementation or libgmp through FFI? | **Decided in M3: libgmp for multi-limb multiplication, division, modulo, gcd and powers; Mojo for single-limb values, addition, subtraction, comparison, bitwise operations and shifts.** On init, 699 of 163,291 Nat operations have a multi-limb operand, so the choice cannot move the instruction count. |
 | D4 | Default thread count for the arena entry | **Decided in M6 by the D0 rule: `-j 1`.** Threads add 0.75% instructions on mathlib at `-j 4` and 0.78% at `-j 8`, far above the noise of repeated runs (under 0.02%). Mathlib takes 17% of its timeout single-threaded. |
+| D6 | Peak memory target on mathlib | **Decided 2026-11-30, the human: raise it from 8 GB to 12 GB and use sessions of 2^25 values** (as recommended). The larger sessions save about 3.4 G on mathlib and bring peak RSS to about 10.2 GB at `-j 1` and 12.3 GB at `-j 8`. **Changed 2026-11-30, the human: leave the `-j 8` sessions as they are and raise the target to 24 GB** "to have some buffer" (against the recommendation: 14 GB, below the runner's 16 GB of RAM). |
+| D7 | Which LLVM optimises the profile-guided build in the arena? | **Decided 2026-11-30, the human: nixpkgs' LLVM 23, now** (against the recommendation: re-measure the gain first). `scripts/arena-build.sh` downloads it at a pinned nixpkgs revision, and the profile is trained with it. **Also 2026-11-30, the human: no LLVM 21 profile as a second fallback** (against the recommendation to keep one): "No reason I can imagine that we can't download LLVM23." If the download fails, the arena gets the plain build. |
+| D8 | Should `scripts/compare_jobs.py` compare the cache-hit count and the scratch peak between thread counts? | **Decided 2026-11-30, the human: no** (as recommended). At `-j N` the main thread checks inductive blocks without the fast engine, so both differ by design. Verdicts, dumps and the other `--stats` counts are still compared. |
 | D5 | Pre-pack the input into a binary form (as gruszka does with Susz) or load NDJSON directly? | **Decided in M1: load directly.** A packed form would be produced from the same NDJSON inside the measured run, so it can only add work. Direct loading costs 39.4 G instructions on mathlib. |

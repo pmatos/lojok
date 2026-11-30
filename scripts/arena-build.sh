@@ -15,10 +15,14 @@ tar -xzf .tools/uv.tar.gz -C .tools --strip-components=1
 rm .tools/uv.tar.gz
 PATH="$root/.tools:$PATH" scripts/build.sh
 test -x build/lojok
-# The profile-guided build needs LLVM's opt and llc, which the arena's shell
-# has. Should it fail, the plain build stays.
+# The profile-guided build takes opt and llc from nixpkgs' LLVM 23, which
+# needs fewer instructions on mathlib than the shell's LLVM 21. The profile
+# is trained with the same LLVM (scripts/pgo-train.sh). Should it fail, the
+# plain build stays.
+NIXPKGS_REV=9aa1957a97793db1ac0df0b9f6a9d1da286a24f9
 if [[ -f pgo/lojok.profdata ]]; then
-  if PATH="$root/.tools:$PATH" scripts/pgo.sh build build/lojok.pgo; then
+  if llvm="$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$NIXPKGS_REV#llvmPackages_23.llvm.out")" &&
+    PATH="$llvm/bin:$root/.tools:$PATH" scripts/pgo.sh build build/lojok.pgo; then
     mv build/lojok.pgo build/lojok
   else
     echo "arena-build: the profile-guided build failed; keeping the plain build" >&2

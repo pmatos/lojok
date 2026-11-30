@@ -7,7 +7,9 @@ For every .ndjson file under PATH (default: tests/, files up to 50 MiB), runs lo
 with one thread and with N threads at each chunk size, and compares the exit
 code and the dump (`--dump`), then the exit code and the deterministic `--stats`
 lines of a full check: the verdict, the counts of checked, unknown and skipped
-declarations, cache hits and literal operations, and the largest declaration.
+declarations, cache verification and literal operations. Cache hits and the
+largest scratch use are not compared: at -j N the main thread checks inductive
+blocks without the fast engine, so they differ by design.
 The -j 1 run that these are compared with checks in file order
 (LOJOK_REORDER=0), as -j N does; the default -j 1 run, in dependency order,
 must give the same exit code and verdict.
@@ -28,12 +30,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 EXTRA = []
-STABLE = (b"checked ", b"cache_hits ", b"nat_ops ", b"peak_scratch_nodes ", b"failed: ")
+STABLE = (b"checked ", b"cache_hits ", b"nat_ops ", b"failed: ")
 
 
 def stable_lines(stdout):
     lines = stdout.strip().splitlines()
-    out = [re.sub(rb" check_ms \d+", b"", l) for l in lines if l.startswith(STABLE)]
+    out = [re.sub(rb"^cache_hits \d+ | check_ms \d+", b"", l) for l in lines if l.startswith(STABLE)]
     return b"\n".join(out + lines[-1:])
 
 

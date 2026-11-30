@@ -87,7 +87,7 @@ LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quoti
 LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
 LOJOK_REORDER=0 build/lojok FILE   # check in file order instead of dependency order (-j 1)
 scripts/pgo.sh build [OUT]          # profile-guided build with pgo/lojok.profdata (arena-build.sh does this)
-scripts/pgo-train.sh                # retrain pgo/lojok.profdata with the arena's LLVM, in Docker
+scripts/pgo-train.sh                # retrain pgo/lojok.profdata with nixpkgs' LLVM 23 (D7), in Docker
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker v4.36.0 (cached)
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`
@@ -107,7 +107,7 @@ scripts/arena_baseline.py           # the arena numbers we compete against
 - The arena tarball (`lean-arena-tests.tar.gz` on the arena site) has 225 small tests under `good/` and `bad/`. It holds only one corner-case test and none of the large corpora. Generate the rest with the arena's `lka.py build-test`. Our own fixtures go under `tests/`.
 - The large corpora (`init`, `std`, `mathlib`, ...) are regenerated with `lean4export` and are never committed.
 - Measure instructions with `perf stat -e instructions:u`. `perf record` is not permitted here; profile with callgrind on a build made with `MOJO_FLAGS="--target-cpu x86-64-v3 --debug-level line-tables" scripts/build.sh OUT` (valgrind rejects the AVX-512 code of a native build). Also record wall time, CPU time and max RSS with `/usr/bin/time -v`.
-- The runner has 16 GB of RAM and no address-space cap. Do not cap address space (`ulimit -v`): mapping mathlib and reserving id ranges need far more address space than RAM. `scripts/run_tests.py` records peak RSS instead; the target is under 8 GB on mathlib.
+- The runner has 16 GB of RAM and no address-space cap. Do not cap address space (`ulimit -v`): mapping mathlib and reserving id ranges need far more address space than RAM. `scripts/run_tests.py` records peak RSS instead; the target is under 24 GB on mathlib (decision D6), but the runner itself has only 16 GB.
 - Optimise by measure, change, re-measure. Report the delta after each change.
 - Never compare timings of a run that skipped ahead to a declaration with a full run. Caches start cold in the first.
 
