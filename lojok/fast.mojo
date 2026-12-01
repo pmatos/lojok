@@ -1118,8 +1118,10 @@ struct FastChecker[V: Bool](Movable):
         self.sp_len.append(UInt32(n))
         self.sp_hash.append(h)
         self.sp_open.append(open)
-        for i in range(start, start + n):
-            self.sp_items.append(items.unsafe_get(i))
+        var o2 = len(self.sp_items)
+        self.sp_items.resize(unsafe_uninit_length=o2 + n)
+        for i in range(n):
+            self.sp_items.unsafe_set(o2 + i, items.unsafe_get(start + i))
         self.sp_gens.unsafe_set(slot, self.sp_gen)
         self.sp_slots.unsafe_set(slot, UInt32(id))
         return UInt32(id)
@@ -1157,8 +1159,10 @@ struct FastChecker[V: Bool](Movable):
         self.sp_len.append(UInt32(n))
         self.sp_hash.append(h)
         self.sp_open.append(open)
-        for i in range(start, start + n):
-            self.sp_items.append(self.stack.unsafe_get(i))
+        var o2 = len(self.sp_items)
+        self.sp_items.resize(unsafe_uninit_length=o2 + n)
+        for i in range(n):
+            self.sp_items.unsafe_set(o2 + i, self.stack.unsafe_get(start + i))
         self.sp_gens.unsafe_set(slot, self.sp_gen)
         self.sp_slots.unsafe_set(slot, UInt32(id))
         return UInt32(id)
