@@ -13,7 +13,9 @@ A node is 16 bytes. `info` packs the kind (4 bits), flags (7 bits) and loose
 bound-variable range (21 bits); `a`, `b`, `c` are operands (see the E_*
 kinds). Binder names and binder info are not stored: the kernel never looks
 at them. `hashes` holds a structural hash per node that does not depend on
-id assignment.
+id assignment. App, binder, let and projection nodes get theirs when
+hash() first asks (0 means not yet); hash_all() fills them in before
+threads share the store.
 """
 
 from std.sys.intrinsics import prefetch
@@ -77,6 +79,11 @@ def mix(h: UInt64, v: UInt64) -> UInt64:
 
 
 @always_inline
+def _nz(h: UInt32) -> UInt32:
+    """A computed hash is never 0, which marks one not computed yet."""
+    return h if h != 0 else 1
+
+
 def fold(h: UInt64) -> UInt32:
     var x = h ^ (h >> 32)
     x *= 0xD6E8FEB86659FD93
@@ -603,7 +610,39 @@ struct Store(Movable):
 
     @always_inline
     def hash(self, e: UInt32) -> UInt32:
-        return self.hashes[unsafe_offset=Int(e)]
+        var h = self.hashes[unsafe_offset=Int(e)]
+        if h != 0:
+            return h
+        return self._hash_lazy(e)
+
+    @inline(.never)
+    def _hash_lazy(self, e: UInt32) -> UInt32:
+        """Hash an app, lambda, pi, let or projection node that finish()
+        left at 0, operands first. Not thread-safe: hash_all() runs before
+        threads share the store."""
+        var n = self.nodes[unsafe_offset=Int(e)]
+        var k = n.info & 0xF
+        var h = mix(0xB0, UInt64(k))
+        var ha = self.hash(n.a)
+        if k == E_PROJ:
+            h = mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.b))))
+            h = mix(mix(h, UInt64(n.c)), UInt64(ha))
+        else:
+            var hb = self.hash(n.b)
+            h = mix(mix(h, UInt64(ha)), UInt64(hb))
+            if k == E_LET:
+                h = mix(h, UInt64(self.hash(n.c)))
+                if (n.info & (F_NONDEP << _FLAG_SHIFT)) != 0:
+                    h = mix(h, 1)
+        var r = _nz(fold(h))
+        self.hashes[unsafe_offset=Int(e)] = r
+        return r
+
+    def hash_all(self, e0: Int, e1: Int):
+        """Compute every hash still pending in [e0, e1)."""
+        for e in range(e0, e1):
+            if self.hashes[unsafe_offset=e] == 0:
+                _ = self._hash_lazy(UInt32(e))
 
     @always_inline
     def set_node(self, e: Int, kind: UInt32, a: UInt32, b: UInt32, c: UInt32):
@@ -640,13 +679,10 @@ struct Store(Movable):
             comptime H_APP = mix(0xB0, UInt64(E_APP))
             comptime H_LAM = mix(0xB0, UInt64(E_LAM))
             comptime H_PI = mix(0xB0, UInt64(E_PI))
-            var h0 = H_APP if k == E_APP else (H_LAM if k == E_LAM else H_PI)
-            var h = mix(
-                mix(h0, UInt64(self.hashes[unsafe_offset=Int(n.a)])),
-                UInt64(self.hashes[unsafe_offset=Int(n.b)]),
-            )
+            # the hash waits until hash() asks for it: the fast engine
+            # never does
             self.nodes[unsafe_offset=e] = Node(info, n.a, n.b, n.c)
-            self.hashes[unsafe_offset=e] = fold(h)
+            self.hashes[unsafe_offset=e] = 0
             if self.track_masks:
                 var m: UInt32 = 0
                 if (info >> _LBR_SHIFT) != 0:
@@ -698,16 +734,11 @@ struct Store(Movable):
             if self.level_list_has_param(n.b):
                 flags = F_LPARAM
         elif k == E_LET:
-            h = mix(h, UInt64(self.hash(n.a)))
-            h = mix(mix(h, UInt64(self.hash(n.b))), UInt64(self.hash(n.c)))
             flags = (self.flags(n.a) & F_INHERITED) | (self.flags(n.b) & F_INHERITED) | (self.flags(n.c) & F_INHERITED)
             lbr = max(max(self.lbr(n.a), self.lbr(n.b)), self._under(n.c))
             if (n.info & NONDEP_INFO) != 0:
                 flags |= F_NONDEP
-                h = mix(h, 1)
         elif k == E_PROJ:
-            h = mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.b))))
-            h = mix(mix(h, UInt64(n.c)), UInt64(self.hash(n.a)))
             flags = (self.flags(n.a) & F_INHERITED)
             lbr = self.lbr(n.a)
         elif k == E_NAT:
@@ -733,7 +764,7 @@ struct Store(Movable):
         if lbr > UInt32(MAX_LBR):
             raise Error("too many bound variables")
         self.nodes[unsafe_offset=e] = Node(self._info(k, flags, lbr), n.a, n.b, n.c)
-        self.hashes[unsafe_offset=e] = fold(h)
+        self.hashes[unsafe_offset=e] = 0 if (k == E_LET or k == E_PROJ) else _nz(fold(h))
         if self.track_masks:
             var m: UInt32 = 0
             if lbr != 0:
@@ -784,7 +815,7 @@ struct Store(Movable):
         self.nodes[unsafe_offset=e] = Node(kind, a, b, c)
         self.finish(e)
         var x = self.nodes[unsafe_offset=e]
-        var h = self.hashes[unsafe_offset=e]
+        var h = self.hash(UInt32(e))
         if 2 * (self.sc_count + 1) > self.sc_mask + 1:
             self._grow_scratch()
         var slot = Int(h) & self.sc_mask

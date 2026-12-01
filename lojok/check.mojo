@@ -1115,6 +1115,7 @@ def _check_parallel[V: Bool](
     var region = (s[].limit - loaded) // (w + 1)
     # the workers' stores share the names, so they are made first: the main
     # thread's copy then holds every name a worker can see, with the same id
+    s[].hash_all(0, loaded)
     var stores = List[Store](capacity=w)
     for k in range(w):
         stores.append(Store(fork_of=s[], base=loaded + (k + 1) * region, size=region))

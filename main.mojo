@@ -242,6 +242,7 @@ def finish(
             print(line, "(total names operands finish decls waiting)")
             print("commit_cpu_ms", ls.commit_cpu_ns // 1_000_000)
     if dump:
+        store.hash_all(0, store.count)
         dump_decls(store, env)
         print("declined: checking skipped with --dump")
         exit(DECLINE)
