@@ -74,7 +74,7 @@ decision D1.
 
 1. Within every timeout, single-threaded.
 2. Fewer instructions than `official-nightly` on every corpus.
-3. Fewer instructions than every other checker on mathlib (under 377.8 G on 2026-11-28, nano-lean v0.4.4), and a lower mathlib wall time than every other checker (under 26 s today). See decision D0.
+3. Fewer instructions than every other checker on mathlib (under 377.8 G on 2026-11-28, nano-lean v0.4.4). See decision D0. Wall time is not part of this tier: on 2026-11-27 the human ruled that wall time is not a target, and on 2026-11-30 confirmed dropping it here.
 
 **Memory:** under 24 GB peak on mathlib (decision D6; 8 GB until 2026-11-30). The arena runner has 16 GB of RAM, so a run above that is killed there.
 
