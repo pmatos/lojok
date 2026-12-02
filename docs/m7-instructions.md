@@ -24,6 +24,63 @@ alone needed these totals:
 
 The loader is already at nano-lean's cost. The gap is checking.
 
+### Status on 2026-12-02
+
+A profiling round (callgrind on mathlib, `--target-cpu x86-64-v3` build
+without PGO, 448.4 G) found no dominant function: the largest,
+`_eval_miss`, had 19% of its own cost, and a cached evaluation cost
+about 52 instructions. The real allocator cost only 1.9 G; the larger
+"alloc" and "list" figures in the profile are stdlib code inlined into
+lojok's functions. Three changes came out of it, each checked and
+measured on its own:
+
+| Change | Mathlib, arena-style CSPGO | Without PGO |
+|---|---:|---:|
+| Before | 368.90 G | 445.10 G |
+| Spine items copied in bulk | 367.78 G | 443.92 G |
+| Expression hashes computed on demand | 365.04 G | 441.47 G |
+| Bound-variable arguments looked up inline | 365.04 G | 434.24 G |
+
+Each PGO figure is the same in two runs (to 0.01 G). lojok needs 9.1 G
+(2.4%) fewer instructions than nano-lean v0.4.4 here, and 12.8 G (3.4%)
+fewer than nano-lean's arena figure.
+
+- The loader hashed every expression node, but only the reference
+  engine and `--dump` read the hashes. App, binder, let and projection
+  nodes now get theirs on first use (`Store.hash`), and `hash_all`
+  fills in every pending hash before threads share the store and before
+  `--dump`. Loading mathlib (`--only Nat.add`) went from 48.5 G to
+  45.7 G without PGO, and the arena-style build now loads it in
+  43.3 G (46.7 G before), below nano-lean's 44.0 G. A first version kept a work list and cost 3.9 G more in
+  checking than it saved in loading; the recursive version replaced it.
+- Bound variables are 48% of the 840 M evaluation calls on mathlib.
+  Looking them up inline for application arguments and inferred
+  arguments saves 7.2 G without PGO and nothing with it: CSPGO already
+  inlines that path. It is kept for the plain build, which the arena
+  build falls back to. Inlining at every evaluation call site cost
+  1.0 G more than the two sites alone.
+- Only 3.7% of evaluation misses produced a value that the same
+  expression had already produced under another environment, so
+  keying the evaluation cache differently has little left to gain.
+- Tried and rejected: growing the spine item list by explicit doubling
+  (0.6 G worse than `resize`).
+
+Verification of the final code (plain build): all 417 tests give 404
+correct verdicts and 13 declines; shallow and fresh verification on
+mathlib, init, std, cslib, cedar, con-leche, navier-stokes-euler and
+reachability found no mismatch (85 fresh recomputations abandoned on
+navier-stokes-euler, as before); `--verify-caches` and
+`LOJOK_ENGINE=both` found nothing on the other tests;
+`compare_jobs.py` found no mismatch on 410 files after each change.
+
+The Riemann Hypothesis proof (Alpöge, 2026-11-20; the 61.6 GB export
+from math.mit.edu/~drew/grh, SHA-256 checked) is accepted: 1,468,415
+declarations in 66 minutes at `-j 8` on a busy machine, 69 GB peak
+RSS, 10.5 T instructions. Sixteen declarations fell back to the
+reference engine; the four logged before the run was stopped hit the
+fast engine's step budget. lojok does not compare the statements with
+the challenge file or check the axioms; Lean's comparator did that.
+
 ### Status on 2026-11-30
 
 Three rulings changed the build (Roadmap D6–D8): sessions of 2^25 values
