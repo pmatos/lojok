@@ -1501,6 +1501,13 @@ struct FastChecker[V: Bool](Movable):
     # ------------------------------------------------------------------
     # evaluation
 
+    @always_inline
+    def ev(mut self, env: UInt32, sub: UInt32, e: UInt32) raises -> UInt32:
+        """eval, with bound variables looked up without a call."""
+        if self.s[].kind(e) == E_BVAR:
+            return self.env_get(env, self.s[].a(e))
+        return self.eval(env, sub, e)
+
     def eval(mut self, env: UInt32, sub0: UInt32, e: UInt32) raises -> UInt32:
         var k = self.s[].kind(e)
         if k == E_BVAR:
@@ -1544,7 +1551,7 @@ struct FastChecker[V: Bool](Movable):
             var i = n
             while i > 0:
                 i -= 1
-                var v = self.eval(en, sub, self.stack.unsafe_get(base + i))
+                var v = self.ev(en, sub, self.stack.unsafe_get(base + i))
                 self.stack.append(v)
             if self.s[].kind(f) == E_CONST:
                 var sp = self.intern_spine_st(vbase, n)
@@ -2438,7 +2445,7 @@ struct FastChecker[V: Bool](Movable):
         self.depth = d0
         if not uses:
             return t
-        return self.zeta(self._va(x), self.eval(env, sub, a), t)
+        return self.zeta(self._va(x), self.ev(env, sub, a), t)
 
     def infer_app(mut self, env: UInt32, sub: UInt32, e: UInt32, mode: UInt64) raises -> UInt32:
         var args = self.take()
@@ -2470,7 +2477,7 @@ struct FastChecker[V: Bool](Movable):
                 if not ok:
                     self.fail("application type mismatch")
             var c = self._vb(p)
-            var x = self.eval(env, sub, a) if self.uses_arg(c) else self.dummy
+            var x = self.ev(env, sub, a) if self.uses_arg(c) else self.dummy
             ft = self.inst_pi(p, x)
         self.give(args^)
         return ft
