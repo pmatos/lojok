@@ -24,6 +24,45 @@ alone needed these totals:
 
 The loader is already at nano-lean's cost. The gap is checking.
 
+### Inductive block profile on 2026-12-03
+
+A mathlib run with `LOJOK_BLOCKS_ONLY=1` accepted all 7,129 blocks and
+the quotient. Callgrind collected 12.76 G instructions inside
+`_check_block` on an `x86-64-v3` build without PGO. Collection excludes
+loading, so these numbers measure the current block checker in isolation.
+
+| Function | Mathlib instructions | Attribution |
+|---|---:|---|
+| `add_inductive` | 11.12 G | Including callees |
+| `check_recursors` | 1.62 G | Including callees |
+| `check_constructors` | 1.33 G | Including callees |
+| `mk_rec_infos` | 1.00 G | Including callees |
+| `_abstract` | 1.48 G | Largest self-cost entry |
+| `_inst` | 1.41 G | Largest self-cost entry for instantiation |
+
+Constructor checking, recursor generation and recursor checking each
+open constructor types. Measure how much of those traversals can be
+shared before moving more of the checks to the fast evaluator. A reuse
+experiment has to preserve each check's local binder and universe scope.
+
+To reproduce the profile:
+
+```sh
+profile_dir=$(mktemp -d)
+MOJO_FLAGS='--target-cpu x86-64-v3 --debug-level line-tables' \
+  scripts/build.sh "$profile_dir/lojok"
+MODULAR_THREAD_BUSY_WAIT_US=0 LOJOK_BLOCKS_ONLY=1 \
+  valgrind --tool=callgrind --collect-atstart=no \
+    --toggle-collect='lojok::check::_check_block*' \
+    --callgrind-out-file="$profile_dir/blocks.callgrind" \
+    "$profile_dir/lojok" --stats tests/generated/mathlib.ndjson
+callgrind_annotate --inclusive=yes --tree=caller "$profile_dir/blocks.callgrind"
+```
+
+An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
+fixes accepted mathlib in 365.37 G hardware-counted instructions at
+`-j 1`. The branch before those fixes used 365.35 G.
+
 ### Status on 2026-12-02
 
 A profiling round (callgrind on mathlib, `--target-cpu x86-64-v3` build

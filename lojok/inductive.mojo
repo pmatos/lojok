@@ -186,7 +186,7 @@ def check_name(mut tc: TypeChecker, n: UInt32) raises:
     if i != NONE:
         var d = tc.env[].decls[Int(i)]
         if d.safety == SAFE and (d.block == NONE or d.block != tc.cur_block):
-            if name_is_prefix_of(tc.s, tc.n_nested, n):
+            if not tc.replaying and name_is_prefix_of(tc.s, tc.n_nested, n):
                 # Auxiliary names leave the environment once the block is
                 # added, so the clash only exists if replay added the other
                 # declaration first: reject, or carry on as if it did not.

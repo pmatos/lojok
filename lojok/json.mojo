@@ -5,6 +5,8 @@ Everything else goes through `JsonDoc`, which accepts any key order and any
 whitespace but rejects anything that is not valid JSON.
 """
 
+from std.collections import Set
+
 from lojok.io import BytePtr
 
 comptime T_OBJ: UInt8 = 1
@@ -39,15 +41,63 @@ def _hex(c: UInt8) -> Int:
     return -1
 
 
-def unescape(p: BytePtr, start: Int, end: Int, mut out: List[UInt8]) raises:
+def _utf8_one(p: BytePtr, i: Int, end: Int) -> Int:
+    """The length of the UTF-8 character at i, or 0 if it is invalid, as the
+    runtime's validate_utf8_one decides."""
+    var c = Int(p[unsafe_offset=i])
+    var n: Int
+    var lo: Int
+    var hi = 0x10FFFF
+    if c & 0xE0 == 0xC0:
+        n = 2
+        lo = 0x80
+        c &= 0x1F
+    elif c & 0xF0 == 0xE0:
+        n = 3
+        lo = 0x800
+        c &= 0x0F
+    elif c & 0xF8 == 0xF0:
+        n = 4
+        lo = 0x10000
+        c &= 0x07
+    else:
+        return 0
+    if i + n - 1 >= end:
+        return 0
+    var r = c
+    for k in range(1, n):
+        var d = Int(p[unsafe_offset=i + k])
+        if d & 0xC0 != 0x80:
+            return 0
+        r = (r << 6) | (d & 0x3F)
+    if r < lo or r > hi or (r >= 0xD800 and r <= 0xDFFF):
+        return 0
+    return n
+
+
+def unescape[clear_output: Bool = True](p: BytePtr, start: Int, end: Int, mut out: List[UInt8]) raises:
     """Decode the contents of a JSON string (already validated by JsonDoc)
-    into UTF-8 bytes. Raw bytes must be valid UTF-8 and a \\u escape must not
-    leave a lone surrogate; both raise a "decline:" error, because we cannot
-    tell what the official kernel makes of them."""
-    out.clear()
+    into UTF-8 bytes, as LeanChecker reads them. Its getLine replaces each
+    invalid UTF-8 sequence with U+FFFD (lean_mk_string_lossy_recover), and
+    Lean's JSON parser turns a \\u escape that leaves a lone surrogate into
+    U+FFFD."""
+    comptime if clear_output:
+        out.clear()
     var i = start
     while i < end:
         var c = p[unsafe_offset=i]
+        if c >= 0x80:
+            var n = _utf8_one(p, i, end)
+            if n > 0:
+                for k in range(n):
+                    out.append(p[unsafe_offset=i + k])
+                i += n
+            else:
+                _push_utf8(0xFFFD, out)
+                i += 1
+                while i < end and p[unsafe_offset=i] & 0xC0 == 0x80:
+                    i += 1
+            continue
         if c != 92:
             out.append(c)
             i += 1
@@ -56,18 +106,22 @@ def unescape(p: BytePtr, start: Int, end: Int, mut out: List[UInt8]) raises:
         if e == 117:
             var cp = _hex4(p, i + 2)
             i += 6
-            if cp >= 0xD800 and cp <= 0xDBFF:
+            if cp >= 0xD800 and cp < 0xDC00:
+                # finishSurrogatePair: \\u, then d or D, then three hex
+                # digits worth at least 0xC00
+                var paired = False
                 if i + 6 <= end and p[unsafe_offset=i] == 92 and p[unsafe_offset=i + 1] == 117:
-                    var lo = _hex4(p, i + 2)
-                    if lo >= 0xDC00 and lo <= 0xDFFF:
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-                        i += 6
-                    else:
-                        raise Error("decline: lone surrogate in string")
-                else:
-                    raise Error("decline: lone surrogate in string")
-            elif cp >= 0xDC00 and cp <= 0xDFFF:
-                raise Error("decline: lone surrogate in string")
+                    var d = p[unsafe_offset=i + 2]
+                    if d == 100 or d == 68:
+                        var v = (_hex(p[unsafe_offset=i + 3]) << 8) | (_hex(p[unsafe_offset=i + 4]) << 4) | _hex(p[unsafe_offset=i + 5])
+                        if v >= 0xC00:
+                            cp = (((cp & 0x3FF) << 10) | (v & 0x3FF)) + 0x10000
+                            i += 6
+                            paired = True
+                if not paired:
+                    cp = 0xFFFD
+            elif cp >= 0xDC00 and cp < 0xE000:
+                cp = 0xFFFD
             _push_utf8(cp, out)
             continue
         if e == 110:
@@ -83,8 +137,6 @@ def unescape(p: BytePtr, start: Int, end: Int, mut out: List[UInt8]) raises:
         else:
             out.append(e)
         i += 2
-    if not utf8_valid(Span(out)):
-        raise Error("decline: invalid UTF-8 in string")
 
 
 def _hex4(p: BytePtr, i: Int) -> Int:
@@ -158,6 +210,7 @@ struct JsonDoc(Movable):
     var end: List[Int]
     var next: List[Int]
     var escaped: List[Bool]
+    var key_bytes: List[UInt8]
 
     def __init__(out self):
         self.p = BytePtr.unsafe_dangling()
@@ -166,6 +219,7 @@ struct JsonDoc(Movable):
         self.end = List[Int]()
         self.next = List[Int]()
         self.escaped = List[Bool]()
+        self.key_bytes = List[UInt8]()
 
     def parse(mut self, p: BytePtr, start: Int, end: Int) raises:
         self.p = p
@@ -174,6 +228,7 @@ struct JsonDoc(Movable):
         self.end.clear()
         self.next.clear()
         self.escaped.clear()
+        self.key_bytes.clear()
         var pos = self._skip_ws(start, end)
         pos = self._value(pos, end, 0)
         pos = self._skip_ws(pos, end)
@@ -244,10 +299,12 @@ struct JsonDoc(Movable):
             self.end[t] = i + 1
             self.next[t] = len(self.kind)
             return i + 1
+        var fields = 0
         while True:
             if i >= end or self._at(i) != 34:
                 raise Error("expected object key")
-            i = self._string(i, end)
+            i = self._string[True](i, end)
+            fields += 1
             i = self._skip_ws(i, end)
             if i >= end or self._at(i) != 58:
                 raise Error("expected ':'")
@@ -263,8 +320,43 @@ struct JsonDoc(Movable):
             if c == 125:
                 self.end[t] = i + 1
                 self.next[t] = len(self.kind)
+                self._unique_keys(t, fields)
                 return i + 1
             raise Error("expected ',' or '}'")
+
+    def _key_span(self, tok: Int) -> Span[UInt8, ImmUntrackedOrigin]:
+        # A negative start addresses the decoded key buffer. ASCII keys
+        # without escapes and all value strings still reference the input.
+        var start = self.start[tok]
+        var end = self.end[tok]
+        if start < 0:
+            var offset = -1 - start
+            var p = BytePtr(unsafe_from_address=Int(self.key_bytes.unsafe_ptr()))
+            return Span(unsafe_ptr=p.unsafe_offset(offset), length=end - offset)
+        return Span(unsafe_ptr=self.p.unsafe_offset(start), length=end - start)
+
+    def _unique_keys(self, obj: Int, fields: Int) raises:
+        # Compare small records in place; keep the cost bounded for wide objects.
+        var stop = self.next[obj]
+        if fields > 12:
+            var seen = Set[String]()
+            var tok = obj + 1
+            while tok < stop:
+                var key = String(unsafe_from_utf8=self._key_span(tok))
+                if key in seen:
+                    raise Error("duplicate key")
+                seen.add(key^)
+                tok = self.next[tok + 1]
+            return
+        var tok = self.next[obj + 2]
+        while tok < stop:
+            var key = self._key_span(tok)
+            var prev = obj + 1
+            while prev < tok:
+                if key == self._key_span(prev):
+                    raise Error("duplicate key")
+                prev = self.next[prev + 1]
+            tok = self.next[tok + 1]
 
     def _array(mut self, pos: Int, end: Int, depth: Int) raises -> Int:
         var t = self._push(T_ARR, pos)
@@ -288,15 +380,21 @@ struct JsonDoc(Movable):
                 return i + 1
             raise Error("expected ',' or ']'")
 
-    def _string(mut self, pos: Int, end: Int) raises -> Int:
+    def _string[object_key: Bool = False](mut self, pos: Int, end: Int) raises -> Int:
         var t = self._push(T_STR, pos + 1)
         var i = pos + 1
         var esc = False
+        var non_ascii = False
         while i < end:
             var c = self._at(i)
             if c == 34:
                 self.end[t] = i
                 self.escaped[t] = esc
+                comptime if object_key:
+                    if esc or non_ascii:
+                        self.start[t] = -1 - len(self.key_bytes)
+                        unescape[False](self.p, pos + 1, i, self.key_bytes)
+                        self.end[t] = len(self.key_bytes)
                 return i + 1
             if c == 92:
                 esc = True
@@ -317,6 +415,8 @@ struct JsonDoc(Movable):
                 continue
             if c < 32:
                 raise Error("control character in string")
+            comptime if object_key:
+                non_ascii |= c >= 128
             i += 1
         raise Error("unterminated string")
 
@@ -342,45 +442,45 @@ struct JsonDoc(Movable):
             i += 1
             if i < end and (self._at(i) == 43 or self._at(i) == 45):
                 i += 1
+            var neg = self._at(i - 1) == 45
             if i >= end or not _is_digit(self._at(i)):
                 raise Error("invalid number")
+            var n = 0
             while i < end and _is_digit(self._at(i)):
+                n = min(n * 10 + Int(self._at(i)) - 48, 1_000_000)
                 i += 1
+            if not neg and n > 100_000:
+                # Lean's parser refuses to shift the mantissa this far
+                raise Error("invalid number: exponent too large")
         self.end[t] = i
         return i
 
     # ---- queries ----
 
     def key_is(self, tok: Int, key: StaticString) -> Bool:
-        """True if string token `tok` (unescaped) equals `key`. Keys in the
-        lean4export format never need escapes."""
-        if self.escaped[tok]:
-            return False
+        """Compare a decoded key or a raw string token with a static string."""
+        var data = self._key_span(tok)
         var n = key.byte_length()
-        if self.end[tok] - self.start[tok] != n:
+        if len(data) != n:
             return False
         var b = key.unsafe_ptr()
-        var s = self.start[tok]
         for i in range(n):
-            if self._at(s + i) != b[unsafe_offset=i]:
+            if data[i] != b[unsafe_offset=i]:
                 return False
         return True
 
     def field(self, obj: Int, key: StaticString) raises -> Int:
-        """Value token of `key` in object `obj`, or -1. Duplicate keys raise."""
+        """Value token of `key` in object `obj`, or -1."""
         if self.kind[obj] != T_OBJ:
             raise Error("expected an object")
-        var found = -1
         var k = obj + 1
         var stop = self.next[obj]
         while k < stop:
             var v = k + 1
             if self.key_is(k, key):
-                if found >= 0:
-                    raise Error("duplicate key")
-                found = v
+                return v
             k = self.next[v]
-        return found
+        return -1
 
     def require(self, obj: Int, key: StaticString) raises -> Int:
         var v = self.field(obj, key)

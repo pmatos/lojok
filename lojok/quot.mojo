@@ -58,22 +58,31 @@ def _check_eq_type(mut tc: TypeChecker) raises:
         raise _kerr("failed to initialize quot module, unexpected type for 'Eq' type constructor")
 
 
-def _compare(mut tc: TypeChecker, name: UInt32, lparams: List[UInt32], ty: UInt32, qkind: UInt8) raises:
+def _compare(mut tc: TypeChecker, g: Decl) raises:
     """LeanChecker's quotient post-check for one constant."""
-    var i = tc.env[].lookup(name)
+    var i = tc.env[].lookup(g.name)
     if i == NONE:
         # the kernel's constant exists but the export never names it
-        tc.unsupported("the export lacks the quotient constant '" + tc.s[].name_to_string(name) + "'")
+        tc.unsupported("the export lacks the quotient constant '" + tc.s[].name_to_string(g.name) + "'")
     var d = tc.env[].decls[Int(i)]
-    var same = d.kind == D_QUOT and d.quot_kind == qkind and tc.decl_lparams(d) == lparams
-    if same and expr_eq(tc.s, d.type, ty):
+    var same = d.kind == D_QUOT and d.quot_kind == g.quot_kind and tc.decl_lparams(d) == tc.decl_lparams(g)
+    if same and expr_eq(tc.s, d.type, g.type):
         tc.env[].verified[Int(i)] = True
         return
-    raise _kerr("Quotient constant mismatch on: " + tc.s[].name_to_string(name))
+    raise _kerr("Quotient constant mismatch on: " + tc.s[].name_to_string(g.name))
+
+def _quot_decl(mut tc: TypeChecker, name: UInt32, lparams: List[UInt32], ty: UInt32, qkind: UInt8) -> Decl:
+    var d = Decl.blank(D_QUOT, name)
+    var offsets = tc.env[].push_ids(lparams)
+    d.lparams_off = offsets[0]
+    d.lparams_len = offsets[1]
+    d.type = ty
+    d.quot_kind = qkind
+    return d
 
 
-def check_quot(mut tc: TypeChecker) raises:
-    """environment::add_quot, then the post-check."""
+def add_quot(mut tc: TypeChecker) raises -> List[Decl]:
+    """The constants created by environment::add_quot."""
     var s = tc.s
     _check_eq_type(tc)
     var prop = mk_sort(s, 0)
@@ -128,7 +137,15 @@ def check_quot(mut tc: TypeChecker) raises:
     ind_fv.append(r)
     ind_fv.append(beta2)
     var ind_ty = _pi(tc, ind_fv, mk_binder(s, E_PI, all_quot, _pi(tc, fq, mk_app(s, beta2, q))))
-    _compare(tc, tc.n_quot, lu, quot_ty, QUOT_TYPE)
-    _compare(tc, tc.n_quot_mk, lu, mk_ty, QUOT_CTOR)
-    _compare(tc, tc.n_quot_lift, luv, lift_ty, QUOT_LIFT)
-    _compare(tc, tc.n_quot_ind, lu, ind_ty, QUOT_IND)
+    return [
+        _quot_decl(tc, tc.n_quot, lu, quot_ty, QUOT_TYPE),
+        _quot_decl(tc, tc.n_quot_mk, lu, mk_ty, QUOT_CTOR),
+        _quot_decl(tc, tc.n_quot_lift, luv, lift_ty, QUOT_LIFT),
+        _quot_decl(tc, tc.n_quot_ind, lu, ind_ty, QUOT_IND),
+    ]
+
+
+def check_quot(mut tc: TypeChecker) raises:
+    """environment::add_quot, then the post-check."""
+    for g in add_quot(tc):
+        _compare(tc, g)

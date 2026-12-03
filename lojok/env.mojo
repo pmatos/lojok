@@ -102,6 +102,11 @@ struct Env(Copyable, Movable):
     Approximate: it serves only to order the checks."""
     var dep_end: List[UInt32]
     """For each declaration, the end of its entries in deps."""
+    var n_file: Int
+    """The records read from the export. Constants a checked block generated
+    but the export lacks are added after them, outside by_name."""
+    var generated: Dict[UInt32, UInt32]
+    """Those constants by name (see find_const)."""
 
     def __init__(out self):
         self.decls = List[Decl]()
@@ -115,6 +120,8 @@ struct Env(Copyable, Movable):
         self.missing_at = List[UInt32]()
         self.deps = List[UInt32]()
         self.dep_end = List[UInt32]()
+        self.n_file = 0
+        self.generated = Dict[UInt32, UInt32]()
 
     def add(mut self, var d: Decl) raises -> UInt32:
         """Append a declaration. Raises if its name is already declared."""

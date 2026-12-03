@@ -9,7 +9,10 @@ that way, and what it costs. The code is in `lojok/loader.mojo` (parsing),
 
 lojok must give the official verdict on malformed files too. Each rule
 below was found by running `leanchecker --from-export` from
-`nightly-2026-11-14` on a hand-written file. Those files are now fixtures
+`nightly-2026-11-14`, or for the number, string and size rules v4.36.0
+(2026-12-02), on a hand-written file, and checked against the parser's
+source (`LeanExport/Parse.lean`, `Lean/Data/Json/Parser.lean` and the
+runtime's `lean_mk_string_lossy_recover`). Those files are now fixtures
 in `tests/loader/`, with the oracle's outcome in a `.yaml` beside each.
 
 | Input | Official | lojok |
@@ -18,18 +21,22 @@ in `tests/loader/`, with the oracle's outcome in a `.yaml` beside each.
 | Blank line or invalid JSON after the first line | reject | reject |
 | Top-level keys | must be exactly those of one record type | same |
 | Extra keys in nested objects | accepted | same |
-| Duplicate keys in an object | reject | reject |
+| Escaped object keys | decoded before lookup | same |
+| Duplicate keys in any object | reject after decoding | same |
 | Reference to an undefined name, level or expression | reject ("X not found") | reject |
 | Id bound twice | reject | reject |
 | Name 0 and level 0 | predefined; binding them again rejects | same |
 | `bvar` index of 2^20 - 1 or more | reject (panic), even when unused | reject |
 | Two declarations with one name | reject; names compare by structure, after escapes are decoded | reject |
 | `natVal` | must be a non-empty digit string; leading zeros are fine | same |
-| `mdata` | `data` must be an object | same; non-empty `data` declines |
-| Ids above 2^32 | accepted | decline |
-| Number written with an exponent (`0e0`) | accepted | decline |
-| Number written with a fraction (`0.0`) | reject | decline |
-| Invalid UTF-8 or a lone surrogate in a string | accepted | decline |
+| `mdata` | `data` must be an object; its contents are dropped | same |
+| Ids of any size | accepted | same: from the first id above the dense tables' range on, the loader reads every line on the slow path, which gives such ids, by their digits, slots above that range |
+| A number field | Lean keeps a mantissa and a decimal exponent without normalizing, and a field matches only exponent 0 and a mantissa of at least 0: `0e0`, `1.5e1`, `1.0e1` and `-0` are natural numbers, `0.0`, `10e-1`, `0e-1` and `-1` reject | same |
+| A positive exponent above 100,000 anywhere in a line | reject (invalid JSON) | same |
+| `Name.num` components of any size | accepted | same: from 2^63 up they are stored by their digits |
+| Definition height (`regular`) of any size | kept modulo 2^32 (`toUInt32`) | same |
+| Invalid UTF-8 | `getLine` replaces each invalid sequence (the bad byte and the continuation bytes after it) with U+FFFD | same |
+| A `\u` escape that leaves a lone surrogate | U+FFFD; a high surrogate pairs only with a following `\uDC00` to `\uDFFF` | same |
 | Unsafe axioms | accepted | accepted (checking decides later) |
 | A second `meta` line | reject ("Unknown export object") | reject |
 
@@ -62,6 +69,9 @@ they are written.
 Most lines are handled by fast paths that only accept the exact
 canonical form lean4export writes. Anything else goes to a strict JSON
 parser, which accepts any key order and implements the rules above.
+With LLVM 23 CSPGO, decoded object keys and duplicate checks changed the
+mathlib load measurement (`--only Nat.add`) from 43.341 G to 43.359 G
+instructions, an increase of 0.04%.
 
 - App, `forallE` and `lam` lines, about 90% of mathlib, are read from one
   64- or 128-byte window. One SIMD compare gives a mask of digit bytes,

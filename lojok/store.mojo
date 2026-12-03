@@ -31,6 +31,8 @@ comptime NONE: UInt32 = 0xFFFF_FFFF
 comptime N_ANON: UInt8 = 0
 comptime N_STR: UInt8 = 1
 comptime N_NUM: UInt8 = 2
+comptime BIG_NUM: UInt64 = 1 << 63
+"""Numeric name components from here up are stored by their digits."""
 
 # ---- levels ----
 comptime L_ZERO: UInt8 = 0
@@ -147,6 +149,9 @@ struct Names(Copyable, Movable):
     var n_bytes: List[UInt8]
     var n_table: IdTable
     var frozen: Bool
+    var big_nums: List[String]
+    """Decimal digits of the numeric components from BIG_NUM up: n_num holds
+    BIG_NUM + their index here."""
 
     def __init__(out self, capacity: Int):
         self.n_kind = [N_ANON]
@@ -158,6 +163,21 @@ struct Names(Copyable, Movable):
         self.n_bytes = List[UInt8]()
         self.n_table = IdTable(capacity)
         self.frozen = False
+        self.big_nums = List[String]()
+
+    def num_text(self, v: UInt64) -> String:
+        """The decimal digits of numeric component v."""
+        if v >= BIG_NUM:
+            return self.big_nums[Int(v - BIG_NUM)]
+        return String(v)
+
+    def big_num(mut self, digits: String) -> UInt64:
+        """The n_num value of a component from BIG_NUM up (canonical digits)."""
+        for i in range(len(self.big_nums)):
+            if self.big_nums[i] == digits:
+                return BIG_NUM + UInt64(i)
+        self.big_nums.append(digits)
+        return BIG_NUM + UInt64(len(self.big_nums) - 1)
 
     def fit_table(mut self):
         """Rebuild the hash table for the names there are: the loader sizes
@@ -450,7 +470,7 @@ struct Store(Movable):
             if i != len(parts) - 1:
                 out += "."
             if self.nm[].n_kind[Int(n)] == N_NUM:
-                out += String(self.nm[].n_num[Int(n)])
+                out += self.nm[].num_text(self.nm[].n_num[Int(n)])
             else:
                 var o = Int(self.nm[].n_off[Int(n)])
                 var span = Span(self.nm[].n_bytes)[o : o + Int(self.nm[].n_len[Int(n)])]

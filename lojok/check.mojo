@@ -25,10 +25,11 @@ from lojok.env import (
 )
 from lojok.expr import expr_eq, show
 from lojok.fast import FastChecker, TPtr
-from lojok.inductive import IndDecl, add_inductive
+from lojok.inductive import IndDecl, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
-from lojok.quot import check_quot
+from lojok.quot import add_quot, check_quot
+from lojok.replay import needs_replay, replay_plan
 from lojok.env import DEP_NAME
 from lojok.store import Store, NONE, E_SORT, E_APP, E_LAM, E_PI, E_LET, E_PROJ, E_COPY, E_CONST
 from lojok.threads import Pool, CHECKER_STACK_BYTES, nap_us
@@ -68,8 +69,11 @@ struct CheckResult(Movable):
     var peak_decl: String
     var fast_accepts: Int
     var fast_fallbacks: Int
+    var missing_ref: Bool
+    """An item used a generated constant the export lacks (see check_env)."""
 
     def __init__(out self):
+        self.missing_ref = False
         self.verdict = 0
         self.message = String()
         self.checked = 0
@@ -145,11 +149,109 @@ def _same_generated(mut tc: TypeChecker, g: Decl, e: Decl) raises -> Bool:
     return True
 
 
+def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises -> CheckResult:
+    """Run the exceptional plan against a kernel environment containing
+    only the declarations published so far."""
+    var plan = replay_plan(s, export, setup)
+    var published = Env()
+    published.ids = export[].ids.copy()
+    published.rules = export[].rules.copy()
+    var env = EPtr(unsafe_from_address=Int(Pointer(to=published)))
+    var tc = TypeChecker(s, env, setup.verify)
+    tc.replaying = True
+    tc.verify_every = setup.verify_every
+    tc.shallow = setup.shallow
+    tc.fresh = setup.fresh
+    tc.verify_budget = setup.verify_budget
+    tc.slow_tick = setup.slow_tick
+    var res = CheckResult()
+    var name: UInt32 = 0
+    try:
+        for i in range(len(plan.actions)):
+            ref action = plan.actions[i]
+            var d = export[].decls[Int(action.record)]
+            name = d.name
+            var cur = UInt32(len(published.decls))
+            if trace:
+                print("replay", s[].name_to_string(name))
+            if action.inductive:
+                var block = UInt32(len(published.block_ok))
+                var lparams = tc.decl_lparams(d)
+                tc.begin(cur, lparams, block)
+                var generated = add_inductive(tc, action.inductive.value(), lparams, Int(d.n0))
+                for g in generated:
+                    var checked = g
+                    checked.block = block
+                    _ = published.add(checked)
+                    published.verified.append(True)
+                published.block_ok.append(True)
+                published.block_ok_at.append(cur)
+                tc.end_block()
+            elif d.kind == D_QUOT:
+                tc.begin_decl(cur, d)
+                for g in add_quot(tc):
+                    check_name(tc, g.name)
+                    _ = published.add(g)
+                    published.verified.append(True)
+                tc.quot_init = True
+            else:
+                var mark = s[].mark()
+                tc.begin_decl(cur, d)
+                check_name(tc, name)
+                _check_decl(tc, d)
+                _ = published.add(d)
+                published.verified.append(True)
+                s[].reset(mark)
+            res.checked += 1
+        for kind_id in range(2):
+            ref names = plan.constructors if kind_id == 0 else plan.recursors
+            var what = "constructor" if kind_id == 0 else "recursor"
+            for n in names:
+                name = n
+                var j = published.lookup(n)
+                var e = export[].decls[Int(export[].lookup(n))]
+                if j == NONE or published.decls[Int(j)].kind != e.kind:
+                    raise Error("kernel: No such " + what + " " + s[].name_to_string(n))
+                if not _same_generated(tc, published.decls[Int(j)], e):
+                    raise Error("kernel: Invalid " + what + " " + s[].name_to_string(n))
+        for n in [tc.n_quot, tc.n_quot_mk, tc.n_quot_lift, tc.n_quot_ind]:
+            var i = export[].lookup(n)
+            if i == NONE:
+                continue
+            name = n
+            var j = published.lookup(n)
+            if j == NONE:
+                raise Error("kernel: could not find quotient constant")
+            var e = export[].decls[Int(i)]
+            var g = published.decls[Int(j)]
+            if e.quot_kind != g.quot_kind or not _same_generated(tc, g, e):
+                raise Error("kernel: Quotient constant mismatch")
+    except err:
+        var m = String(err)
+        if m.startswith("kernel: "):
+            res.verdict = 1
+            res.message = "'" + s[].name_to_string(name) + "': " + m.removeprefix("kernel: ")
+        elif m.startswith("unknown: "):
+            res.verdict = 2
+            res.unknown = 1
+            res.message = String(m.removeprefix("unknown: "))
+        else:
+            raise err^
+    res.cache_hits = tc.hits
+    res.cache_mismatches = tc.mismatches
+    res.cache_verified = tc.verified
+    res.cache_abandoned = tc.abandoned
+    res.nat_ops = tc.nat_ops
+    res.nat_big_ops = tc.nat_big_ops
+    return res^
+
+
 def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
     """Check the inductive block in records [b0, b1). Returns OK or SKIPPED,
     or raises like _check_decl."""
     var env = tc.env
     var s = tc.s
+    var block = env[].decls[b0].block
     var types = List[Int]()
     var unsafe_types = 0
     for i in range(b0, b1):
@@ -157,19 +259,17 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
             types.append(i)
             if env[].decls[i].safety != SAFE:
                 unsafe_types += 1
-    if len(types) == 0:
-        return SKIPPED
-    if unsafe_types == len(types):
+    if len(types) == 0 or unsafe_types == len(types):
         return SKIPPED
     var first = env[].decls[types[0]]
-    var block = first.block
     var lparams = tc.decl_lparams(first)
     var nparams = Int(first.n0)
     tc.begin(UInt32(b0), lparams, block)
     if unsafe_types > 0:
         tc.unsupported("a block with both safe and unsafe types")
-    # replay builds the declaration from the first type's `all`, its
-    # numParams and level parameters, and each type's constructor list
+    # replay builds the declaration from the `all` of the type it reaches
+    # first, that type's numParams and level parameters, and each listed
+    # type's constructor list
     var all = _ids(env, first.all_off, first.all_len)
     if len(all) != len(types):
         tc.unsupported("`all` differs from the types of the block")
@@ -199,6 +299,7 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
         d.add(t.name, t.type, cn^, ct^)
     var gen = add_inductive(tc, d, lparams, nparams)
     var missing = String()
+    var keep = List[Decl]()
     for i in range(len(gen)):
         var g = gen[i]
         if g.kind == D_INDUCT:
@@ -211,7 +312,13 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
             if env[].missing_at[Int(g.name)] == NONE:
                 env[].missing_at[Int(g.name)] = tc.cur
                 tc.missing_log.append(g.name)
-            missing = s[].name_to_string(g.name)
+            if j == NONE:
+                # replay only compares exported constants, so the block is
+                # fine; a use of this one is decided in find_const
+                if tc.persist:
+                    keep.append(g)
+            else:
+                missing = s[].name_to_string(g.name)
             continue
         var e = env[].decls[Int(j)]
         var what = "constructor" if g.kind == D_CTOR else "recursor"
@@ -234,10 +341,25 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
         if g.kind != D_INDUCT:
             continue
         var j = Int(env[].lookup(g.name))
+        env[].decls[j].n0 = first.n0
+        env[].decls[j].lparams_off = first.lparams_off
+        env[].decls[j].lparams_len = first.lparams_len
+        env[].decls[j].all_off = first.all_off
+        env[].decls[j].all_len = first.all_len
         env[].decls[j].n1 = g.n1
         env[].decls[j].n2 = g.n2
         env[].decls[j].is_rec = g.is_rec
         env[].decls[j].is_reflexive = g.is_reflexive
+    # keep what the official environment holds: the generated constants
+    # the export lacks, with the nodes and pool entries they use
+    for k in range(len(keep)):
+        var g = keep[k]
+        g.block = block
+        g.safety = SAFE
+        env[].generated[g.name] = UInt32(len(env[].decls))
+        env[].decls.append(g)
+    if len(keep) > 0:
+        tc.keep_scratch = True
     env[].block_ok[Int(block)] = True
     env[].block_ok_at[Int(block)] = tc.cur
     if len(tc.deferred_recs) > 0:
@@ -425,6 +547,11 @@ def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Boo
     o.unverified_fail = tc.read_unverified and not tc.unknown
     tc.end_block()
     o.peak = s[].count - mark.count
+    if tc.keep_scratch:
+        tc.keep_scratch = False
+        ids_len = len(env[].ids)
+        rules_len = len(env[].rules)
+        mark = s[].mark()
     if len(env[].ids) != ids_len or len(env[].rules) != rules_len:
         if shared_env:
             o.status = ERROR
@@ -544,6 +671,8 @@ def _absorb(
         failures += 1
     if o.status == UNKNOWN:
         res.unknown += 1
+        if o.reason.startswith("reference to a generated constant the export lacks"):
+            res.missing_ref = True
         if o.unverified_fail:
             res.unverified_failures += 1
         if res.message.byte_length() == 0:
@@ -636,6 +765,11 @@ def _publish(env: EPtr, penv: EPtr, mut mtc: TypeChecker, b: Int, next: Int, d: 
     if d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC:
         for j in range(b, next):
             if penv[].decls[j].kind == D_INDUCT:
+                env[].decls[j].n0 = penv[].decls[j].n0
+                env[].decls[j].lparams_off = penv[].decls[j].lparams_off
+                env[].decls[j].lparams_len = penv[].decls[j].lparams_len
+                env[].decls[j].all_off = penv[].decls[j].all_off
+                env[].decls[j].all_len = penv[].decls[j].all_len
                 env[].decls[j].n1 = penv[].decls[j].n1
                 env[].decls[j].n2 = penv[].decls[j].n2
                 env[].decls[j].is_rec = penv[].decls[j].is_rec
@@ -664,6 +798,7 @@ def check_env(
     does not depend on the thread count."""
     var res = CheckResult()
     var n = len(env[].decls)
+    env[].n_file = n
     env[].block_ok = List[Bool](length=Int(env[].num_blocks), fill=False)
     env[].block_ok_at = List[UInt32](length=Int(env[].num_blocks), fill=NONE)
     env[].verified = List[Bool](length=n, fill=False)
@@ -685,12 +820,20 @@ def check_env(
     tc.engine = 0 if eng == "ref" else (2 if eng == "both" else 1)
     tc.fast_log = getenv("LOJOK_FAST_LOG").byte_length() > 0
     s[].track_masks = False
+    if only.byte_length() == 0 and needs_replay(s, env, tc):
+        return _check_replay(s, env, tc, trace)
     if threads > 1 and not trace and only.byte_length() == 0:
         if tc.verify:
             var rv = _check_parallel[True](s, env, tc, sel, threads, keep_going)
-            return rv^
-        var r = _check_parallel[False](s, env, tc, sel, threads, keep_going)
-        return r^
+            if not rv.missing_ref:
+                return rv^
+        else:
+            var r = _check_parallel[False](s, env, tc, sel, threads, keep_going)
+            if not r.missing_ref:
+                return r^
+        # only the sequential checker adds the generated constants the
+        # export lacks, which some item uses: check again on one thread
+        return check_env(s, env, verify, trace, only, verify_every, vmode, verify_budget, 1)
     if tc.verify:
         return _check_seq[True](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
     return _check_seq[False](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
@@ -707,6 +850,7 @@ def _check_seq[V: Bool](
     var fc = FastChecker[V](TPtr(unsafe_from_address=Int(Pointer(to=tc))))
     if tc.engine != 0:
         tc.fast = Int(Pointer(to=fc))
+    tc.persist = True
     var i = 0
     if String(getenv("LOJOK_REORDER")) != "0" and sel.only.byte_length() == 0 and not sel.blocks_only and sel.shard_n == 1:
         var order = _dep_order(s, env, tc)
@@ -1047,7 +1191,7 @@ def _finish(
     var res: CheckResult, s: SPtr, env: EPtr, tc: TypeChecker, block_status: List[UInt8], quot_status: Int,
     postponed: Bool, keep_going: Bool, var failures: Int,
 ) -> CheckResult:
-    var n = len(env[].decls)
+    var n = env[].n_file
     if postponed:
         # replay's postponed checks and the quotient post-check
         for j in range(n):

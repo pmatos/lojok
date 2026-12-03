@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.36.0: uncaught exception: Duplicate declaration: foo.99999999999999999999999

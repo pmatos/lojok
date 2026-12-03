@@ -28,6 +28,7 @@ from lojok.io import BytePtr, MappedFile, drop_pages
 comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.store import (
+    BIG_NUM,
     Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
     E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
 )
@@ -91,10 +92,10 @@ struct Num(TrivialRegisterPassable):
         self.pos = pos
 
 
+
+
 @inline(.never)
-def _bind_slow(mut m: List[UInt32], id: UInt64, v: UInt32, what: StaticString, max_id: UInt64) raises:
-    if id > max_id:
-        raise Error("decline: export id too large for a dense table")
+def _bind_slow(mut m: List[UInt32], id: UInt64, v: UInt32, what: StaticString) raises:
     var i = Int(id)
     if i >= len(m):
         m.resize(max(i + 1, len(m) * 2), NONE)
@@ -103,17 +104,32 @@ def _bind_slow(mut m: List[UInt32], id: UInt64, v: UInt32, what: StaticString, m
     m.unsafe_set(i, v)
 
 
+def _bind_hi_in(mut m: List[UInt32], i: Int, v: UInt32, what: StaticString, key: String) raises:
+    if i >= len(m):
+        m.resize(i + 1, NONE)
+    if m[i] != NONE:
+        raise Error(String(what) + " index " + key + " bound twice")
+    m[i] = v
+
+
 @always_inline
-def _bind(mut m: List[UInt32], id: UInt64, v: UInt32, what: StaticString, max_id: UInt64) raises:
+def _bind(mut m: List[UInt32], id: UInt64, v: UInt32, what: StaticString, max_id: UInt64) raises -> Bool:
+    """Bind id in m. False for an id beyond max_id (see Parser._bind_hi)."""
     if id < UInt64(len(m)) and m.unsafe_get(Int(id)) == NONE:
         m.unsafe_set(Int(id), v)
-        return
-    _bind_slow(m, id, v, what, max_id)
+        return True
+    if id > max_id:
+        return False
+    _bind_slow(m, id, v, what)
+    return True
 
 
 @inline(.never)
 def _not_found(what: StaticString, id: UInt64) raises:
     raise Error(String(what) + " not found " + String(id))
+
+
+
 
 
 comptime _ONES = UInt64(0x0101010101010101)
@@ -156,6 +172,11 @@ def _swar16(w1: UInt64, w2: UInt64, n: Int) -> UInt64:
     var lo = d1 << sh
     var hi = (d2 << sh) | (d1 >> (64 - sh))
     return _conv8(lo) * 100_000_000 + _conv8(hi)
+
+
+@always_inline
+def _digit(c: UInt8) -> Bool:
+    return c >= 48 and c <= 57
 
 
 @always_inline
@@ -385,6 +406,13 @@ struct Parser[PAR: Bool](Movable):
     var level_map: List[UInt32]
     var expr_map: List[UInt32]
     var max_id: UInt64
+    var big: Dict[String, UInt64]
+    """Ids above max_id, by their digits: the k-th has slot max_id + 1 + k
+    in the dense tables. Only the slow path reads them (see big_mode)."""
+    var big_keys: List[String]
+    var big_mode: Bool
+    """Set at the first id above max_id: from that line on every line takes
+    the slow path, so the fast paths never meet such an id."""
     var dsum: List[UInt32]
     """Per node, the declarations under it: 0 for none, j + 1 for just j,
     DEP_MANY | r for several, where declaration r is the one whose lines
@@ -453,6 +481,9 @@ struct Parser[PAR: Bool](Movable):
             self.name_map[0] = 0
             self.level_map[0] = 0
         self.max_id = UInt64(size) + 1_000_000
+        self.big = Dict[String, UInt64]()
+        self.big_keys = List[String]()
+        self.big_mode = False
         self.dsum = List[UInt32]()
         self.dstamp = List[UInt32]()
         self.dlo = 0
@@ -507,8 +538,27 @@ struct Parser[PAR: Bool](Movable):
             var v = m.unsafe_get(Int(id))
             if v != NONE:
                 return v
+        # a miss path that always raises keeps the hot path fast: one that
+        # may return costs about 1 G instructions on mathlib with PGO
         _not_found(what, id)
         return NONE
+
+    @inline(.never)
+    def _bind_hi(mut self, which: Int, id: UInt64, v: UInt32, what: StaticString) raises:
+        """Bind an id above max_id in the name (0), level (1) or expression
+        (2) table. Outside big_mode it is a raw id from the file: switch to
+        big_mode, and run() reads the line again."""
+        if not self.big_mode:
+            self.big_mode = True
+            raise Error("bigid")
+        var i = Int(id)
+        var key = self.big_keys[i - Int(self.max_id) - 1]
+        if which == 0:
+            _bind_hi_in(self.name_map, i, v, what, key)
+        elif which == 1:
+            _bind_hi_in(self.level_map, i, v, what, key)
+        else:
+            _bind_hi_in(self.expr_map, i, v, what, key)
 
     @always_inline
     def _name(mut self, id: UInt64) raises -> UInt32:
@@ -538,7 +588,8 @@ struct Parser[PAR: Bool](Movable):
         var idx = self.st[].count
         if idx >= self.st[].cap:
             raise Error("decline: too many expressions")
-        _bind(self.expr_map, id, UInt32(idx), "Expr", self.max_id)
+        if not _bind(self.expr_map, id, UInt32(idx), "Expr", self.max_id):
+            self._bind_hi(2, id, UInt32(idx), "Expr")
         self.st[].count += 1
         self.st[].set_node(idx, kind, a, b, c)
         self.st[].finish(idx)
@@ -640,7 +691,8 @@ struct Parser[PAR: Bool](Movable):
                 self.c_name_bytes.append(bp[unsafe_offset=off + i])
             return
         var nid = self.st[].name_str(parent, bp, off, n)
-        _bind(self.name_map, id, nid, "Name", self.max_id)
+        if not _bind(self.name_map, id, nid, "Name", self.max_id):
+            self._bind_hi(0, id, nid, "Name")
 
     def _on_name_num(mut self, id: UInt64, pre: UInt64, v: UInt64) raises:
         var parent = self._name(pre)
@@ -656,7 +708,8 @@ struct Parser[PAR: Bool](Movable):
             self.c_name_num.append(v)
             return
         var nid = self.st[].name_num(parent, v)
-        _bind(self.name_map, id, nid, "Name", self.max_id)
+        if not _bind(self.name_map, id, nid, "Name", self.max_id):
+            self._bind_hi(0, id, nid, "Name")
 
     def _on_level(mut self, id: UInt64, kind: UInt8, a: UInt64, b: UInt64) raises:
         var ra: UInt32
@@ -678,7 +731,8 @@ struct Parser[PAR: Bool](Movable):
             self.c_level_b.append(rb)
             return
         var lid = self.st[].level(kind, ra, rb)
-        _bind(self.level_map, id, lid, "Level", self.max_id)
+        if not _bind(self.level_map, id, lid, "Level", self.max_id):
+            self._bind_hi(1, id, lid, "Level")
 
     def _on_bvar(mut self, id: UInt64, idx: UInt64) raises:
         if idx >= UInt64(MAX_LBR):
@@ -775,7 +829,8 @@ struct Parser[PAR: Bool](Movable):
         comptime if Self.PAR:
             _ = self._put(id, E_COPY, e, 0, 0)
             return
-        _bind(self.expr_map, id, e, "Expr", self.max_id)
+        if not _bind(self.expr_map, id, e, "Expr", self.max_id):
+            self._bind_hi(2, id, e, "Expr")
 
     # ------------------------------------------------------------------
     # fast paths: canonical lean4export lines only; -1 means "not handled"
@@ -1145,7 +1200,7 @@ struct Parser[PAR: Bool](Movable):
                     if self._not_eol(_lit["}}"](p, j + 1, end, self.size)):
                         return False
                     if high and not utf8_valid(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p.unsafe_offset(r), length=j - r)):
-                        raise Error("decline: invalid UTF-8 in name")
+                        return False
                     self._on_name_str(i.value, pre.value, p, r, j - r)
                     return True
                 r = _lit[',"num":{"i":'](p, i.pos, end, self.size)
@@ -1269,23 +1324,165 @@ struct Parser[PAR: Bool](Movable):
     # ------------------------------------------------------------------
     # slow path: strict JSON, any key order
 
+    @inline(.never)
     def _u(self, tok: Int) raises -> UInt64:
-        """An integer field. Non-integers are invalid, except that numbers
-        written with a fraction or exponent are declined."""
+        """A numeric field that must fit in 64 bits."""
+        var over = False
+        var v = self._num(tok, over)
+        if over:
+            raise Error("decline: integer too large")
+        return v
+
+    @inline(.never)
+    def _uid(mut self, tok: Int) raises -> UInt64:
+        """An id field. The reference keys ids by any natural number: one
+        above max_id gets a slot above it (see big)."""
+        var over = False
+        var v = self._num(tok, over)
+        if not over and v <= self.max_id:
+            return v
+        comptime if Self.PAR:
+            _fallback()
+        # the slow path reads the rest of the file from now on (run())
+        self.big_mode = True
+        var key = self._digits(tok)
+        var k = self.big.get(key)
+        if k:
+            return self.max_id + 1 + k.value()
+        var n = UInt64(len(self.big))
+        self.big[key] = n
+        self.big_keys.append(key)
+        return self.max_id + 1 + n
+
+    def _req_id(mut self, obj: Int, key: StaticString) raises -> UInt64:
+        return self._uid(self._req(obj, key))
+
+    @inline(.never)
+    def _name_num(mut self, tok: Int) raises -> UInt64:
+        """The `i` of a Name.num: from BIG_NUM up, stored by its digits."""
+        var over = False
+        var v = self._num(tok, over)
+        if not over and v < BIG_NUM:
+            return v
+        comptime if Self.PAR:
+            _fallback()
+        return self.st[].nm[].big_num(self._digits(tok))
+
+    @inline(.never)
+    def _digits(self, tok: Int) raises -> String:
+        """The canonical decimal digits of a number field _num accepted."""
+        var p = self.p
+        var s = self.doc.start[tok]
+        var e = self.doc.end[tok]
+        if p[unsafe_offset=s] == 45:
+            s += 1
+        var out = String()
+        var decimals = 0
+        var i = s
+        var frac = False
+        while i < e and p[unsafe_offset=i] != 101 and p[unsafe_offset=i] != 69:
+            var c = p[unsafe_offset=i]
+            if c == 46:
+                frac = True
+            else:
+                if frac:
+                    decimals += 1
+                if out.byte_length() > 0 or c != 48:
+                    out += chr(Int(c))
+            i += 1
+        var shift = 0
+        if i < e:
+            i += 1
+            if p[unsafe_offset=i] == 43 or p[unsafe_offset=i] == 45:
+                i += 1
+            while i < e:
+                shift = shift * 10 + Int(p[unsafe_offset=i]) - 48
+                i += 1
+        if out.byte_length() == 0:
+            return String("0")
+        for _ in range(shift - decimals):
+            out += "0"
+        return out^
+
+    @inline(.never)
+    def _num(self, tok: Int, mut over: Bool) raises -> UInt64:
+        """An integer field, matched as the reference's `.num (n : Nat)`.
+        Lean's parser keeps a number as a mantissa and a decimal exponent
+        without normalizing: `1.5e1` is 15, but `0.0` and `10e-1` are
+        not natural numbers, and `-0` is 0."""
         var d = Pointer(to=self.doc)
         if d[].kind[tok] != 4:
             raise Error("invalid field: expected an integer")
+        var p = self.p
         var s = d[].start[tok]
         var e = d[].end[tok]
-        if self.p[unsafe_offset=s] == 45:
-            raise Error("invalid field: negative integer")
-        for i in range(s, e):
-            var c = self.p[unsafe_offset=i]
-            if c == 46 or c == 101 or c == 69:
-                raise Error("decline: integer written with a fraction or exponent")
-        if e - s > 19:
-            raise Error("decline: integer too large")
-        return d[].uint(tok)
+        var neg = p[unsafe_offset=s] == 45
+        if neg:
+            s += 1
+        var w = s
+        while w < e and _digit(p[unsafe_offset=w]):
+            w += 1
+        if w == e and not neg and e - s <= 19:
+            # plain digits, which JsonDoc checked: no overflow possible
+            var v = UInt64(0)
+            for i in range(s, e):
+                v = v * 10 + UInt64(p[unsafe_offset=i] - 48)
+            return v
+        var f0 = w
+        var f1 = w
+        if w < e and p[unsafe_offset=w] == 46:
+            f0 = w + 1
+            f1 = f0
+            while f1 < e and _digit(p[unsafe_offset=f1]):
+                f1 += 1
+        var decimals = f1 - f0
+        var shift = 0
+        var x = f1
+        if x < e:
+            x += 1
+            var eneg = p[unsafe_offset=x] == 45
+            if eneg or p[unsafe_offset=x] == 43:
+                x += 1
+            while x < e and p[unsafe_offset=x] == 48:
+                x += 1
+            var n = 0
+            while x < e:
+                n = min(n * 10 + Int(p[unsafe_offset=x]) - 48, 1_000_000)
+                x += 1
+            if eneg:
+                if n > 0:
+                    raise Error("invalid field: not a natural number")
+            else:
+                shift = n
+        if shift < decimals:
+            raise Error("invalid field: not a natural number")
+        if neg:
+            for i in range(s, f1):
+                var c = p[unsafe_offset=i]
+                if c != 46 and c != 48:
+                    raise Error("invalid field: negative integer")
+        # the mantissa's digits, then shift - decimals zeros
+        var v = UInt64(0)
+        var zeros = shift - decimals
+        var digits = 0
+        for i in range(s, f1):
+            if i == w:
+                continue
+            var c = UInt64(p[unsafe_offset=i]) - 48
+            if digits == 0 and c == 0:
+                continue
+            digits += 1
+            if digits > 20 or v > (UInt64.MAX - c) // 10:
+                over = True
+                return 0
+            v = v * 10 + c
+        if v != 0:
+            for _ in range(zeros):
+                if v > UInt64.MAX // 10:
+                    over = True
+                    return 0
+                v *= 10
+        return v
 
     def _req(self, obj: Int, key: StaticString) raises -> Int:
         var v = self.doc.field(obj, key)
@@ -1309,7 +1506,7 @@ struct Parser[PAR: Bool](Movable):
         var out = List[UInt32]()
         var e = self.doc.array_first(tok)
         while e >= 0:
-            var v = self._u(e)
+            var v = self._uid(e)
             out.append(self._level(v) if is_level else self._name(v))
             e = self.doc.array_next(tok, e)
         return out^
@@ -1322,15 +1519,15 @@ struct Parser[PAR: Bool](Movable):
         if nkeys == 2:
             var v = self.doc.field(0, "ie")
             if v >= 0:
-                self._slow_expr(self._u(v))
+                self._slow_expr(self._uid(v))
                 return
             v = self.doc.field(0, "in")
             if v >= 0:
-                self._slow_name(self._u(v))
+                self._slow_name(self._uid(v))
                 return
             v = self.doc.field(0, "il")
             if v >= 0:
-                self._slow_level(self._u(v))
+                self._slow_level(self._uid(v))
                 return
         elif nkeys == 1:
             var v = self.doc.field(0, "axiom")
@@ -1362,7 +1559,7 @@ struct Parser[PAR: Bool](Movable):
         var v = self.doc.field(0, "str")
         if v >= 0:
             var o = self._obj(v)
-            var pre = self._req_u(o, "pre")
+            var pre = self._req_id(o, "pre")
             var st = self._req(o, "str")
             if not self.doc.is_string(st):
                 raise Error("invalid Name.str")
@@ -1375,17 +1572,18 @@ struct Parser[PAR: Bool](Movable):
         v = self.doc.field(0, "num")
         if v >= 0:
             var o = self._obj(v)
-            self._on_name_num(id, self._req_u(o, "pre"), self._req_u(o, "i"))
+            var pre = self._req_id(o, "pre")
+            self._on_name_num(id, pre, self._name_num(self._req(o, "i")))
             return
         raise Error("Unknown export object")
 
     def _slow_level(mut self, id: UInt64) raises:
         var v = self.doc.field(0, "succ")
         if v >= 0:
-            return self._on_level(id, L_SUCC, self._u(v), 0)
+            return self._on_level(id, L_SUCC, self._uid(v), 0)
         v = self.doc.field(0, "param")
         if v >= 0:
-            return self._on_level(id, L_PARAM, self._u(v), 0)
+            return self._on_level(id, L_PARAM, self._uid(v), 0)
         var kind = L_MAX
         v = self.doc.field(0, "max")
         if v < 0:
@@ -1397,7 +1595,8 @@ struct Parser[PAR: Bool](Movable):
             raise Error("invalid Level.max")
         var a = self.doc.array_first(v)
         var b = self.doc.array_next(v, a)
-        self._on_level(id, kind, self._u(a), self._u(b))
+        var la = self._uid(a)
+        self._on_level(id, kind, la, self._uid(b))
 
     def _binder_info_ok(self, o: Int) raises:
         var bi = self._req(o, "binderInfo")
@@ -1411,29 +1610,29 @@ struct Parser[PAR: Bool](Movable):
         var v = self.doc.field(0, "app")
         if v >= 0:
             var o = self._obj(v)
-            return self._on_app(id, self._req_u(o, "fn"), self._req_u(o, "arg"))
+            return self._on_app(id, self._req_id(o, "fn"), self._req_id(o, "arg"))
         v = self.doc.field(0, "lam")
         if v < 0:
             v = self.doc.field(0, "forallE")
             if v >= 0:
                 var o = self._obj(v)
                 self._binder_info_ok(o)
-                return self._on_binder(id, E_PI, self._req_u(o, "name"), self._req_u(o, "type"), self._req_u(o, "body"))
+                return self._on_binder(id, E_PI, self._req_id(o, "name"), self._req_id(o, "type"), self._req_id(o, "body"))
         else:
             var o = self._obj(v)
             self._binder_info_ok(o)
-            return self._on_binder(id, E_LAM, self._req_u(o, "name"), self._req_u(o, "type"), self._req_u(o, "body"))
+            return self._on_binder(id, E_LAM, self._req_id(o, "name"), self._req_id(o, "type"), self._req_id(o, "body"))
         v = self.doc.field(0, "const")
         if v >= 0:
             var o = self._obj(v)
-            var n = self._req_u(o, "name")
+            var n = self._req_id(o, "name")
             var us = self._req(o, "us")
             if self.doc.kind[us] != 2:
                 raise Error("Expr.const invalid")
             self.ids.clear()
             var e = self.doc.array_first(us)
             while e >= 0:
-                var u = self._u(e)
+                var u = self._uid(e)
                 if u > 0xFFFF_FFFF:
                     raise Error("Level not found " + String(u))
                 self.ids.append(UInt32(u))
@@ -1444,18 +1643,18 @@ struct Parser[PAR: Bool](Movable):
             return self._on_bvar(id, self._u(v))
         v = self.doc.field(0, "sort")
         if v >= 0:
-            return self._on_sort(id, self._u(v))
+            return self._on_sort(id, self._uid(v))
         v = self.doc.field(0, "letE")
         if v >= 0:
             var o = self._obj(v)
             var nondep = self._req_bool(o, "nondep")
             return self._on_let(
-                id, self._req_u(o, "name"), self._req_u(o, "type"), self._req_u(o, "value"), self._req_u(o, "body"), nondep
+                id, self._req_id(o, "name"), self._req_id(o, "type"), self._req_id(o, "value"), self._req_id(o, "body"), nondep
             )
         v = self.doc.field(0, "proj")
         if v >= 0:
             var o = self._obj(v)
-            return self._on_proj(id, self._req_u(o, "typeName"), self._req_u(o, "idx"), self._req_u(o, "struct"))
+            return self._on_proj(id, self._req_id(o, "typeName"), self._req_u(o, "idx"), self._req_id(o, "struct"))
         v = self.doc.field(0, "natVal")
         if v >= 0:
             return self._on_nat(id, v)
@@ -1470,12 +1669,10 @@ struct Parser[PAR: Bool](Movable):
         v = self.doc.field(0, "mdata")
         if v >= 0:
             var o = self._obj(v)
-            var inner = self._req_u(o, "expr")
+            var inner = self._req_id(o, "expr")
             var data = self._req(o, "data")
             if self.doc.kind[data] != T_OBJ:
                 raise Error("Expr.mdata invalid")
-            if self.doc.num_fields(data) != 0:
-                raise Error("decline: non-empty mdata")
             self._on_mdata(id, inner)
             return
         raise Error("Unknown export object")
@@ -1528,13 +1725,13 @@ struct Parser[PAR: Bool](Movable):
     # declarations
 
     def _common(mut self, o: Int, kind: UInt8) raises -> Decl:
-        var name = self._name(self._req_u(o, "name"))
+        var name = self._name(self._req_id(o, "name"))
         var lps = self._id_array(self._req(o, "levelParams"), False)
         var d = Decl.blank(kind, name)
         var r = self.env.push_ids(lps)
         d.lparams_off = r[0]
         d.lparams_len = r[1]
-        d.type = self._expr(self._req_u(o, "type"))
+        d.type = self._expr(self._req_id(o, "type"))
         return d
 
     def _all(mut self, o: Int, mut d: Decl) raises:
@@ -1552,7 +1749,7 @@ struct Parser[PAR: Bool](Movable):
     def _decl_def(mut self, v: Int) raises:
         var o = self._obj(v)
         var d = self._common(o, D_DEF)
-        d.value = self._expr(self._req_u(o, "value"))
+        d.value = self._expr(self._req_id(o, "value"))
         var h = self._req(o, "hints")
         if self._str_is(h, "opaque"):
             d.hint = HINT_OPAQUE
@@ -1562,11 +1759,15 @@ struct Parser[PAR: Bool](Movable):
             var r = self.doc.field(h, "regular")
             if r < 0:
                 raise Error("defnInfo invalid")
-            var height = self._u(r)
-            if height > 0xFFFF_FFFF:
-                raise Error("decline: definition height too large")
+            # the reference keeps `level.toUInt32`: the value modulo 2^32
+            var over = False
+            var height = self._num(r, over)
+            if over:
+                height = 0
+                for c in self._digits(r).as_bytes():
+                    height = (height * 10 + UInt64(c - 48)) & 0xFFFF_FFFF
             d.hint = HINT_REGULAR
-            d.height = UInt32(height)
+            d.height = UInt32(height & 0xFFFF_FFFF)
         else:
             raise Error("defnInfo invalid")
         var sf = self._req(o, "safety")
@@ -1584,14 +1785,14 @@ struct Parser[PAR: Bool](Movable):
     def _decl_thm(mut self, v: Int) raises:
         var o = self._obj(v)
         var d = self._common(o, D_THM)
-        d.value = self._expr(self._req_u(o, "value"))
+        d.value = self._expr(self._req_id(o, "value"))
         self._all(o, d)
         self._add_decl(d)
 
     def _decl_opaque(mut self, v: Int) raises:
         var o = self._obj(v)
         var d = self._common(o, D_OPAQUE)
-        d.value = self._expr(self._req_u(o, "value"))
+        d.value = self._expr(self._req_id(o, "value"))
         d.safety = UNSAFE if self._req_bool(o, "isUnsafe") else SAFE
         self._all(o, d)
         self._add_decl(d)
@@ -1650,7 +1851,7 @@ struct Parser[PAR: Bool](Movable):
             var c = self._obj(e)
             var d = self._common(c, D_CTOR)
             d.block = block
-            d.n0 = self._name(self._req_u(c, "induct"))
+            d.n0 = self._name(self._req_id(c, "induct"))
             d.n1 = self._small(c, "cidx")
             d.n2 = self._small(c, "numParams")
             d.n3 = self._small(c, "numFields")
@@ -1677,9 +1878,9 @@ struct Parser[PAR: Bool](Movable):
             var x = self.doc.array_first(rules)
             while x >= 0:
                 var ro = self._obj(x)
-                self.env.rules.append(self._name(self._req_u(ro, "ctor")))
+                self.env.rules.append(self._name(self._req_id(ro, "ctor")))
                 self.env.rules.append(self._small(ro, "nfields"))
-                self.env.rules.append(self._expr(self._req_u(ro, "rhs")))
+                self.env.rules.append(self._expr(self._req_id(ro, "rhs")))
                 n += 1
                 x = self.doc.array_next(rules, x)
             d.list_len = UInt32(n)
@@ -1704,24 +1905,50 @@ struct Parser[PAR: Bool](Movable):
             self.line_no = 1
             stop = size
         var dropped = pos
-        while pos < stop:
-            self.line_no += 1
-            self.lines += 1
-            var end: Int
-            if pos + 160 <= size and self._fast_win(pos) != 0:
-                self.fast_lines += 1
-                end = self.line_end
-            elif self._fast(pos, size):
-                self.fast_lines += 1
-                end = self.line_end
-            else:
-                end = find_line_end(p, pos, size)
-                self._slow(pos, end)
-            pos = end + 1
+        var line = pos
+        try:
+            while pos < stop:
+                line = pos
+                self.line_no += 1
+                self.lines += 1
+                var end: Int
+                if pos + 160 <= size and self._fast_win(pos) != 0:
+                    self.fast_lines += 1
+                    end = self.line_end
+                elif self._fast(pos, size):
+                    self.fast_lines += 1
+                    end = self.line_end
+                else:
+                    end = find_line_end(p, pos, size)
+                    self._slow(pos, end)
+                    if self.big_mode:
+                        line = end + 1
+                        raise Error("bigmode")
+                pos = end + 1
+                comptime if not Self.PAR:
+                    if pos - dropped >= _DROP_BYTES:
+                        drop_pages(Int(p) + dropped, pos - dropped)
+                        dropped = pos
+        except e:
+            var m = String(e)
+            comptime if Self.PAR:
+                raise e^
+            if m != "bigid" and m != "bigmode":
+                raise e^
+            # an id above max_id: after it, only the slow path, which gives
+            # such ids their slots. A fast path stopped at one before
+            # binding anything ("bigid"), so that line is read again.
             comptime if not Self.PAR:
-                if pos - dropped >= _DROP_BYTES:
-                    drop_pages(Int(p) + dropped, pos - dropped)
-                    dropped = pos
+                if m == "bigid":
+                    self.line_no -= 1
+                    self.lines -= 1
+                pos = line
+                while pos < stop:
+                    self.line_no += 1
+                    self.lines += 1
+                    var end = find_line_end(p, pos, size)
+                    self._slow(pos, end)
+                    pos = end + 1
         comptime if not Self.PAR:
             self.dsum = List[UInt32]()
             self.dstamp = List[UInt32]()

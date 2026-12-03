@@ -1,0 +1,476 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>How a Lean kernel works, and how lojok beats nano-lean</title><style>
+:root{--bg:#fbfaf7;--fg:#1d1d1f;--muted:#5d5d66;--card:#ffffff;--line:#e3e1da;--accent:#2b59c3;--accent2:#b5462f;--ok:#1f7a3a;--bad:#b3261e;--hl:#fff1b8;--hl2:#d9ecff;--code:#f3f1ea;}
+@media (prefers-color-scheme: dark){:root{--bg:#15161a;--fg:#e8e6e1;--muted:#a3a3ad;--card:#1d1f25;--line:#2e3038;--accent:#8fb0ff;--accent2:#ff9e85;--ok:#6fd08c;--bad:#ff8a80;--hl:#5a4a12;--hl2:#1f3a5c;--code:#23252c;}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
+main{max-width:880px;margin:0 auto;padding:32px 22px 120px}
+h1{font-size:2.1em;line-height:1.2;margin:.2em 0 .3em}
+h2{font-size:1.55em;margin:2.2em 0 .5em;padding-top:.6em;border-top:1px solid var(--line)}
+h3{font-size:1.18em;margin:1.8em 0 .4em}
+p,li{max-width:72ch}
+a{color:var(--accent)}
+.lede{font-size:1.1em;color:var(--muted)}
+code,pre,.mono,.term,.nd{font-variant-ligatures:none;}
+code,pre,.mono{font-family:"JetBrains Mono","SF Mono",Menlo,Consolas,monospace;font-size:.88em}
+code{background:var(--code);padding:.08em .35em;border-radius:4px}
+pre{background:var(--code);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.45}
+pre code{background:none;padding:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:18px 0}
+.note{border-left:4px solid var(--accent);padding:8px 14px;background:var(--card);border-radius:0 8px 8px 0;margin:16px 0}
+.warn{border-left-color:var(--accent2)}
+.toc{columns:2;font-size:.95em}
+.toc a{text-decoration:none}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:.95em}
+th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.ok{color:var(--ok);font-weight:600}.bad{color:var(--bad);font-weight:600}
+.pipeline{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;margin:18px 0}
+.stage{flex:1 1 140px;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--card);opacity:.35;transition:opacity .5s,transform .5s,border-color .5s}
+.stage.on{opacity:1;transform:translateY(-2px);border-color:var(--accent)}
+.stage b{display:block;font-size:.95em}
+.stage span{font-size:.82em;color:var(--muted)}
+.arrow{align-self:center;color:var(--muted);font-size:1.3em}
+.trusted{outline:2px dashed var(--ok);outline-offset:2px}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+button{font:inherit;font-size:.88em;padding:6px 12px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);color:var(--bg);border-color:var(--accent)}
+.stepper .term{font-family:"JetBrains Mono",Menlo,Consolas,monospace;font-size:1.02em;background:var(--code);border-radius:8px;padding:14px 16px;min-height:3.2em;white-space:pre-wrap;transition:background .3s}
+.stepper .expl{min-height:4.5em;margin-top:10px}
+.stepper .count{font-size:.85em;color:var(--muted)}
+.stepper .fade{animation:fade .45s ease}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.hl{background:var(--hl);border-radius:3px;padding:0 2px}
+.nw{background:var(--hl2);border-radius:3px;padding:0 2px}
+.verdict{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;font-size:.9em}
+.verdict.ok{background:rgba(31,122,58,.12)}.verdict.bad{background:rgba(179,38,30,.12)}
+.dots{display:flex;gap:5px;margin:8px 0}
+.dots i{width:9px;height:9px;border-radius:50%;background:var(--line);display:block;cursor:pointer}
+.dots i.on{background:var(--accent)}
+.nd{font-family:"JetBrains Mono",Menlo,Consolas,monospace;font-size:.82em;background:var(--code);border-radius:8px;padding:8px 0;overflow-x:auto}
+.nd div{padding:2px 14px;white-space:pre;cursor:pointer;border-left:3px solid transparent}
+.nd div:hover,.nd div.on{background:var(--hl2);border-left-color:var(--accent)}
+.ndexp{min-height:3em;margin:8px 0 0;padding:8px 12px;border-radius:8px;background:var(--card);border:1px solid var(--line)}
+.bars{margin:14px 0}
+.bar{display:grid;grid-template-columns:150px 1fr 90px;gap:10px;align-items:center;margin:5px 0;font-size:.92em}
+.bar .track{background:var(--code);border-radius:5px;height:20px;overflow:hidden}
+.bar .fill{height:100%;width:0;background:var(--muted);border-radius:5px;transition:width 1.2s cubic-bezier(.2,.8,.2,1)}
+.bar.me .fill{background:var(--accent)}
+.bar .v{text-align:right;font-variant-numeric:tabular-nums}
+.asm{display:grid;grid-template-columns:1.5fr 1fr;gap:14px}
+@media (max-width:700px){.asm{grid-template-columns:1fr}.toc{columns:1}.bar{grid-template-columns:110px 1fr 70px}}
+.asm pre{margin:0;font-size:.74em;min-height:100%;white-space:pre}
+.asm .l{display:block;padding:0 4px;border-radius:3px;transition:background .2s;white-space:pre}
+.asm .l .small{font-size:.9em}
+.asm .l.on{background:var(--hl)}
+.counter{font-size:2em;font-variant-numeric:tabular-nums;font-weight:700;color:var(--accent)}
+.side{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media (max-width:700px){.side{grid-template-columns:1fr}}
+.box{border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--card)}
+.box h4{margin:0 0 6px;font-size:.95em}
+svg text{fill:var(--fg);font-family:inherit}
+.small{font-size:.86em;color:var(--muted)}
+.tag{font-size:.75em;padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted);margin-left:6px;vertical-align:middle}
+details{margin:10px 0}
+summary{cursor:pointer;color:var(--accent)}
+
+.asm>*,.side>*{min-width:0}
+main{overflow-x:hidden}
+</style></head><body><main>
+<header>
+<p class="small">lojok · explainer · 2 December 2026 · draft for review before anything is posted</p>
+<h1>How a Lean kernel checks a proof, and how lojok does it with fewer instructions</h1>
+<p class="lede">Written for a compiler engineer who has never looked inside a proof checker. Part 1 explains what a Lean kernel is, what goes in, what it does and what comes out, with real files you can run. Part 2 explains the arena benchmark, what "365.04 G" means, and where lojok's lead over nano-lean, the current leader, comes from.</p>
+</header>
+
+<nav class="card"><b>Contents</b>
+<ol class="toc">
+<li><a href="#p1">Part 1: what a kernel does</a></li>
+<li><a href="#pipeline">From Lean source to a verdict</a></li>
+<li><a href="#input">The input: an exported IR</a></li>
+<li><a href="#rules">The checking rules</a></li>
+<li><a href="#examples">Worked examples, step by step</a></li>
+<li><a href="#run">Run them yourself</a></li>
+<li><a href="#p2">Part 2: lojok against nano-lean</a></li>
+<li><a href="#score">How the arena scores</a></li>
+<li><a href="#instr">What "365.04 G" means</a></li>
+<li><a href="#engine">Where the instructions go</a></li>
+<li><a href="#why">Why lojok needs fewer</a></li>
+<li><a href="#parallel">Does it run in parallel?</a></li>
+<li><a href="#trust">Why the speed-ups are safe</a></li>
+<li><a href="#caveats">Caveats before posting</a></li>
+</ol></nav>
+
+<h2 id="p1">Part 1: what a Lean kernel does</h2>
+
+<p>Lean is a programming language and a proof assistant. A Lean proof is a program, and the theorem it proves is that program's type. "This proof is correct" means "this program has this type". The <b>kernel</b> is the part of Lean that decides this.</p>
+
+<p>The analogy that fits best for a compiler engineer: the Lean front end (the <i>elaborator</i>) is a huge, clever compiler front end. It runs tactics, solves for implicit arguments and does overload resolution. It lowers everything into a tiny, fully explicit core language. The kernel is a <b>type checker for that core IR</b>, a few thousand lines, deliberately simple. You do not have to trust the front end, because its output is re-checked. You only have to trust the kernel. That is why several independent kernels exist: if two kernels written separately agree, a bug in one of them is much less likely to let a false proof through.</p>
+
+<h3 id="pipeline">From Lean source to a verdict</h3>
+<p>Press play to step through the pipeline. The part with the dashed green outline is the trusted part.</p>
+<div class="card">
+<div class="pipeline" id="pipe">
+<div class="stage"><b>1. Lean source</b><span>theorem foo : 1 + 1 = 2 := by decide</span></div><div class="arrow">→</div>
+<div class="stage"><b>2. Elaborator</b><span>Lean's front end: tactics, inference, notation. Large, not trusted.</span></div><div class="arrow">→</div>
+<div class="stage"><b>3. Core declarations</b><span>Fully explicit terms in the core type theory.</span></div><div class="arrow">→</div>
+<div class="stage"><b>4. lean4export</b><span>Writes them out as NDJSON, one record per line.</span></div><div class="arrow">→</div>
+<div class="stage trusted"><b>5. Kernel (lojok)</b><span>Re-checks every declaration from scratch.</span></div><div class="arrow">→</div>
+<div class="stage"><b>6. Verdict</b><span>Exit code 0 accept, 1 reject, 2 decline.</span></div>
+</div>
+<p class="small" id="pipetext">Press play.</p>
+<div class="btns"><button class="primary" id="pipeplay">▶ Play</button></div>
+</div>
+
+<h3 id="input">The input: an exported IR</h3>
+<p>lojok never sees Lean source. It reads the output of <code>lean4export</code>: an NDJSON file in which every line defines one numbered object. There are three tables, and later lines refer to earlier ones by number, much like an SSA value table:</p>
+<ul>
+<li><b>names</b> (<code>"in"</code>): hierarchical names such as <code>Nat.add</code>, built one component at a time;</li>
+<li><b>universe levels</b> (<code>"il"</code>): small expressions over <code>0</code>, <code>succ</code>, <code>max</code>, <code>imax</code> and level parameters;</li>
+<li><b>expressions</b> (<code>"ie"</code>): the terms themselves, as a DAG. The exporter already shares common subterms.</li>
+</ul>
+<p>Then come the <b>declarations</b>: definitions, theorems, axioms and inductive types. Each one names its type, and usually its value, by expression number.</p>
+<p>Here is the whole of the arena's first tutorial test, <code>def basicDef : Type := Prop</code>. Click a line to see what it means.</p>
+<div class="nd" id="ndbasic"></div>
+<div class="ndexp" id="ndbasicexp">Click a line.</div>
+
+<p>Expressions have only a handful of forms. This is the entire core language:</p>
+<table>
+<tr><th>Form</th><th>Example</th><th>Compiler analogy</th></tr>
+<tr><td><code>sort u</code></td><td><code>Prop</code> = Sort 0, <code>Type</code> = Sort 1</td><td>the type of types, indexed by a universe level so that <code>Type : Type</code> cannot happen</td></tr>
+<tr><td><code>const name [levels]</code></td><td><code>Nat.add</code></td><td>a reference to a global symbol</td></tr>
+<tr><td><code>bvar i</code></td><td><code>#0</code></td><td>a local variable as a de Bruijn index: "the binder <i>i</i> levels out"</td></tr>
+<tr><td><code>app f a</code></td><td><code>f x</code></td><td>a call with one argument (calls are curried)</td></tr>
+<tr><td><code>lam x : A, b</code></td><td><code>fun x => b</code></td><td>an anonymous function</td></tr>
+<tr><td><code>forallE x : A, B</code></td><td><code>(x : A) → B</code></td><td>a function <i>type</i>, where B may mention x (a dependent type)</td></tr>
+<tr><td><code>letE</code>, <code>proj</code>, literals</td><td><code>let x := v; b</code>, <code>p.1</code>, <code>42</code>, <code>"hi"</code></td><td>let-binding, struct field access, natural-number and string constants</td></tr>
+</table>
+<p>The one surprising thing is that <b>types are ordinary expressions</b>. <code>Nat → Nat</code> is a term like any other, and so is the statement <code>1 + 1 = 2</code>. A function can compute a type. So to compare two types, the kernel may first have to <b>run code</b>.</p>
+
+<h3 id="rules">The checking rules</h3>
+<p>For each declaration <code>name : T := v</code>, in order, the kernel does four things:</p>
+<ol>
+<li><b>T must be a type.</b> Infer the type of <code>T</code>; after reduction it must be some <code>Sort u</code>. (For a theorem, it must be <code>Prop</code>.)</li>
+<li><b>Infer the type of v.</b> This is structural, like a type checker for a typed lambda calculus. A variable has the type of its binder. An application <code>f a</code> needs <code>f : (x : A) → B</code> and <code>a : A</code>, and then has type <code>B[x := a]</code>.</li>
+<li><b>Check definitional equality.</b> The inferred type must be <i>definitionally equal</i> to <code>T</code>: equal after evaluating both as far as needed. This is where almost all the time goes.</li>
+<li><b>Add the declaration to the environment</b>, so that later declarations can use it. Only checked declarations are visible.</li>
+</ol>
+<p>Definitional equality uses a small set of rewrite rules, which a compiler engineer will recognise:</p>
+<table>
+<tr><th>Rule</th><th>What it does</th><th>Compiler analogy</th></tr>
+<tr><td>β (beta)</td><td><code>(fun x => b) a</code> → <code>b[x := a]</code></td><td>inlining a call to a lambda</td></tr>
+<tr><td>δ (delta)</td><td>replace a constant by its definition</td><td>inlining a global function</td></tr>
+<tr><td>ι (iota)</td><td><code>Nat.rec z s (succ n)</code> → <code>s n (Nat.rec z s n)</code></td><td>evaluating a match on a known constructor</td></tr>
+<tr><td>ζ (zeta)</td><td><code>let x := v; b</code> → <code>b[x := v]</code></td><td>let-inlining</td></tr>
+<tr><td>η (eta)</td><td><code>fun x => f x</code> equals <code>f</code></td><td>removing a trivial wrapper</td></tr>
+<tr><td>proof irrelevance</td><td>any two proofs of the same proposition are equal</td><td>none: proofs carry no data, so they are never compared</td></tr>
+<tr><td>literals</td><td><code>2^64 * 3</code> on <code>Nat</code> literals is computed with bignums</td><td>constant folding, allowed only for Nat and String, as in the official kernel</td></tr>
+</table>
+<p>Inductive types (such as <code>Nat</code>, <code>List</code> or <code>Eq</code>) get extra checks. Each constructor must be well-typed, the type may only occur <i>positively</i> in its own constructors (otherwise you could build a paradox), and the generated recursor, the eliminator that does "match", must have exactly the right type.</p>
+<p>The output is just an exit code and one line of text: <code>0</code> and "accepted" when everything checks; <code>1</code> and the first failing declaration with the reason; <code>2</code> for "I decline to decide": an input whose official verdict lojok cannot reproduce, which it never answers with a guess; <code>3</code> when it runs out of memory or detects an internal error. <b>A false accept is the worst possible outcome</b>: it would mean that a false theorem is certified.</p>
+
+<h3 id="examples">Worked examples, step by step</h3>
+<p>Each example is a real arena test file, and the result shown is lojok's actual output. The steps follow the rules above; the real kernel interleaves them in a slightly different order, but it reaches the same result. Use ◀ ▶ or play.</p>
+<div id="steppers"></div>
+
+<h3 id="run">Run them yourself</h3>
+<p>All five files are in the repository under <code>tests/arena/</code> (fetched by <code>scripts/fetch_tests.sh</code>). You can also download them here: <span id="dl"></span>.</p>
+<pre><code>cd ~/dev/mojok
+scripts/build.sh                                   # build/lojok
+build/lojok tests/arena/good/tutorial/001_basicDef.ndjson; echo "exit $?"
+#   accepted
+#   exit 0
+build/lojok tests/arena/bad/tutorial/002_badDef.ndjson; echo "exit $?"
+#   rejected: 'badDef': declaration type mismatch
+#   exit 1
+build/lojok --trace tests/arena/good/tutorial/031_peano2.ndjson
+#   check 0 PN nodes 55
+#   ...
+#   check 7 peano2 nodes 55
+#   accepted
+LOJOK_ENGINE=ref build/lojok tests/arena/good/tutorial/031_peano2.ndjson   # slow reference engine only
+build/lojok --stats tests/generated/init.ndjson    # a real library: about 60,000 declarations</code></pre>
+
+<h2 id="p2">Part 2: how lojok beats nano-lean</h2>
+
+<h3 id="score">How the arena scores</h3>
+<p>The <a href="https://arena.lean-lang.org">Lean Kernel Arena</a> runs every checker on about 280 test files on identical cloud machines (8 vCPUs, 16 GB of RAM). Checkers are ranked by, in order:</p>
+<ol>
+<li>the number of bad tests that were not rejected (a false accept is the worst failure);</li>
+<li>the number of good tests that were not accepted;</li>
+<li>the <b>number of instructions needed to check mathlib</b>, Lean's big mathematics library: 5.9 GB of NDJSON, about 740,000 declarations;</li>
+<li>the number of declines.</li>
+</ol>
+<p>lojok gives the official verdict on every test it decides. It declines none of the arena tests and times out on only two corner cases, so like the other top checkers it is ranked by the mathlib count.</p>
+
+<p><b>nano-lean</b>, from scratch: it is a kernel written in Rust and currently first in the arena. It has a fast NDJSON parser. Its checker <i>evaluates</i> terms into values instead of rewriting syntax trees (explained <a href="#engine">below</a>), numbers and caches those values, checks declarations in an order that keeps related ones together, and learns shortcuts for definitions that it unfolds often. It is compiled with profile-guided optimisation and runs 4 threads in the arena. lojok borrowed many of these ideas from it, so the two have the same basic shape.</p>
+<div class="note warn"><b>Instructions, not speed.</b> The ranking counts instructions, and lojok is probably <i>not</i> faster in wall time. On this machine, which other jobs kept busy, lojok took about 4.6 minutes of wall time (4.5 minutes of CPU) for mathlib on one thread. The arena reports 37.7 s of wall time and 123 s of CPU time for nano-lean on 4 threads. lojok has not been timed on an idle machine, but its large caches make it wait for memory more, so it likely retires fewer instructions per cycle.</div>
+
+<p>Mathlib, user-space instructions in billions, lower is better:</p>
+<div class="bars" id="bars"></div>
+<p class="small">All bars except lojok's come from the arena's published results (snapshot of 30 November 2026). lojok's figure was measured on this machine with the same build steps the arena uses; it has <b>not</b> been measured in the arena yet. On this machine nano-lean needs 374.1 G, so the like-for-like lead is 9.1 G (2.4%).</p>
+
+<p>Other arena corpora, same build, in billions of instructions:</p>
+<table><tr><th>Test</th><th class="n">lojok</th><th class="n">nano-lean</th><th>Best other checker</th><th class="n">lojok's place</th></tr><tr><td>mathlib</td><td class="n"><b>365.0</b></td><td class="n">377.8</td><td>nano-lean 377.8</td><td class="n">1 of 26</td></tr><tr><td>init</td><td class="n"><b>17.9</b></td><td class="n">23.2</td><td>nano-lean 23.2</td><td class="n">1 of 29</td></tr><tr><td>std</td><td class="n"><b>31.1</b></td><td class="n">38.0</td><td>nano-lean 38.0</td><td class="n">1 of 28</td></tr><tr><td>cedar</td><td class="n"><b>50.3</b></td><td class="n">58.9</td><td>nano-lean 58.9</td><td class="n">1 of 24</td></tr><tr><td>cslib</td><td class="n"><b>124.3</b></td><td class="n">134.8</td><td>nano-lean 134.8</td><td class="n">1 of 28</td></tr><tr><td>navier-stokes-euler</td><td class="n"><b>87.0</b></td><td class="n">98.3</td><td>nano-lean 98.3</td><td class="n">1 of 28</td></tr><tr><td>con-leche</td><td class="n"><b>50.2</b></td><td class="n">57.1</td><td>gruszka 55.3</td><td class="n">1 of 28</td></tr><tr><td>reachability</td><td class="n"><b>11.5</b></td><td class="n">11.2</td><td>gruszka 10.4</td><td class="n">3 of 30</td></tr><tr><td>perf/grind-ring-5</td><td class="n"><b>1.4</b></td><td class="n">1.3</td><td>nano-lean 1.3</td><td class="n">3 of 30</td></tr><tr><td>perf/grind-field-kernel-cancel</td><td class="n"><b>3.3</b></td><td class="n">12.9</td><td>rpylean 6.1</td><td class="n">1 of 30</td></tr><tr><td>init-prelude</td><td class="n"><b>0.18</b></td><td class="n">0.15</td><td>nano-lean 0.15</td><td class="n">2 of 31</td></tr></table><p class="small">lojok measured here at one thread; the others from the arena. Only mathlib affects the ranking.</p>
+
+<h3 id="instr">What "365.04 G" means</h3>
+<p><b>365.04 G is 365,040,000,000 machine instructions</b>: the number of x86-64 instructions that the CPU <i>retired</i> (fully executed) while lojok checked mathlib, counting only user space and summing over all of the process's threads. It is read from the CPU's hardware performance counter:</p>
+<pre><code># 1. build as the arena does: scripts/arena-build.sh inside the arena's nix shell
+#    (here: in Docker with Ubuntu 22.04 and the arena's flake). It makes the plain
+#    build, then replaces build/lojok with the PGO build made with LLVM 23.
+# 2. copy that binary out and run it on the host, through the host's dynamic loader:
+perf stat -e instructions:u ./lojok-arena tests/generated/mathlib.ndjson
+#   365,039,784,948      instructions:u
+# a plain scripts/build.sh binary, without PGO, needs about 434 G</code></pre>
+<p>An "instruction" is one line of assembly: a <code>mov</code>, an <code>add</code>, a <code>cmp</code> plus a conditional jump, a 64-byte AVX-512 compare. Below is the real start of one of lojok's hot functions, <code>intern_spine_st</code>, which looks up a list of values (the arguments of an application) in a hash table. On the right is what Mojo compiled it to; the link from each instruction to a source line is the compiler's own debug line table (<code>objdump -dl</code> on a build with line tables, without PGO). Press play to retire the instructions of a call with three items.</p>
+<div class="card">
+<div class="asm">
+<pre id="mojosrc"></pre>
+<pre id="asmsrc"></pre>
+</div>
+<p><span class="counter" id="icount">0</span> <span class="small">instructions retired so far in this call. Checking mathlib retires 365,039,784,948.</span></p>
+<p class="small" id="asmtext">The highlighted Mojo line is the one the current instruction implements.</p>
+<div class="btns"><button class="primary" id="asmplay">▶ Play</button><button id="asmreset">Reset</button></div>
+</div>
+<p>Why count instructions instead of measuring time?</p>
+<ul>
+<li><b>It is reproducible.</b> Two runs of the same binary on the same input differ by about 0.001%. Wall time on a shared cloud machine varies with load, and that noise can be larger than the gap between the top checkers.</li>
+<li><b>It is not time.</b> An instruction that waits for a cache miss costs hundreds of cycles, and an addition costs a fraction of one. A program can need fewer instructions and still be slower. The metric also rewards wide SIMD: one AVX-512 instruction compares 64 bytes. lojok's NDJSON parser relies on this.</li>
+<li><b>Kernel time is not counted.</b> The <code>:u</code> means user mode only. Page faults and the OS zeroing fresh memory are free under this metric, so lojok can reserve large zero-filled tables without paying for them.</li>
+<li><b>Threads do not help.</b> Instructions are summed over threads, so splitting the work across cores lowers wall time but raises the count. For lojok the increase is large; see <a href="#parallel">below</a>.</li>
+</ul>
+
+<h3 id="engine">Where the instructions go: two ways to compute</h3>
+<p>Checking definitional equality means running code: unfolding definitions and applying functions. There are two classic ways to do it, and the choice decides the instruction count by an order of magnitude.</p>
+<div class="side">
+<div class="box"><h4>Substitution (the official kernel, lojok's reference engine)</h4><p class="small">Apply <code>fun x => body</code> to an argument by building a new copy of <code>body</code> with the argument pasted in for <code>x</code>. Like inlining by copying the function's IR. Every application allocates and rewrites a tree.</p></div>
+<div class="box"><h4>Evaluation, or "normalisation by evaluation" (nano-lean, lojok's fast engine)</h4><p class="small">Never rewrite the term. Interpret it with an <i>environment</i> that maps variables to values, as an interpreter with closures does. Applying a function pushes one pointer onto its environment. Values are numbered, as in global value numbering, so equal values have equal ids and compare in O(1).</p></div>
+</div>
+<div id="nbestepper"></div>
+<p>lojok has both engines. The fast evaluating engine checks everything first. The simple substitution engine, a straight port of the official kernel's rules, takes over whenever the fast one gives up. On mathlib the reference engine alone would need about 6,778 G; the fast engine brought that down step by step:</p>
+<div class="bars" id="journey"></div>
+<p class="small">The first five bars are builds without profile-guided optimisation; the last three use it. Each step was verified as described in <a href="#trust">"Why the speed-ups are safe"</a>.</p>
+
+<p>Where the remaining instructions go, from a callgrind profile of mathlib (a build without PGO, 437.3 G in total):</p>
+<table>
+<tr><th>Part</th><th class="n">Instructions</th><th class="n">Share</th></tr>
+<tr><td>Evaluating expressions to values (with cache lookups)</td><td class="n">121 G</td><td class="n">28%</td></tr>
+<tr><td>Creating and interning values, closures and environments</td><td class="n">92 G</td><td class="n">21%</td></tr>
+<tr><td>Type inference</td><td class="n">63 G</td><td class="n">15%</td></tr>
+<tr><td>Loading the 5.9 GB of NDJSON</td><td class="n">42 G</td><td class="n">10%</td></tr>
+<tr><td>Everything else: equality checks, unfolding, recursors, inductive types, …</td><td class="n">119 G</td><td class="n">27%</td></tr>
+</table>
+<p>No single function dominates: the largest, the evaluation of a cache miss, has 22% of its own cost. In this profile there are about 526 million calls to the evaluator, 284 million of them cache misses. Most remaining gains from tuning are small.</p>
+
+<h3 id="why">Why lojok needs fewer instructions than nano-lean</h3>
+<p>Short answer: the two use the same architecture, and lojok ends up about 2.4% lower through differences of degree and a few techniques of its own. No experiment has split the 2.4% between them, so the table does not rank them. Each row says whether nano-lean does the same thing, according to our notes on its source (<code>docs/prior-art.md</code>).</p>
+<table>
+<tr><th>Technique</th><th>What it is</th><th>nano-lean</th></tr>
+<tr><td><b>Evaluation instead of substitution</b></td><td>Terms are interpreted into values with environments, values are numbered (hash-consed), and each value remembers its normal forms.</td><td>Same idea. It is the main reason both need about 26 times fewer instructions than the official kernel (9,815 G).</td></tr>
+<tr><td><b>Much larger caches that live longer</b></td><td>lojok keeps up to 2<sup>25</sup> values (33 million) with their caches across declarations, in a "session", like an arena allocator that is reset when full. Peak memory on mathlib is about 10 GB.</td><td>Different in degree: its tables have 2<sup>12</sup> to 2<sup>16</sup> slots and its per-worker arena is reset after a declaration once it passes 64 MiB. It uses 5.3 GB. A sign that this matters: nano-lean's learned shortcuts are worth 91 G to it, but the same feature is worth only 7 G to lojok, because lojok's caches already skip most of that work.</td></tr>
+<tr><td><b>Caches that ignore irrelevant context</b></td><td>The result of evaluating <code>e</code> in environment <code>E</code> is reused in environment <code>E′</code> if they agree on the variables that <code>e</code> reads. Environments are trimmed to those variables. Memoisation keyed only on the inputs a function actually reads.</td><td>lojok only, as far as our notes go: nano-lean keys open terms by the exact environment.</td></tr>
+<tr><td><b>A loader that compares 32 to 64 bytes at a time</b></td><td>SIMD scanning of the NDJSON, no hash-consing of exported terms (the exporter already shares them), and hashes computed only when needed. Loading mathlib costs 43.3 G.</td><td>Similar design with 8-byte words; it costs 44.0 G. A 0.7 G difference.</td></tr>
+<tr><td><b>One thread</b></td><td>lojok runs single-threaded in the arena, because its count rises by 27% on 4 threads.</td><td>Runs 4 threads at almost no cost: 374.1 G on four against 373.8 G on one. So the choice of thread count explains very little of the gap.</td></tr>
+<tr><td>Skipping arguments that cannot matter</td><td>When comparing <code>f a b</code> with <code>f a′ b′</code>, arguments that <code>f</code>'s body never reads, and proofs, are not compared.</td><td>Same.</td></tr>
+<tr><td>Dependency order</td><td>Each declaration is checked right after the ones it uses, so their values are still cached. The verdict is still reported in file order. Worth 35 G to lojok.</td><td>Same; lojok copied it.</td></tr>
+<tr><td>Learned shortcuts ("derived rules")</td><td>A definition unfolded 32 times gets a compiled decision tree.</td><td>Same; lojok copied it.</td></tr>
+<tr><td>Profile-guided optimisation</td><td>Mojo has no PGO flag, so lojok's build takes Mojo's LLVM IR and optimises it with LLVM 23 and a context-sensitive profile (434.2 G → 365.0 G, −16%).</td><td>Also built with PGO.</td></tr>
+</table>
+<p>Where nano-lean is better: it checks inductive types much more cheaply (lojok uses its slow reference engine for them; in an earlier measurement that part cost lojok about 25 G and nano-lean about 3 G), and it needs about half the memory. lojok's count also hardly depends on which CPU features the build may use (372–376 G across three targets on 28 November), while nano-lean's varies from 374 G to 446 G. The arena's machines currently behave like the most favourable target for nano-lean.</p>
+
+<h3 id="parallel">Does it run in parallel?</h3>
+<p>Yes, with <code>-j N</code>, but it costs instructions, so lojok runs one thread in the arena.</p>
+<ul>
+<li><b>Loading</b>: the file is cut into chunks that threads parse in parallel; one thread stitches them together in file order.</li>
+<li><b>Checking</b>: declarations whose dependencies are done are handed to worker threads. Each worker has its own value store and caches, so the hot path takes no locks. The shared environment is frozen once published. Inductive types are checked by the main thread.</li>
+<li><b>Same answer for any thread count.</b> The verdict is always the first failing declaration in file order, never "whichever thread failed first". A script compares <code>-j 1</code> against <code>-j 3</code> and <code>-j 8</code>, with chunk sizes down to one byte, on 410 test files after every change: no difference.</li>
+<li><b>The cost</b>, mathlib with the arena-style build, measured on this busy machine:
+<table>
+<tr><th>Threads</th><th class="n">Instructions</th><th class="n">vs one thread</th><th class="n">Wall time</th><th class="n">Peak memory</th></tr>
+<tr><td>1</td><td class="n">365.0 G</td><td class="n"></td><td class="n">about 280 s</td><td class="n">9.7 GiB</td></tr>
+<tr><td>4</td><td class="n">464.6 G</td><td class="n">+27%</td><td class="n">259 s</td><td class="n">10.0 GiB</td></tr>
+<tr><td>8</td><td class="n">485.4 G</td><td class="n">+33%</td><td class="n">211 s</td><td class="n">11.6 GiB</td></tr>
+</table>
+Each worker gets a smaller share of the cache budget and cannot see the others' caches, so it redoes work that one thread would find cached. The main thread also checks inductive types without the fast engine. The wall times are poor because other jobs kept the machine's cores busy; they say little about an idle machine.</li>
+<li><b>When it helps</b>: lojok accepted the 62 GB export of the formal proof of the Riemann Hypothesis released on 20 November 2026 (<a href="https://math.mit.edu/~drew/grh/">the files and other checkers' results</a>). It took 66 minutes of wall time on 8 threads on the busy machine, and 2.8 hours of CPU time. For comparison, the people who verified the proof report 9 to 48 hours for Lean's own kernel on one thread, depending on its allocator settings. Two caveats. lojok only type-checks the export: it does not compare the theorem statements with the separate "challenge" file or check which axioms are used, which Lean's comparator tool did. And 16 of its 1.47 million declarations fell back to the slow reference engine, which accepted them; the four that were logged had hit the fast engine's step budget.</li>
+</ul>
+
+<h3 id="trust">Why the speed-ups are safe</h3>
+<ul>
+<li><b>The fast engine may only accept.</b> If it fails, gives up, or meets anything unusual, the slow reference engine checks that declaration from scratch and its answer counts. So every rejection comes from code that follows the official kernel's rules.</li>
+<li><b>Every cache can be audited.</b> Each cache has a verification mode that recomputes every hit without the cache and counts disagreements. On mathlib, about 394 million hits were recomputed in two different ways: 0 mismatches. The same holds for seven other libraries.</li>
+<li><b>A test suite of 417 files</b>, including all of the arena's tests and many hand-made "bad" files that must be rejected. Every change runs all of it.</li>
+<li><b>The reference is Lean's own checker</b> at version 4.36.0, the version that produced the arena's files. It and the arena's newer official-nightly checker disagree on 9 purpose-built corner cases; lojok follows 4.36.0.</li>
+</ul>
+
+<h3 id="caveats">Caveats before posting</h3>
+<ul>
+<li>365.04 G is measured on this machine (AMD Zen 5) with the arena's build steps. It is not an arena result yet. The lead of 2.4% is small enough that a different runner CPU could change it.</li>
+<li>The arena build downloads LLVM 23. If that download failed, the build would fall back to the plain build without PGO, which needs about 434 G and would lose to nano-lean.</li>
+<li>lojok uses about 10 GB of memory on mathlib (12 GB with 8 threads), about twice nano-lean's, on a 16 GB machine.</li>
+<li>lojok times out on two corner cases where Lean 4.36.0's checker never finishes either (the arena's newer official-nightly checker accepts them). Two arena tests forge the <code>all</code> list of an inductive type. There the official verdict depends on the order in which Lean's replay visits names, which follows their hash values, so lojok reproduces that order to reject them as the official checker does.</li>
+<li>lojok is probably slower than nano-lean in wall time (see the note under "How the arena scores"), and it has not been timed on an idle machine. Wall time does not affect the ranking.</li>
+</ul>
+</main><script>
+const DATA = {"basic":"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\",\"version\":\"4.36.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"basicDef\"}}\n{\"il\":1,\"succ\":0}\n{\"ie\":0,\"sort\":1}\n{\"ie\":1,\"sort\":0}\n{\"def\":{\"all\":[1],\"hints\":\"opaque\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":1}}\n","bad":"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\",\"version\":\"4.36.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"badDef\"}}\n{\"ie\":0,\"sort\":0}\n{\"il\":1,\"succ\":0}\n{\"ie\":1,\"sort\":1}\n{\"def\":{\"all\":[1],\"hints\":\"opaque\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":1}}\n","self":"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\",\"version\":\"4.36.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"selfProof\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"p\"}}\n{\"ie\":0,\"sort\":0}\n{\"bvar\":0,\"ie\":1}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":2,\"type\":0},\"ie\":2}\n{\"const\":{\"name\":1,\"us\":[]},\"ie\":3}\n{\"thm\":{\"all\":[1],\"levelParams\":[],\"name\":1,\"type\":2,\"value\":3}}\n","beta":"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\",\"version\":\"4.36.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"constType\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"a\"}}\n{\"in\":3,\"str\":{\"pre\":2,\"str\":\"_@\"}}\n{\"in\":4,\"str\":{\"pre\":3,\"str\":\"_internal\"}}\n{\"in\":5,\"str\":{\"pre\":4,\"str\":\"_hyg\"}}\n{\"in\":6,\"num\":{\"i\":0,\"pre\":5}}\n{\"il\":1,\"succ\":0}\n{\"ie\":0,\"sort\":1}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":6,\"type\":0},\"ie\":1}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":6,\"type\":0},\"ie\":2}\n{\"in\":7,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"in\":8,\"str\":{\"pre\":0,\"str\":\"y\"}}\n{\"bvar\":1,\"ie\":3}\n{\"ie\":4,\"lam\":{\"binderInfo\":\"default\",\"body\":3,\"name\":8,\"type\":0}}\n{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":4,\"name\":7,\"type\":0}}\n{\"def\":{\"all\":[1],\"hints\":\"opaque\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":2,\"value\":5}}\n{\"in\":9,\"str\":{\"pre\":0,\"str\":\"betaReduction\"}}\n{\"const\":{\"name\":1,\"us\":[]},\"ie\":6}\n{\"ie\":7,\"sort\":0}\n{\"app\":{\"arg\":7,\"fn\":6},\"ie\":8}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":7,\"name\":6,\"type\":7},\"ie\":9}\n{\"app\":{\"arg\":9,\"fn\":8},\"ie\":10}\n{\"in\":10,\"str\":{\"pre\":0,\"str\":\"p\"}}\n{\"bvar\":0,\"ie\":11}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":11,\"name\":10,\"type\":7},\"ie\":12}\n{\"def\":{\"all\":[9],\"hints\":\"opaque\",\"levelParams\":[],\"name\":9,\"safety\":\"safe\",\"type\":10,\"value\":12}}\n","peano":"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\",\"version\":\"4.36.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"PN\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"u_1\"}}\n{\"il\":1,\"param\":2}\n{\"il\":2,\"succ\":1}\n{\"il\":3,\"imax\":[2,1]}\n{\"ie\":0,\"sort\":3}\n{\"in\":3,\"str\":{\"pre\":0,\"str\":\"α\"}}\n{\"ie\":1,\"sort\":1}\n{\"in\":4,\"str\":{\"pre\":0,\"str\":\"a\"}}\n{\"in\":5,\"str\":{\"pre\":4,\"str\":\"_@\"}}\n{\"in\":6,\"str\":{\"pre\":5,\"str\":\"_internal\"}}\n{\"in\":7,\"str\":{\"pre\":6,\"str\":\"_hyg\"}}\n{\"in\":8,\"num\":{\"i\":0,\"pre\":7}}\n{\"bvar\":0,\"ie\":2}\n{\"bvar\":1,\"ie\":3}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":8,\"type\":2},\"ie\":4}\n{\"bvar\":2,\"ie\":5}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":5,\"name\":8,\"type\":3},\"ie\":6}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":6,\"name\":8,\"type\":4},\"ie\":7}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":7,\"name\":3,\"type\":1},\"ie\":8}\n{\"def\":{\"all\":[1],\"hints\":{\"regular\":1},\"levelParams\":[2],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":8}}\n{\"in\":9,\"str\":{\"pre\":1,\"str\":\"succ\"}}\n{\"const\":{\"name\":1,\"us\":[1]},\"ie\":9}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":9,\"name\":8,\"type\":9},\"ie\":10}\n{\"in\":10,\"str\":{\"pre\":0,\"str\":\"n\"}}\n{\"in\":11,\"str\":{\"pre\":0,\"str\":\"s\"}}\n{\"in\":12,\"str\":{\"pre\":0,\"str\":\"z\"}}\n{\"bvar\":3,\"ie\":11}\n{\"app\":{\"arg\":5,\"fn\":11},\"ie\":12}\n{\"app\":{\"arg\":3,\"fn\":12},\"ie\":13}\n{\"app\":{\"arg\":2,\"fn\":13},\"ie\":14}\n{\"app\":{\"arg\":14,\"fn\":3},\"ie\":15}\n{\"ie\":16,\"lam\":{\"binderInfo\":\"default\",\"body\":15,\"name\":12,\"type\":3}}\n{\"ie\":17,\"lam\":{\"binderInfo\":\"default\",\"body\":16,\"name\":11,\"type\":4}}\n{\"ie\":18,\"lam\":{\"binderInfo\":\"default\",\"body\":17,\"name\":3,\"type\":1}}\n{\"ie\":19,\"lam\":{\"binderInfo\":\"default\",\"body\":18,\"name\":10,\"type\":9}}\n{\"def\":{\"all\":[9],\"hints\":{\"regular\":2},\"levelParams\":[2],\"name\":9,\"safety\":\"safe\",\"type\":10,\"value\":19}}\n{\"in\":13,\"str\":{\"pre\":1,\"str\":\"zero\"}}\n{\"ie\":20,\"lam\":{\"binderInfo\":\"default\",\"body\":2,\"name\":12,\"type\":3}}\n{\"ie\":21,\"lam\":{\"binderInfo\":\"default\",\"body\":20,\"name\":11,\"type\":4}}\n{\"ie\":22,\"lam\":{\"binderInfo\":\"default\",\"body\":21,\"name\":3,\"type\":1}}\n{\"def\":{\"all\":[13],\"hints\":{\"regular\":1},\"levelParams\":[2],\"name\":13,\"safety\":\"safe\",\"type\":9,\"value\":22}}\n{\"in\":14,\"str\":{\"pre\":1,\"str\":\"lit0\"}}\n{\"const\":{\"name\":13,\"us\":[1]},\"ie\":23}\n{\"def\":{\"all\":[14],\"hints\":{\"regular\":2},\"levelParams\":[2],\"name\":14,\"safety\":\"safe\",\"type\":9,\"value\":23}}\n{\"in\":15,\"str\":{\"pre\":1,\"str\":\"lit1\"}}\n{\"const\":{\"name\":9,\"us\":[1]},\"ie\":24}\n{\"const\":{\"name\":14,\"us\":[1]},\"ie\":25}\n{\"app\":{\"arg\":25,\"fn\":24},\"ie\":26}\n{\"def\":{\"all\":[15],\"hints\":{\"regular\":3},\"levelParams\":[2],\"name\":15,\"safety\":\"safe\",\"type\":9,\"value\":26}}\n{\"in\":16,\"str\":{\"pre\":1,\"str\":\"lit2\"}}\n{\"const\":{\"name\":15,\"us\":[1]},\"ie\":27}\n{\"app\":{\"arg\":27,\"fn\":24},\"ie\":28}\n{\"def\":{\"all\":[16],\"hints\":{\"regular\":4},\"levelParams\":[2],\"name\":16,\"safety\":\"safe\",\"type\":9,\"value\":28}}\n{\"in\":17,\"str\":{\"pre\":1,\"str\":\"add\"}}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":10,\"name\":8,\"type\":9},\"ie\":29}\n{\"in\":18,\"str\":{\"pre\":0,\"str\":\"m\"}}\n{\"bvar\":4,\"ie\":30}\n{\"app\":{\"arg\":5,\"fn\":30},\"ie\":31}\n{\"app\":{\"arg\":3,\"fn\":31},\"ie\":32}\n{\"app\":{\"arg\":14,\"fn\":32},\"ie\":33}\n{\"ie\":34,\"lam\":{\"binderInfo\":\"default\",\"body\":33,\"name\":12,\"type\":3}}\n{\"ie\":35,\"lam\":{\"binderInfo\":\"default\",\"body\":34,\"name\":11,\"type\":4}}\n{\"ie\":36,\"lam\":{\"binderInfo\":\"default\",\"body\":35,\"name\":3,\"type\":1}}\n{\"ie\":37,\"lam\":{\"binderInfo\":\"default\",\"body\":36,\"name\":18,\"type\":9}}\n{\"ie\":38,\"lam\":{\"binderInfo\":\"default\",\"body\":37,\"name\":10,\"type\":9}}\n{\"def\":{\"all\":[17],\"hints\":{\"regular\":2},\"levelParams\":[2],\"name\":17,\"safety\":\"safe\",\"type\":29,\"value\":38}}\n{\"in\":19,\"str\":{\"pre\":0,\"str\":\"peano2\"}}\n{\"in\":20,\"str\":{\"pre\":0,\"str\":\"u\"}}\n{\"il\":4,\"param\":20}\n{\"in\":21,\"str\":{\"pre\":0,\"str\":\"t\"}}\n{\"const\":{\"name\":1,\"us\":[4]},\"ie\":39}\n{\"ie\":40,\"sort\":0}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":40,\"name\":8,\"type\":39},\"ie\":41}\n{\"in\":22,\"str\":{\"pre\":0,\"str\":\"v\"}}\n{\"app\":{\"arg\":2,\"fn\":3},\"ie\":42}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":42,\"name\":10,\"type\":39},\"ie\":43}\n{\"const\":{\"name\":16,\"us\":[4]},\"ie\":44}\n{\"app\":{\"arg\":44,\"fn\":3},\"ie\":45}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":45,\"name\":22,\"type\":43},\"ie\":46}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":46,\"name\":21,\"type\":41},\"ie\":47}\n{\"const\":{\"name\":17,\"us\":[4]},\"ie\":48}\n{\"const\":{\"name\":15,\"us\":[4]},\"ie\":49}\n{\"app\":{\"arg\":49,\"fn\":48},\"ie\":50}\n{\"app\":{\"arg\":49,\"fn\":50},\"ie\":51}\n{\"app\":{\"arg\":51,\"fn\":2},\"ie\":52}\n{\"ie\":53,\"lam\":{\"binderInfo\":\"default\",\"body\":52,\"name\":22,\"type\":43}}\n{\"ie\":54,\"lam\":{\"binderInfo\":\"default\",\"body\":53,\"name\":21,\"type\":41}}\n{\"thm\":{\"all\":[19],\"levelParams\":[20],\"name\":19,\"type\":47,\"value\":54}}\n"};
+function $(id){return document.getElementById(id)}
+function el(tag, cls, html){const e=document.createElement(tag); if(cls) e.className=cls; if(html!==undefined) e.innerHTML=html; return e}
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// pipeline
+(function(){
+  const st=[...document.querySelectorAll('#pipe .stage')];
+  const txt=['A person writes a theorem and a proof, often with tactics such as <code>decide</code> or <code>simp</code> that search for the proof.',
+   'Lean\'s front end runs the tactics and fills in every implicit detail. It is a large program, and a bug in it must not be able to produce a false proof.',
+   'The result is a list of declarations in Lean\'s small core language: every argument, universe level and type annotation written out.',
+   'lean4export writes them to a text file, one JSON object per line. This file is the kernel\'s only input.',
+   'The kernel type-checks every declaration again from scratch, trusting nothing that came before it. lojok is such a kernel.',
+   'The verdict: accepted, or the first declaration that does not check, with the reason.'];
+  let i=-1, t=null;
+  function show(k){st.forEach((s,j)=>s.classList.toggle('on',j<=k)); $('pipetext').innerHTML=txt[k]}
+  $('pipeplay').onclick=()=>{clearInterval(t); i=-1; t=setInterval(()=>{i++; if(i>=st.length){clearInterval(t); return} show(i)}, reduce?50:1600)};
+})();
+
+// annotated ndjson
+(function(){
+  const lines=DATA.basic.trim().split('\n');
+  const ex=['<b>Header.</b> Which exporter and which Lean version produced the file (lean4export 3.1.0, Lean 4.36.0).',
+   '<b>Name #1</b> is the string <code>basicDef</code> appended to name #0, the empty root name. So name #1 is <code>basicDef</code>. A name like <code>Nat.add</code> takes two such lines.',
+   '<b>Level #1</b> = <code>succ</code> of level #0. Level #0 is always the level zero, so level #1 is the level 1.',
+   '<b>Expression #0</b> = <code>Sort</code> at level #1 = <code>Sort 1</code>, which Lean prints as <code>Type</code>.',
+   '<b>Expression #1</b> = <code>Sort</code> at level #0 = <code>Sort 0</code>, which Lean prints as <code>Prop</code>, the type of propositions.',
+   '<b>The declaration.</b> A definition named #1 (<code>basicDef</code>), whose type is expression #0 (<code>Type</code>) and whose value is expression #1 (<code>Prop</code>). It has no universe parameters. <code>hints</code> guides the order in which definitions are unfolded, and <code>all</code> lists its group of mutually defined declarations. In Lean: <code>def basicDef : Type := Prop</code>.'];
+  const box=$('ndbasic');
+  lines.forEach((l,i)=>{const d=el('div','',esc(l)); d.onclick=()=>{[...box.children].forEach(c=>c.classList.remove('on')); d.classList.add('on'); $('ndbasicexp').innerHTML=ex[i]||''}; box.appendChild(d)});
+})();
+
+// generic stepper
+function stepper(host, title, tagHtml, steps, intro){
+  const c=el('div','card stepper');
+  c.appendChild(el('h3','',title+(tagHtml?' '+tagHtml:'')));
+  if(intro) c.appendChild(el('p','small',intro));
+  const dots=el('div','dots'); c.appendChild(dots);
+  const term=el('div','term'); c.appendChild(term);
+  const expl=el('div','expl'); c.appendChild(expl);
+  const count=el('div','count'); c.appendChild(count);
+  const b=el('div','btns');
+  const prev=el('button','','◀ Back'), play=el('button','primary','▶ Play'), next=el('button','','Next ▶');
+  b.append(prev,play,next); c.appendChild(b); host.appendChild(c);
+  steps.forEach((_,i)=>{const d=el('i'); d.title='step '+(i+1); d.onclick=()=>{stop(); go(i)}; dots.appendChild(d)});
+  let i=0, t=null;
+  function go(k){i=Math.max(0,Math.min(steps.length-1,k)); const s=steps[i];
+    term.innerHTML=s.t; expl.innerHTML='<b>'+s.h+'</b> '+s.x; count.textContent='Step '+(i+1)+' of '+steps.length;
+    [term,expl].forEach(e=>{e.classList.remove('fade'); void e.offsetWidth; e.classList.add('fade')});
+    [...dots.children].forEach((d,j)=>d.classList.toggle('on',j<=i))}
+  function stop(){clearInterval(t); t=null; play.textContent='▶ Play'}
+  prev.onclick=()=>{stop(); go(i-1)}; next.onclick=()=>{stop(); go(i+1)};
+  play.onclick=()=>{ if(t){stop(); return} if(i>=steps.length-1) go(0); play.textContent='❚❚ Pause';
+    t=setInterval(()=>{ if(i>=steps.length-1){stop(); return} go(i+1)}, reduce?400:2600)};
+  go(0);
+}
+const H=s=>'<span class="hl">'+s+'</span>', N=s=>'<span class="nw">'+s+'</span>';
+const OK='<span class="verdict ok">accepted · exit 0</span>', BAD=m=>'<span class="verdict bad">'+m+' · exit 1</span>';
+const ST=$('steppers');
+
+stepper(ST,'A. <code>def basicDef : Type := Prop</code>','<span class="tag">tutorial/001_basicDef · good</span>',[
+ {h:'The declaration.',t:'def basicDef : '+H('Type')+' := '+H('Prop'),x:'Type is <code>Sort 1</code> and Prop is <code>Sort 0</code>. The claim: Prop has type Type.'},
+ {h:'Is the declared type a type?',t:'infer( Type ) = infer( Sort 1 ) = '+N('Sort 2'),x:'The rule for sorts: <code>Sort u : Sort (u+1)</code>. The result is a sort, so <code>Type</code> is a valid type. ✓'},
+ {h:'Infer the type of the value.',t:'infer( Prop ) = infer( Sort 0 ) = '+N('Sort 1'),x:'Same rule. The value has type Sort 1, which is Type.'},
+ {h:'Compare with the declared type.',t:'Sort 1  ≡?  Sort 1',x:'The two are syntactically identical, so no reduction is needed. ✓'},
+ {h:'Verdict.',t:OK,x:'<code>basicDef</code> is added to the environment. lojok prints <code>accepted</code>.'}]);
+
+stepper(ST,'B. <code>def badDef : Prop := Type</code>','<span class="tag">tutorial/002_badDef · bad</span>',[
+ {h:'The declaration.',t:'def badDef : '+H('Prop')+' := '+H('Type'),x:'The claim: Type is a proposition. It is not, and the file must be rejected.'},
+ {h:'Is the declared type a type?',t:'infer( Prop ) = infer( Sort 0 ) = '+N('Sort 1'),x:'Yes, Prop is a valid type. ✓'},
+ {h:'Infer the type of the value.',t:'infer( Type ) = infer( Sort 1 ) = '+N('Sort 2'),x:'The value Type has type Sort 2, also written Type 1.'},
+ {h:'Compare with the declared type.',t:'Sort 2  ≡?  Sort 0',x:'Two sorts are equal only if their universe levels are equal, and 2 ≠ 0. No reduction rule applies to a sort. ✗'},
+ {h:'Verdict.',t:BAD("rejected: 'badDef': declaration type mismatch"),x:'lojok names the first failing declaration and the reason.'}]);
+
+stepper(ST,'C. A type that has to be computed','<span class="tag">tutorial/006_betaReduction · good</span>',[
+ {h:'Two declarations.',t:'def constType : Type → Type → Type := fun x y => x\ndef betaReduction : '+H('constType Prop (Prop → Prop)')+' := ∀ p : Prop, p',x:'The first is a function that returns its first argument. Its check is like example A and is skipped here. The second has a declared type that is a <i>function call</i>.'},
+ {h:'Is the declared type a type?',t:'constType : Type → Type → Type\nProp : Type ✓     (Prop → Prop) : Type ✓\n⇒ constType Prop (Prop → Prop) : '+N('Type'),x:'Each argument has the parameter type the function expects, so the call is well-typed and its type is Type, a sort. ✓'},
+ {h:'Infer the type of the value.',t:'∀ p : Prop, p\n  domain Prop : Sort 1      body p : Sort 0\n⇒ the ∀ has type Sort (imax 1 0) = '+N('Prop'),x:'A ∀ lives in the sort <code>imax</code> of its domain and body. <code>imax u 0 = 0</code>, which is why a ∀ that ends in a proposition is a proposition.'},
+ {h:'Compare.',t:'Prop  ≡?  '+H('constType Prop (Prop → Prop)'),x:'Not syntactically equal. The kernel reduces the right side until its head is not a reducible call (weak head normal form).'},
+ {h:'δ: unfold constType.',t:'Prop  ≡?  '+N('(fun x y => x)')+' Prop (Prop → Prop)',x:'Delta replaces a constant by its definition, which is inlining a global function.'},
+ {h:'β: apply the lambda twice.',t:'Prop  ≡?  '+N('Prop'),x:'Beta substitutes the arguments: x := Prop, y := Prop → Prop. y is unused, so the result is Prop.'},
+ {h:'Verdict.',t:'Prop ≡ Prop ✓\n'+OK,x:'The declared type <i>computes to</i> the inferred one. This is definitional equality: equal after evaluation.'}]);
+
+stepper(ST,'D. A theorem that cites itself','<span class="tag">tutorial/014_selfProof · bad</span>',[
+ {h:'The declaration.',t:'theorem selfProof : ∀ p : Prop, p := '+H('selfProof'),x:'The type says "every proposition is true", which includes False. Accepting this would make every proof meaningless.'},
+ {h:'Is the declared type a proposition?',t:'infer( ∀ p : Prop, p ) = '+N('Prop')+' ✓',x:'A theorem\'s type must be a proposition, and it is (see example C).'},
+ {h:'Infer the type of the value.',t:'infer( selfProof ) = look up "selfProof" in the environment …',x:'The value is the constant <code>selfProof</code>. But a declaration is only added to the environment <i>after</i> it has been checked.'},
+ {h:'Verdict.',t:BAD("rejected: 'selfProof': unknown constant 'selfProof'"),x:'Lean has recursion, but the front end compiles it into recursors, which are always well-founded. The kernel itself never lets a declaration refer to itself.'}]);
+
+stepper(ST,'E. 1 + 1 = 2, computed by the kernel','<span class="tag">tutorial/031_peano2 · good</span>',[
+ {h:'The definitions.',t:'def PN := ∀ α, (α → α) → α → α        -- n means "apply s n times to z"\ndef PN.zero := fun α s z => z\ndef PN.succ n := fun α s z => s (n α s z)\ndef lit1 := succ lit0      def lit2 := succ lit1\ndef PN.add n m := fun α s z => n α s (m α s z)',x:'Numbers encoded as functions (Church numerals). There is no built-in arithmetic here: the kernel has to compute.'},
+ {h:'The theorem.',t:'theorem peano2 : ∀ (t : PN → Prop) (v : (n : PN) → t n), t lit2\n  := fun t v => v (add lit1 lit1)',x:'In words: for any property t that holds of every number, t holds of 2, proven by giving it 1 + 1. This only type-checks if 1 + 1 <i>is</i> 2.'},
+ {h:'Infer and compare.',t:'v (add lit1 lit1) : t (add lit1 lit1)\nt '+H('(add lit1 lit1)')+'  ≡?  t '+H('lit2'),x:'Same head <code>t</code>, so compare the arguments.'},
+ {h:'δ: unfold add.',t:N('(fun n m α s z => n α s (m α s z))')+' lit1 lit1  ≡?  lit2',x:''},
+ {h:'β twice.',t:N('fun α s z => lit1 α s (lit1 α s z)')+'  ≡?  lit2',x:'n := lit1, m := lit1.'},
+ {h:'δ lit2, δ succ, β.',t:'fun α s z => lit1 α s (lit1 α s z)  ≡?  '+N('fun α s z => s (lit1 α s z)'),x:'The right side is now also a lambda.'},
+ {h:'Two lambdas: compare the bodies.',t:H('lit1 α s (lit1 α s z)')+'  ≡?  s (lit1 α s z)',x:'With fresh local variables for α, s and z, the bodies must be equal.'},
+ {h:'δ lit1, δ succ, β.',t:N('s (lit0 α s (lit1 α s z))')+'  ≡?  s (lit1 α s z)',x:'One application of s comes out on the left.'},
+ {h:'Same head s: compare the arguments.',t:H('lit0 α s (lit1 α s z)')+'  ≡?  lit1 α s z',x:''},
+ {h:'δ lit0 = zero, β.',t:N('lit1 α s z')+'  ≡?  lit1 α s z',x:'zero ignores s and returns its last argument.'},
+ {h:'Verdict.',t:'identical ✓\n'+OK,x:'All eight declarations in the file check. lojok\'s fast engine does this by evaluating instead of rewriting, as Part 2 explains, but the result is the same.'}]);
+
+// downloads
+(function(){
+  const files=[['001_basicDef.ndjson',DATA.basic],['002_badDef.ndjson',DATA.bad],['006_betaReduction.ndjson',DATA.beta],['014_selfProof.ndjson',DATA.self],['031_peano2.ndjson',DATA.peano]];
+  const host=$('dl');
+  files.forEach(([n,body],i)=>{const a=el('a','',n); a.href=URL.createObjectURL(new Blob([body],{type:'application/x-ndjson'})); a.download=n; host.appendChild(a); if(i<files.length-1) host.appendChild(document.createTextNode(', '))});
+})();
+
+// bars
+function bars(host, rows, max, unit){
+  const box=$(host);
+  rows.forEach(([name,v,me])=>{const r=el('div','bar'+(me?' me':''));
+    r.innerHTML='<span>'+name+'</span><div class="track"><div class="fill"></div></div><span class="v">'+v.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:2})+unit+'</span>';
+    r.querySelector('.fill').dataset.w=(100*v/max).toFixed(2); box.appendChild(r)});
+  const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.querySelectorAll('.fill').forEach((f,i)=>setTimeout(()=>f.style.width=f.dataset.w+'%', reduce?0:i*90)); io.disconnect()}}),{threshold:.3});
+  io.observe(box);
+}
+bars('bars',[['lojok (here)',365.04,true],['nano-lean',377.8],['gruszka',475.8],['mathgraph',524.5],['sokonanoda',527.4],['rpylean',544.0]],560,' G');
+bars('journey',[['Reference engine',6778],['First fast engine',1534],['Caches, shortcuts',568.1],['Dependency order',532.9],['More tuning',448.4],['+ PGO (LLVM 21)',372.3],['Sessions, LLVM 23',368.9],['Profiling round',365.04,true]],6778,' G');
+
+// asm
+(function(){
+  const mojo=[['1129','def intern_spine_st(mut self, start: Int, n: Int) raises -> UInt32:'],['1130','    """intern_spine on self.stack[start:start + n]."""'],['1131','    if n == 0:'],['1132','        return 0'],['1133','    var h = UInt64(n) * 0x9E3779B97F4A7C15'],['1134','    var open = False'],['1135','    for i in range(start, start + n):'],['1136','        var x = self.stack.unsafe_get(i)'],['1137','        h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9'],['1138','        if self.vals.unsafe_get(Int(x)).open:'],['1139','            open = True']];
+  const L=n=>mojo.findIndex(m=>m[0]===String(n));
+  const asm=[
+   ['push   rbp',1129,''],['push   r15',1129,''],['push   r14',1129,''],['push   r13',1129,''],['push   r12',1129,''],['push   rbx',1129,''],['sub    rsp,0x28',1129,''],['mov    r12,rcx',1129,''],
+   ['add    rcx,rdx',1135,''],['mov    r13,rdx',1135,''],
+   ['cmp    rdx,rcx',1135,'range.mojo:116'],['mov    rax,rcx',1135,'range.mojo:116'],['cmovg  rax,rdx',1135,'range.mojo:116'],['xor    r10d,r10d',1135,'range.mojo:116'],
+   ['test   r12,r12',1135,'range.mojo:54'],['mov    edx,0x0',1135,'range.mojo:54'],['cmovg  rdx,r12',1135,'range.mojo:54'],['mov    QWORD PTR [rsp],rdx',1135,'range.mojo:54'],
+   ['je     <return 0>',1131,''],['movabs r14,0x9e3779b97f4a7c15',1131,''],['mov    r15,rsi',1131,''],['mov    QWORD PTR [rsp+0x18],rdi',1131,''],['imul   r14,r12',1131,''],
+   ['cmp    rcx,r13',1135,''],['jle    <after loop>',1135,''],['mov    rcx,QWORD PTR [r15+0x538]',1135,''],['mov    rdx,QWORD PTR [r15+0x10]',1135,''],['movabs rsi,0xbf58476d1ce4e5b9',1135,''],['xor    ebp,ebp',1135,''],['mov    rdi,r13',1135,''],['nop',1135,''],
+   ['mov    r8d,DWORD PTR [rcx+rdi*4]',1136,'loop'],['inc    rdi',1135,'loop · range.mojo:127'],['xor    r14,r8',1137,'loop'],['lea    r8,[r8+r8*8]',1138,'loop · list.mojo:1661'],['imul   r14,rsi',1137,'loop'],['or     bpl,BYTE PTR [rdx+r8*4+0x1]',1138,'loop'],['cmp    rax,rdi',1135,'loop'],['jne    <loop start>',1135,'loop']];
+  const loop0=asm.findIndex(a=>a[2].startsWith('loop'));
+  const seq=[]; for(let i=0;i<loop0;i++) seq.push(i); for(let r=0;r<3;r++) for(let i=loop0;i<asm.length;i++) seq.push(i);
+  function note(i){ if(i<8) return 'Function entry (debug info: line 1129). It saves the registers the function will use.';
+    if(i<18) return 'Loop bounds for line 1135. Part of this code is the standard library\'s range(), inlined ('+asm[i][2]+').';
+    if(i<23) return 'The debug info puts this at line 1131 (if n == 0): je takes the early return. The hash seed of line 1133 (movabs, imul) was moved here by the compiler.';
+    if(i<loop0) return 'Loop setup (line 1135): load the address of the stack array and the second hash constant once, outside the loop.';
+    return 'The loop body, 8 instructions per spine item: load the item (1136), mix it into the hash (1137: xor, imul), read the value\'s "open" flag (1138; lea computes the index times 36, the size of a value record), then compare and jump back. Iteration '+(1+Math.floor((pos-1-loop0)/(asm.length-loop0)))+' of 3 shown.'}
+  $('mojosrc').innerHTML=mojo.map((m,i)=>'<span class="l">'+m[0]+'  '+esc(m[1])+'</span>').join('');
+  $('asmsrc').innerHTML=asm.map((a,i)=>'<span class="l">'+esc(a[0])+(a[2]?'<span class="small">   '+a[2]+'</span>':'')+'</span>').join('');
+  let pos=0,t=null;
+  function show(){const i=pos>0?seq[pos-1]:-1;
+    document.querySelectorAll('#asmsrc .l').forEach((s,j)=>s.classList.toggle('on',j===i));
+    document.querySelectorAll('#mojosrc .l').forEach((s,j)=>s.classList.toggle('on',i>=0&&L(asm[i][1])===j));
+    $('icount').textContent=pos; $('asmtext').textContent=i>=0?note(i):'Press play.'}
+  function stop(){clearInterval(t);t=null;$('asmplay').textContent='▶ Play'}
+  $('asmplay').onclick=()=>{ if(t){stop();return} if(pos>=seq.length) pos=0; $('asmplay').textContent='❚❚ Pause';
+    t=setInterval(()=>{ if(pos>=seq.length){stop();return} pos++; show()}, reduce?60:550)};
+  $('asmreset').onclick=()=>{stop();pos=0;show()}; show();
+})();
+
+// substitution vs evaluation
+stepper($('nbestepper'),'Applying a function with a big body','',[
+ {h:'The call.',t:'(fun x => '+H('BODY')+') a\n\nBODY: a large term, say 10,000 nodes, that mentions x in a few places',x:'Calls like this happen hundreds of millions of times while checking mathlib, usually as a definition is unfolded and applied to its arguments.'},
+ {h:'Substitution: rebuild the body.',t:'BODY[x := a]\n  → walk BODY and make a '+N('new node')+' for every node on a path to an x\n  → each new node is hashed and stored',x:'The argument itself is shared, not copied. But every node above an occurrence of x must be rebuilt, so the cost grows with the size of the body. If a contains free variables and lands under binders, it is re-indexed (de Bruijn lifting) too. Like inlining a function by copying its IR.'},
+ {h:'Evaluation: push one pointer.',t:'closure ⟨ body: BODY,  env: E ⟩   applied to  '+N('vₐ')+'\n⇒ new environment  [ x ↦ vₐ ] ++ E\n⇒ BODY is evaluated in that environment, a part at a time, when needed',x:'Nothing is rebuilt. x is looked up in the environment when the evaluator reaches it, as in an interpreter with closures. Parts of BODY that are never inspected cost nothing.'},
+ {h:'Values are numbered, so equality is cheap.',t:'make value (pair v₇ v₇)  →  id '+N('v₁₂')+'   (hash-consed: same parts ⇒ same id)\nv₁₂ ≡? v₁₂   ⇒ one integer comparison',x:'Like global value numbering: building the same value twice returns the same id. Many equality checks end right here.'},
+ {h:'Results are cached.',t:'cache[ (expr #31, env #4) ] = v₁₂\n…later, same expression in the same environment: '+N('1 lookup'),x:'Evaluation, type inference and weak head normal forms are memoised. lojok\'s caches survive from one declaration to the next, which is a large part of its advantage.'}]);
+</script></body></html>

@@ -1,0 +1,5 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"foo"}}
+{"ie":0,"sort":0}
+{"ie":1,"mdata":{"data":{"k":{"bool":true},"k0":null,"k1":null,"k2":null,"k3":null,"k4":null,"k5":null,"k6":null,"k7":null,"k8":null,"k9":null,"k10":null,"k11":null,"k12":null,"k13":null,"k14":null,"k15":null,"\u006b":{"bool":false}},"expr":0}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":1}}

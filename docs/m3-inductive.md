@@ -37,11 +37,9 @@ shape. Afterwards it compares the exported four with the added ones.
 An inductive line becomes one block of records. lojok checks the block at
 its first record:
 
-- It builds the declaration the way replay does. When the line and the
-  `all` lists disagree, or a listed constructor is not a safe constructor
-  record of the block, the outcome is unknown. A listed constructor with
-  no record at all is a rejection: replay's `newConstants[n]!` panics and
-  yields a constant whose type is the undeclared `_inhabitedExprDummy`.
+- It builds each declaration from the type and constructor records
+  on the line. An irregular list or constructor record can require
+  the replay traversal described below.
 - `add_inductive` follows the official code step by step, including
   `check_uniform_ind_occs`, nested elimination and restoring, and both
   extra checks after restoring. Constants generated so far live in
@@ -60,12 +58,20 @@ its first record:
   was never matched is a rejection, as in replay's postponed checks,
   unless its block is unknown and might have generated it.
 
-Two cases need care:
+The line-based checker has several exceptions.
 
 - **Generated but not exported.** The official environment has a
-  generated recursor even when the export omits it, and the same holds
-  for a record that is marked unsafe. lojok has no record to use, so the
-  block's outcome is unknown, and so is any later reference to the name.
+  generated recursor even when the export omits it. The sequential
+  checker adds it to the environment after the file's records
+  (`Env.n_file`, found through `Env.generated`), keeping the nodes the
+  block made. An item may use it
+  only when it names a safe record of that block directly: replay
+  replays that record, and so adds the block, before the item. Otherwise
+  replay's hash order decides, and the outcome is unknown. A parallel run
+  that meets such a use checks again on one thread, so the verdict does
+  not depend on the thread count. When the export has a record of that
+  name that is marked unsafe, lojok still has nothing to use, and a later
+  reference is unknown.
 - **Records of other blocks.** A generated name that matches a
   constructor or recursor record of another block is taken only if some
   block generates it, which lojok knows only for earlier checked blocks.
@@ -80,14 +86,39 @@ Two cases need care:
   `_nested.I_n`, which leave the environment once the block is added. If
   one of their names clashes with an exported declaration, the official
   kernel fails only if replay added that declaration first, which depends
-  on replay's hash order. lojok continues as if there were no clash: the
-  verdict is then reject if anything else fails, and decline otherwise
-  (`TypeChecker.order_clashes`).
+  on replay's hash order. The exceptional replay path checks the block
+  against the declarations that were actually added first.
 
 `let` nodes now keep their `nondep` flag (`F_NONDEP`), because replay
 compares it. It is the only flag that describes a node itself rather than
 its subterms, so it is not inherited by parents. It is part of the node's
 hash and identity, and `expr_eq` compares it.
+
+## Forged `all` lists
+
+Replay never looks at how the export groups records into lines. It builds
+each block from the `all` list of the type it reaches first, looks every
+name up in the flat constant map, and adds the block to what is already
+there. Replay walks `NameSet`s, which sort by `Name.hash`, so with
+inconsistent lists the verdict can depend on the names alone: renaming
+one type flips leanchecker's verdict on `tests/inductive/all_swap_order_*`.
+
+When the export's inductive records can make line grouping or declaration
+order matter, `lojok/replay.mojo` plans the same traversal as Lean. It
+ports `Name.hash`, `Name.quickCmp`, and
+`ConstantInfo.getUsedConstantsAsSet`. A full check of such a file follows
+that plan on one thread. The checker uses an environment containing only
+the declarations already added, including any generated constructors and
+recursors. It compares postponed records at the end.
+
+An `all` entry naming an unsafe type uses that record's type and
+constructors. A non-inductive record contributes its name and type with
+an empty constructor list. A missing record yields Lean's default
+constant, with an anonymous name and type `_inhabitedExprDummy`. A
+listed constructor also supplies its name and type through the constant
+map, regardless of record kind. The kernel checks the resulting block.
+The `all_noninductive_*` and `nested_replay_*` pairs each show a rename
+that changes the reference verdict.
 
 ## Reduction
 

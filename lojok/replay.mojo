@@ -1,0 +1,394 @@
+"""Replay's traversal order, for exports whose inductive `all` lists
+disagree with their records.
+
+Replay (`src/Lean/Replay.lean`) visits constants in `NameSet` order, which
+sorts by `Name.hash`, and replays the constants each one uses first. An
+inductive type builds its block from its own `all` list, so with forged
+lists the verdict depends on which type replay reaches first. The plan
+separates traversal of export records from checking them in the kernel
+environment as it exists at each step.
+"""
+
+from lojok.env import D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE
+from lojok.expr import mk_const
+from lojok.inductive import IndDecl
+from lojok.kernel import TypeChecker, EPtr
+from lojok.level import SPtr
+from lojok.names import name_is_prefix_of
+from lojok.store import NONE, N_NUM, BIG_NUM, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_PROJ
+
+comptime _M: UInt64 = 0xC6A4A7935BD1E995
+
+
+def _mix(h: UInt64, k0: UInt64) -> UInt64:
+    """lean_uint64_mix_hash."""
+    var k = k0 * _M
+    k ^= k >> 47
+    k ^= _M
+    return (h ^ k) * _M
+
+
+def _murmur(b: List[UInt8], off: Int, n: Int, seed: UInt64) -> UInt64:
+    """MurmurHash64A, as lean_string_hash computes it with seed 11."""
+    var h = seed ^ (UInt64(n) * _M)
+    var nb = (n // 8) * 8
+    var i = 0
+    while i < nb:
+        var k: UInt64 = 0
+        for j in range(8):
+            k |= UInt64(b[off + i + j]) << UInt64(8 * j)
+        k *= _M
+        k ^= k >> 47
+        k *= _M
+        h ^= k
+        h *= _M
+        i += 8
+    var rem = n & 7
+    if rem != 0:
+        for j in range(rem):
+            h ^= UInt64(b[off + nb + j]) << UInt64(8 * j)
+        h *= _M
+    h ^= h >> 47
+    h *= _M
+    h ^= h >> 47
+    return h
+
+
+@fieldwise_init
+struct ReplayAction(Movable):
+    var record: UInt32
+    var inductive: Optional[IndDecl]
+
+
+struct ReplayPlan(Movable):
+    var actions: List[ReplayAction]
+    var constructors: List[UInt32]
+    var recursors: List[UInt32]
+
+    def __init__(out self):
+        self.actions = List[ReplayAction]()
+        self.constructors = List[UInt32]()
+        self.recursors = List[UInt32]()
+
+
+struct _Replay:
+    var s: SPtr
+    var env: EPtr
+    var h: List[UInt64]
+    var hdone: List[Bool]
+    var remaining: List[Bool]
+    var pending: List[Bool]
+    var estamp: List[UInt32]
+    var nstamp: List[UInt32]
+    var epoch: UInt32
+    var n_quot_mk: UInt32
+    var n_quot_lift: UInt32
+    var n_quot_ind: UInt32
+    var n_eq: UInt32
+    var n_dummy: UInt32
+    var dummy_type: UInt32
+
+    def __init__(out self, s: SPtr, env: EPtr, tc: TypeChecker) raises:
+        self.s = s
+        self.env = env
+        var nn = s[].num_names()
+        self.h = List[UInt64](length=nn, fill=0)
+        self.hdone = List[Bool](length=nn, fill=False)
+        self.remaining = List[Bool](length=nn, fill=False)
+        self.pending = List[Bool](length=nn, fill=False)
+        self.n_dummy = tc.n_inhabited_dummy
+        self.dummy_type = mk_const(s, self.n_dummy, 0)
+        self.estamp = List[UInt32](length=s[].count, fill=0)
+        self.nstamp = List[UInt32](length=nn, fill=0)
+        self.epoch = 0
+        self.n_quot_mk = tc.n_quot_mk
+        self.n_quot_lift = tc.n_quot_lift
+        self.n_quot_ind = tc.n_quot_ind
+        self.n_eq = tc.n_eq
+
+    def hash(mut self, n: UInt32) -> UInt64:
+        """Name.hash."""
+        if n == 0:
+            return 1723
+        if self.hdone[Int(n)]:
+            return self.h[Int(n)]
+        ref nm = self.s[].nm[]
+        var p = self.hash(nm.n_parent[Int(n)])
+        var r: UInt64
+        if nm.n_kind[Int(n)] == N_NUM:
+            # hash on Nat: the value below 2^64, else 17
+            var v = nm.n_num[Int(n)]
+            if v >= BIG_NUM:
+                var t = nm.num_text(v)
+                v = 17
+                if t.byte_length() <= 20:
+                    var x = UInt128(0)
+                    for c in t.as_bytes():
+                        x = x * 10 + UInt128(c - 48)
+                    if x <= UInt128(UInt64.MAX):
+                        v = UInt64(x)
+            r = _mix(p, v)
+        else:
+            r = _mix(p, _murmur(nm.n_bytes, Int(nm.n_off[Int(n)]), Int(nm.n_len[Int(n)]), 11))
+        self.h[Int(n)] = r
+        self.hdone[Int(n)] = True
+        return r
+
+    def _aux(self, a0: UInt32, b0: UInt32) -> Int:
+        """Name.quickCmpAux: last components first."""
+        var a = a0
+        var b = b0
+        ref nm = self.s[].nm[]
+        while True:
+            if a == b:
+                return 0
+            if a == 0:
+                return -1
+            if b == 0:
+                return 1
+            var ka = nm.n_kind[Int(a)] == N_NUM
+            var kb = nm.n_kind[Int(b)] == N_NUM
+            if ka and kb:
+                var x = nm.n_num[Int(a)]
+                var y = nm.n_num[Int(b)]
+                if x != y:
+                    if x < BIG_NUM and y < BIG_NUM:
+                        return -1 if x < y else 1
+                    var tx = nm.num_text(x)
+                    var ty = nm.num_text(y)
+                    if tx.byte_length() != ty.byte_length():
+                        return -1 if tx.byte_length() < ty.byte_length() else 1
+                    return -1 if tx < ty else 1
+            elif ka:
+                return -1
+            elif kb:
+                return 1
+            else:
+                var oa = Int(nm.n_off[Int(a)])
+                var ob = Int(nm.n_off[Int(b)])
+                var la = Int(nm.n_len[Int(a)])
+                var lb = Int(nm.n_len[Int(b)])
+                for i in range(min(la, lb)):
+                    var x = nm.n_bytes[oa + i]
+                    var y = nm.n_bytes[ob + i]
+                    if x != y:
+                        return -1 if x < y else 1
+                if la != lb:
+                    return -1 if la < lb else 1
+            a = nm.n_parent[Int(a)]
+            b = nm.n_parent[Int(b)]
+
+    def less(mut self, a: UInt32, b: UInt32) -> Bool:
+        var ha = self.hash(a)
+        var hb = self.hash(b)
+        if ha != hb:
+            return ha < hb
+        return self._aux(a, b) < 0
+
+    def sort(mut self, mut xs: List[UInt32]):
+        """Merge sort in Name.quickCmp order."""
+        var n = len(xs)
+        if n < 2:
+            return
+        var tmp = List[UInt32](length=n, fill=0)
+        var w = 1
+        while w < n:
+            var lo = 0
+            while lo < n:
+                var mid = min(lo + w, n)
+                var hi = min(lo + 2 * w, n)
+                var i = lo
+                var j = mid
+                var k = lo
+                while i < mid and j < hi:
+                    if self.less(xs[j], xs[i]):
+                        tmp[k] = xs[j]
+                        j += 1
+                    else:
+                        tmp[k] = xs[i]
+                        i += 1
+                    k += 1
+                while i < mid:
+                    tmp[k] = xs[i]
+                    i += 1
+                    k += 1
+                while j < hi:
+                    tmp[k] = xs[j]
+                    j += 1
+                    k += 1
+                lo = hi
+            for t in range(n):
+                xs[t] = tmp[t]
+            w *= 2
+
+    def lookup(self, n: UInt32) -> UInt32:
+        """The record replay's constant map holds for n: LeanChecker drops
+        the three quotient names."""
+        if n == self.n_quot_mk or n == self.n_quot_lift or n == self.n_quot_ind:
+            return NONE
+        return self.env[].lookup(n)
+
+    def _name(mut self, n: UInt32, mut out: List[UInt32]):
+        if self.nstamp[Int(n)] != self.epoch:
+            self.nstamp[Int(n)] = self.epoch
+            out.append(n)
+
+    def _consts(mut self, e0: UInt32, mut out: List[UInt32]):
+        """The constants of e0 not yet in out (Expr.getUsedConstants)."""
+        var stack = List[UInt32]()
+        stack.append(e0)
+        while len(stack) > 0:
+            var e = stack.pop()
+            if self.estamp[Int(e)] == self.epoch:
+                continue
+            self.estamp[Int(e)] = self.epoch
+            var k = self.s[].kind(e)
+            if k == E_CONST:
+                self._name(self.s[].a(e), out)
+            elif k == E_APP or k == E_LAM or k == E_PI:
+                stack.append(self.s[].a(e))
+                stack.append(self.s[].b(e))
+            elif k == E_LET:
+                stack.append(self.s[].a(e))
+                stack.append(self.s[].b(e))
+                stack.append(self.s[].c(e))
+            elif k == E_PROJ:
+                stack.append(self.s[].a(e))
+
+    def _begin(mut self):
+        self.epoch += 1
+
+    def used(mut self, i: UInt32) -> List[UInt32]:
+        """ConstantInfo.getUsedConstantsAsSet, in NameSet order."""
+        var d = self.env[].decls[Int(i)]
+        var out = List[UInt32]()
+        self._begin()
+        self._consts(d.type, out)
+        if d.kind == D_DEF or d.kind == D_THM or d.kind == D_OPAQUE:
+            self._consts(d.value, out)
+        elif d.kind == D_INDUCT:
+            for c in range(Int(d.list_len)):
+                self._name(self.env[].ids[Int(d.list_off) + c], out)
+        elif d.kind == D_CTOR:
+            self._name(d.n0, out)
+        elif d.kind == D_REC:
+            for c in range(Int(d.all_len)):
+                self._name(self.env[].ids[Int(d.all_off) + c], out)
+        self.sort(out)
+        return out^
+
+    def replay(mut self, n: UInt32, mut plan: ReplayPlan) raises:
+        if not self.remaining[Int(n)]:
+            return
+        self.remaining[Int(n)] = False
+        self.pending[Int(n)] = True
+        var i = self.lookup(n)
+        for u in self.used(i):
+            self.replay(u, plan)
+        if not self.pending[Int(n)]:
+            return
+        var d = self.env[].decls[Int(i)]
+        if d.kind == D_INDUCT:
+            var block = self._induct(d.all_off, d.all_len, plan)
+            plan.actions.append(ReplayAction(i, block^))
+        elif d.kind == D_CTOR:
+            plan.constructors.append(n)
+        elif d.kind == D_REC:
+            plan.recursors.append(n)
+        else:
+            if d.kind == D_QUOT:
+                self.replay(self.n_eq, plan)
+            plan.actions.append(ReplayAction(i, None))
+        self.pending[Int(n)] = False
+
+    def _induct(mut self, off: UInt32, count: UInt32, mut plan: ReplayPlan) raises -> IndDecl:
+        var env = self.env
+        var types = List[UInt32](capacity=Int(count))
+        for k in range(Int(count)):
+            var j = self.lookup(env[].ids[Int(off) + k])
+            # Lean's failing map lookup yields Inhabited.default:
+            # an anonymous axiom whose type is _inhabitedExprDummy.
+            var n = 0 if j == NONE else env[].decls[Int(j)].name
+            self.remaining[Int(n)] = False
+            self.pending[Int(n)] = False
+            types.append(j)
+
+        var block = IndDecl()
+        for j in types:
+            var names = List[UInt32]()
+            var exprs = List[UInt32]()
+            if j == NONE:
+                block.add(0, self.dummy_type, names^, exprs^)
+                continue
+            var d = env[].decls[Int(j)]
+            # Its name and type come from ConstantInfo. Lean's
+            # inductiveVal! supplies an empty constructor list on other kinds.
+            if d.kind == D_INDUCT:
+                for c in range(Int(d.list_len)):
+                    var ctor = self.lookup(env[].ids[Int(d.list_off) + c])
+                    if ctor == NONE:
+                        self.replay(self.n_dummy, plan)
+                        names.append(0)
+                        exprs.append(self.dummy_type)
+                    else:
+                        for u in self.used(ctor):
+                            self.replay(u, plan)
+                        var cd = env[].decls[Int(ctor)]
+                        names.append(cd.name)
+                        exprs.append(cd.type)
+            block.add(d.name, d.type, names^, exprs^)
+        return block^
+
+
+def needs_replay(s: SPtr, env: EPtr, tc: TypeChecker) -> Bool:
+    """Whether grouping by line can change what replay sees."""
+    var block_types = List[List[UInt32]]()
+    for _ in range(Int(env[].num_blocks)):
+        block_types.append(List[UInt32]())
+    for i in range(len(env[].decls)):
+        var d = env[].decls[i]
+        if d.kind == D_INDUCT and d.safety == SAFE:
+            block_types[Int(d.block)].append(d.name)
+    for i in range(len(env[].decls)):
+        var d = env[].decls[i]
+        if tc.nested_in_export and d.safety == SAFE and name_is_prefix_of(s, tc.n_nested, d.name):
+            return True
+        if d.kind != D_INDUCT:
+            continue
+        ref line = block_types[Int(d.block)]
+        if d.safety != SAFE:
+            if len(line) > 0:
+                return True
+            continue
+        if Int(d.all_len) != len(line):
+            return True
+        for k in range(len(line)):
+            if env[].ids[Int(d.all_off) + k] != line[k]:
+                return True
+        for k in range(Int(d.list_len)):
+            var j = env[].lookup(env[].ids[Int(d.list_off) + k])
+            if j != NONE:
+                var c = env[].decls[Int(j)]
+                if c.kind != D_CTOR or c.safety != SAFE or c.block != d.block:
+                    return True
+            elif env[].lookup(tc.n_inhabited_dummy) != NONE:
+                return True
+    return False
+
+
+def replay_plan(s: SPtr, env: EPtr, tc: TypeChecker) raises -> ReplayPlan:
+    var r = _Replay(s, env, tc)
+    var plan = ReplayPlan()
+    var names = List[UInt32]()
+    for i in range(len(env[].decls)):
+        var d = env[].decls[i]
+        if r.lookup(d.name) != UInt32(i) or d.safety != SAFE:
+            continue
+        r.remaining[Int(d.name)] = True
+        names.append(d.name)
+    r.sort(names)
+    for n in names:
+        r.replay(n, plan)
+    r.sort(plan.constructors)
+    r.sort(plan.recursors)
+    return plan^
