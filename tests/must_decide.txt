@@ -313,7 +313,7 @@ tests/loader/big_num_big_diff.ndjson
 tests/loader/big_num_big_same.ndjson
 tests/loader/big_num_small_vs_exp.ndjson
 tests/loader/num_0e0.ndjson
-tests/loader/num_0E0.ndjson
+tests/loader/num_0e0_upper.ndjson
 tests/loader/num_0e100001.ndjson
 tests/loader/num_0em0.ndjson
 tests/loader/num_0em1.ndjson
@@ -326,7 +326,7 @@ tests/loader/num_10e0.ndjson
 tests/loader/num_10p0.ndjson
 tests/loader/num_1e100000.ndjson
 tests/loader/num_1e1.ndjson
-tests/loader/num_1E1.ndjson
+tests/loader/num_1e1_upper.ndjson
 tests/loader/num_1em0.ndjson
 tests/loader/num_1eP1.ndjson
 tests/loader/num_1p00e2.ndjson

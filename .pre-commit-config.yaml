@@ -1,0 +1,33 @@
+default_install_hook_types: [pre-commit, commit-msg]
+minimum_pre_commit_version: "4.4.0"
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+      - id: check-case-conflict
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: detect-private-key
+      - id: trailing-whitespace
+        exclude: ^tests/.*\.ndjson$
+
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v4.4.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+
+  - repo: local
+    hooks:
+      - id: lojok-fixtures
+        name: Build lojok and check tracked fixtures
+        entry: bash -c 'scripts/build.sh && python3 scripts/run_tests.py --jobs 2 tests/inductive tests/loader tests/parallel'
+        language: unsupported
+        pass_filenames: false
+        files: '^(lojok/|main\.mojo$|scripts/(build\.sh|run_tests\.py)$|tests/|pyproject\.toml$|uv\.lock$)'
+        stages: [pre-commit]

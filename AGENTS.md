@@ -1,0 +1,130 @@
+# lojok
+
+**lojok** (Lean + mOJO + Kernel) is a Lean 4 kernel written in Mojo. It reads
+`lean4export` NDJSON and checks that every declaration is well-typed. The
+repository directory is `mojok`; the project, binary and docs are called lojok.
+Use `pmatos/lojok` for GitHub operations.
+
+Goal: the expected verdict on every
+[Lean Kernel Arena](https://arena.lean-lang.org) test, and the verdict of
+`leanchecker` v4.36.0 on its `either` tests, at a lower instruction
+count on mathlib than any other checker. See [Roadmap.md](Roadmap.md) for
+milestones and the definition of parity.
+
+## Key documents
+
+| File | Contents |
+|---|---|
+| [Roadmap.md](Roadmap.md) | Plan, milestones, exit criteria, open decisions |
+| [docs/prior-art.md](docs/prior-art.md) | How the fastest arena kernels work |
+| [docs/lessons-from-vow.md](docs/lessons-from-vow.md) | What the Vow kernel taught us; read before touching whnf, def-eq or caches |
+| [docs/m1-loader.md](docs/m1-loader.md) | Loader design, malformed-input rules, measurements |
+| [docs/m2-kernel.md](docs/m2-kernel.md) | Type checker: replay rules, the three outcomes, failure rules |
+| [docs/m3-inductive.md](docs/m3-inductive.md) | Inductive blocks and the quotient as replay checks them, literal reduction, D3 |
+| [docs/m4-parity.md](docs/m4-parity.md) | Parity on every non-corpus test, the cache-verification modes, the substitution memo |
+| [docs/m5-scale.md](docs/m5-scale.md) | Speed tiers 1 and 2 on every corpus, allocation work, fresh cache verification |
+| [docs/m6-parallel.md](docs/m6-parallel.md) | Parallel checking: the block frontier, cancellation, worker stores, D4 |
+| [docs/m7-instructions.md](docs/m7-instructions.md) | The fast engine, mathlib instruction counts against nano-lean, PGO, open decisions |
+| `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
+
+## How the arena scores us
+
+- Ranking order: bad tests accepted, then good tests rejected, then **mathlib instruction count** (user space, all threads summed), then declines.
+- Wall time only matters for the per-test timeouts. Threads lower wall time but add instructions, so they never help the ranking.
+- Runners have 8 vCPUs, 16 GB RAM and no GPU.
+- Exit codes: `0` accept, `1` reject, `2` decline, anything else is an error. Resource exhaustion must exit `3`, never `1`.
+
+## Soundness rules
+
+These are not negotiable. A false accept is the worst possible outcome.
+
+- The behavioural reference is the kernel source (`src/kernel/`) at tag `v4.36.0` of `leanprover/lean4`, the release that produced the arena exports. It differs from both the nightlies and master. Follow the "Rules for matching the reference's verdicts" in [docs/prior-art.md](docs/prior-art.md).
+- When in doubt, decline (exit 2). Never reject a declaration that you merely failed to check.
+- Before changing whnf, def-eq, inductive or cache code, get the official verdict with `leanchecker --from-export FILE` from the pinned toolchain (`elan toolchain install leanprover/lean4:v4.36.0`). `nightly-2026-11-14`, the arena's official checker, gives different verdicts on 9 corner cases.
+- Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora. On the corpora use `--verify-fresh 1` (recomputation against empty caches) together with `--verify-shallow 1`, and on `tests/` also `--verify-caches` (recomputation without caches). Where a fresh run cannot finish (reachability, a few mathlib declarations), add `--verify-budget 10000` and report the abandoned count. With `-j N` the verify modes run on N checker threads; `LOJOK_SHARD=K/N` can still split a run across processes. Each mode misses a kind of bug that another finds; see [docs/m4-parity.md](docs/m4-parity.md) and [docs/m5-scale.md](docs/m5-scale.md).
+- Every soundness change runs the full reject suite. A false accept only shows up on input that must be rejected.
+- Treat the input as untrusted. Bounds-check every id, count and offset.
+- Do not add native reduction for anything the official kernel does not accelerate. The official kernel accelerates only Nat and String literals.
+
+## Parallelism rules
+
+- The verdict is the first failing declaration in file order. It must not depend on the thread count or on scheduling.
+- At `-j 1` lojok checks items in a deterministic dependency order (`LOJOK_REORDER=0` restores file order), and absorbs their outcomes in file order. A cache entry may serve any later-checked item: cached facts are definitional facts about constants the item can already see. Within the parallel checker, facts flow only forward in file order: a cache entry made while checking declaration N may only serve declarations after N, or N itself. The user ruled on 2026-11-27 that speed matters more than file order.
+- The shared environment is immutable once published. Mutable state is per worker.
+- `ulimit -s` only sets the main thread's stack. Worker threads need an explicit stack size.
+- Every parallel feature has a `-j 1` mode, and CI compares verdicts between `-j 1` and `-j N`.
+
+## Toolchain
+
+- Use the pinned Mojo nightly: `mojo==1.3.0.dev2026112105` and `max==26.8.0.dev2026112105`, installed into the project venv with `uv`. `parallelize` lives in `max.algorithm`, which is why `max` is needed.
+- The nightly wheels come from `https://whl.modular.com/nightly/simple`. That index must take priority over PyPI for `mojo` and `max`, because PyPI only has releases:
+
+  ```sh
+  uv pip install --index-url https://pypi.org/simple \
+      --extra-index-url https://whl.modular.com/nightly/simple \
+      mojo==1.3.0.dev2026112105 max==26.8.0.dev2026112105
+  ```
+
+- The wheels need glibc 2.34 or newer (`manylinux_2_34`). The arena's Ubuntu 22.04 runner has 2.35.
+- Bump the pinned nightly on purpose, never implicitly, and re-run the full suite after a bump.
+- Do not use `~/.local/bin/mojo`. It is a private source build of Mojo whose language and library differ from the published release, and the arena cannot install it.
+- Load the `mojo-syntax` skill before writing Mojo. Pretrained Mojo knowledge is out of date: no `fn`, no `alias`, no `let`, `std.` import prefixes, closures with capture lists.
+- The arena builds the checker in the same job that runs it, so tuning for the build machine's CPU is allowed (gruszka does this). Confirm it in the M0 clean-room build.
+
+## Commands
+
+```sh
+scripts/build.sh                    # build/lojok from main.mojo
+scripts/fetch_tests.sh              # arena tarball -> tests/arena/{good,bad}
+scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: tests/), with arena timeouts; tests/must_decide.txt must not decline
+build/lojok --verify-caches FILE    # recompute every cache hit; exits 3 on a mismatch
+build/lojok --verify-sample N --verify-budget STEPS FILE  # every Nth hit, abandoned past STEPS steps
+build/lojok --verify-shallow N FILE # every Nth hit, recomputed one level deep
+build/lojok --verify-fresh N FILE   # every Nth hit, recomputed against empty caches
+build/lojok --trace FILE            # print each declaration as it is checked
+build/lojok --only NAME FILE        # check one declaration (and the quotient)
+LOJOK_KEEP_GOING=1 build/lojok FILE # report every failing declaration, not just the first
+LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quotient
+LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
+LOJOK_REORDER=0 build/lojok FILE   # check in file order instead of dependency order (-j 1)
+scripts/pgo.sh build [OUT]          # profile-guided build with pgo/lojok.profdata (arena-build.sh does this)
+scripts/pgo-train.sh                # retrain pgo/lojok.profdata with nixpkgs' LLVM 23 (D7), in Docker
+scripts/diff_oracle.py PATH...      # verdicts vs leanchecker v4.36.0 (cached)
+scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included
+scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`
+scripts/cleanroom.sh [ARENA_REV]    # build HEAD in Ubuntu 22.04 + the arena's nix shell
+scripts/arena_baseline.py           # the arena numbers we compete against
+```
+
+## Runtime facts (from the M0 spikes, docs/m0-spikes.md)
+
+- Every Mojo `main()` starts the runtime's worker pool. Run with `MODULAR_THREAD_BUSY_WAIT_US=0`, or idle workers spin and add about 16 M instructions at startup.
+- `max.algorithm.parallelize` workers have small fixed stacks. lojok uses its own pthread pool, created through `external_call` with `abi("C")` worker functions and an explicit stack size.
+- Inside the arena's nix shell the binary links against nix's glibc loader. `scripts/build.sh` adds the RPATH it needs; keep that logic when changing the build.
+- For the nightly's stdlib API, read `Mojo/stdlib/std/` in `github.com/modular/modular` at a commit from the nightly's date. Older local sources differ.
+
+## Testing and measurement
+
+- The arena tarball (`lean-arena-tests.tar.gz` on the arena site) has 225 small tests under `good/` and `bad/`. It holds only one corner-case test and none of the large corpora. Generate the rest with the arena's `lka.py build-test`. Our own fixtures go under `tests/`.
+- The large corpora (`init`, `std`, `mathlib`, ...) are regenerated with `lean4export` and are never committed.
+- Measure instructions with `perf stat -e instructions:u`. `perf record` is not permitted here; profile with callgrind on a build made with `MOJO_FLAGS="--target-cpu x86-64-v3 --debug-level line-tables" scripts/build.sh OUT` (valgrind rejects the AVX-512 code of a native build). Also record wall time, CPU time and max RSS with `/usr/bin/time -v`.
+- The runner has 16 GB of RAM and no address-space cap. Do not cap address space (`ulimit -v`): mapping mathlib and reserving id ranges need far more address space than RAM. `scripts/run_tests.py` records peak RSS instead; the target is under 24 GB on mathlib (decision D6), but the runner itself has only 16 GB.
+- Optimise by measure, change, re-measure. Report the delta after each change.
+- Never compare timings of a run that skipped ahead to a declaration with a full run. Caches start cold in the first.
+
+## Workflow
+
+- Install the local hooks with `pre-commit install --install-hooks` after
+  cloning. The hooks check staged changes and Conventional Commit messages.
+  Run `pre-commit run --all-files` for the same build and tracked fixture
+  checks as CI.
+- Start work from up-to-date `main` on a topic branch. Use Conventional
+  Commits for commits and PR titles, in the form `type(scope)!: summary`.
+  The scope and breaking-change marker are optional. Write a short,
+  imperative summary. Commit, push or open PRs only when asked.
+- Changes reach `main` through squash-merged pull requests after
+  `pre-commit` and `PR title` pass. The PR title becomes the squash commit
+  message. The ruleset also blocks direct pushes, force pushes and deletion
+  of `main`.
+- Issues, PRs or comments on repositories the user does not own (for example `leanprover/lean-kernel-arena`) need explicit permission first. Registering lojok will need an arena PR that adds `mojo` to the language list.
+- Use comments sparingly. Only comment complex code.
