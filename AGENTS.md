@@ -11,6 +11,25 @@ Goal: the expected verdict on every
 count on mathlib than any other checker. See [Roadmap.md](Roadmap.md) for
 milestones and the definition of parity.
 
+## Impossible is nothing
+
+That is our mantra. We are ambitious: we do not shy away from large amounts of
+work, and we set out to achieve what looks impossible. In practice:
+
+- Ambition means completing the agreed scope. Finish everything the ticket
+  asks for. File additional work separately and obtain the human's ruling
+  before widening the ticket.
+- Size is never a reason to cut scope. Never call a task "too large", and never
+  take "the simple road" when it gives up part of the goal.
+- Large work gets a plan, not a smaller target. Break it into issues and a
+  sequence of reviewable PRs, then deliver all of them.
+- No stubs, placeholder implementations or "out of scope for now" to make work
+  look finished. Anything left is tracked in an issue that says what remains.
+- A real blocker is a contradiction in the spec, a missing direction call, or
+  a technical limit you have evidence for. Name it, with what would unblock
+  it. Effort is never a blocker.
+- Ambition does not relax rigour: every change still passes every check below.
+
 ## Key documents
 
 | File | Contents |
