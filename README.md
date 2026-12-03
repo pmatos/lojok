@@ -10,15 +10,67 @@ checker for the full range of rules it implements.
 On Linux x86-64, install [uv](https://docs.astral.sh/uv/), a C toolchain,
 and the GMP development library (`libgmp-dev` on Ubuntu).
 `scripts/build.sh` installs the locked Mojo and MAX nightly toolchain with uv.
+Run it from the lojok checkout and keep the binary's path for the steps below.
 
 ```sh
 scripts/build.sh
+LOJOK="$PWD/build/lojok"
+```
+
+If you already have an NDJSON export, pass its path to lojok. You can try
+this with a fixture from the checkout.
+
+```sh
 MODULAR_THREAD_BUSY_WAIT_US=0 build/lojok -j 1 tests/loader/json_escaped_key.ndjson
-python3 scripts/run_tests.py --jobs 2 tests/inductive tests/loader tests/parallel
 ```
 
 Exit codes are `0` for accept, `1` for reject, `2` for decline, and `3`
 for a checker error.
+
+## Verify a Lean proof
+
+Start with a Lean theorem and its proof. Lean compiles the source to an
+`.olean` module, and the bundled `leanexport` tool writes the theorem and
+its dependencies to NDJSON for lojok to check. Use Lean v4.36.0 for both
+steps.
+
+With [Elan](https://github.com/leanprover/elan) installed, save this example
+as `Proof.lean` in a scratch directory.
+
+```lean
+theorem swapAnd (p q : Prop) : p ∧ q → q ∧ p :=
+  fun h => ⟨h.2, h.1⟩
+
+#print axioms swapAnd
+```
+
+From that directory, in the same shell where you set `LOJOK`, run
+
+```sh
+elan toolchain install leanprover/lean4:v4.36.0 &&
+elan run leanprover/lean4:v4.36.0 lean -o Proof.olean Proof.lean &&
+LEAN_PATH="$PWD" elan run leanprover/lean4:v4.36.0 leanexport Proof -- swapAnd > proof.ndjson &&
+MODULAR_THREAD_BUSY_WAIT_US=0 "$LOJOK" -j 1 proof.ndjson
+```
+
+Lean reports that `swapAnd` uses no axioms, and lojok prints `accepted`.
+
+For a proof in an existing Lake project pinned to Lean v4.36.0, run from
+the project's root. Replace `MyProject.Proof` with the module containing
+your theorem and `MyNamespace.theoremName` with its fully qualified name.
+
+```sh
+lake build +MyProject.Proof &&
+lake env leanexport MyProject.Proof -- MyNamespace.theoremName > proof.ndjson &&
+MODULAR_THREAD_BUSY_WAIT_US=0 "$LOJOK" -j 1 proof.ndjson
+```
+
+An `accepted` verdict means the exported proof type-checks under the
+axioms it uses. Check that the Lean statement says what you intend to
+prove, and use `#print axioms` to review those assumptions. If the output
+lists `sorryAx`, the proof or one of its dependencies is incomplete.
+[Lean's proof-validation guide](https://lean-lang.org/doc/reference/latest/ValidatingProofs/)
+explains how to interpret the axiom list.
 
 ## Development
 
@@ -26,6 +78,7 @@ for a checker error.
 uv tool install pre-commit
 pre-commit install --install-hooks
 pre-commit run --all-files
+python3 scripts/run_tests.py --jobs 2 tests/inductive tests/loader tests/parallel
 ```
 
 Use Conventional Commit messages and PR titles. Changes to `main` go
