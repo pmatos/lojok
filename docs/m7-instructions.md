@@ -72,10 +72,10 @@ three theorems, 330 MB.
 
 | Corpus (Lean 4.38.0-rc1) | Before | After | Change |
 |---|---:|---:|---:|
-| init | 17.56 G | @INIT@ | @INITC@ |
-| std | 31.2 G | @STD@ | @STDC@ |
+| init | 17.56 G | 13.17 G | −25.0% |
+| std | 31.2 G | 23.29 G | −25.4% |
 | m2 | 15.09 G | 11.01 G | −27.0% |
-| mathlib | 322.3 G | @ML@ | @MLC@ |
+| mathlib | 322.3 G | 232.6 G | −27.8% |
 
 The changes, in order, with the total on m2 of a build without a profile:
 
@@ -136,6 +136,14 @@ Tried and rejected, with the change on m2:
   instantiating Pi types without `insttab`: both slightly worse.
 - Training the profile on init and m2: 0.4% worse on m2 than on init and
   std.
+
+Verification of the final code: all 559 fixtures, the arena's 418 small
+tests and its 48 `perf/` tests in format 3.2 give the expected verdict,
+the first two groups also with `LOJOK_ENGINE=both`. `--verify-caches` is
+clean on the fixtures, and `compare_jobs.py` finds no mismatch on them. 3,000 randomly corrupted exports get the
+same exit code from the old and new checkers. `--verify-shallow 1` and
+`--verify-fresh 1` found no mismatch on init (29 M hits), std (47 M) and
+mathlib (495 M). Mathlib is accepted with no fallbacks, at 9.96 GB peak RSS.
 
 Most of what is left is real work: a repeated evaluation is rare (about
 5% of the misses), but 55% of the evaluated applications give a value
@@ -758,11 +766,13 @@ its snapshot of 2026-12-21, so the comparison is only indicative.
 
 | Test | lojok (callgrind) | hyperlean | lean-jl | aitp | slean | nano-lean |
 |---|---:|---:|---:|---:|---:|---:|
-| init | 17.5 G | 11.7 G | 15.2 G | 19.5 G | 21.1 G | 22.0 G |
-| std | 31.2 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
-| mathlib | 322.3 G | 262.0 G | 250.0 G | 281.8 G | 325.8 G | 332.5 G |
+| init | 13.2 G | 11.7 G | 15.2 G | 19.5 G | 21.1 G | 22.0 G |
+| std | 23.3 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
+| mathlib | 232.6 G | 262.0 G | 250.0 G | 281.8 G | 325.8 G | 332.5 G |
 
-The lojok column is the code after the profiling round of the same day.
+The lojok column is the code after the second profiling round of the same
+day. The figures below are about the first round, which ended at 17.5, 31.2
+and 322.3 G.
 Before it, two builds of the port gave 20.8 and 21.0 G on init, and 36.4
 and 36.8 G on std. One gave 378.1 G on mathlib. So the round saved about
 16% on init and 15% on std and mathlib. std is the arena's file
