@@ -84,6 +84,15 @@ def intern_name(s: SPtr, dotted: String) raises -> UInt32:
     return parent
 
 
+def nat_op_names() -> List[String]:
+    """The operations the kernel computes on numerals; reduce_nat goes by
+    the position in this list."""
+    return [
+        "Nat.add", "Nat.sub", "Nat.mul", "Nat.pow", "Nat.gcd", "Nat.mod", "Nat.div",
+        "Nat.beq", "Nat.ble", "Nat.land", "Nat.lor", "Nat.xor", "Nat.shiftLeft", "Nat.shiftRight",
+    ]
+
+
 struct TypeChecker(Movable):
     var s: SPtr
     var env: EPtr
@@ -184,6 +193,17 @@ struct TypeChecker(Movable):
     var n_nat_succ: UInt32
     var n_string_of_list: UInt32
     var nat_bin_ops: List[UInt32]
+    """The operations computed on numerals. NONE for one that the export
+    defines in its own way (Env.prelude)."""
+    var match_zero: UInt32
+    var match_succ: UInt32
+    """n_nat_zero and n_nat_succ if numerals stand for them, else NONE."""
+    var nat_at: UInt32
+    var str_at: UInt32
+    var bytes_at: UInt32
+    """A literal is typed without a lookup in a declaration after this one."""
+    var str_bytes: Bool
+    """Project a string literal to a byte array literal (4.38 rules)."""
     var n_nat: UInt32
     var n_string: UInt32
     var n_bool_false: UInt32
@@ -196,6 +216,7 @@ struct TypeChecker(Movable):
     var n_uint8_of_nat: UInt32
     var n_bytes: UInt32
     var n_bytes_size: UInt32
+    """NONE, like n_bytes_get, unless the export defines it as Lean does."""
     var n_bytes_get: UInt32
     var n_quot: UInt32
     var n_quot_mk: UInt32
@@ -307,11 +328,12 @@ struct TypeChecker(Movable):
         self.n_nat_succ = intern_name(s, "Nat.succ")
         self.n_string_of_list = intern_name(s, "String.ofList")
         self.nat_bin_ops = List[UInt32]()
-        for op in [
-            "Nat.add", "Nat.sub", "Nat.mul", "Nat.pow", "Nat.gcd", "Nat.mod", "Nat.div",
-            "Nat.beq", "Nat.ble", "Nat.land", "Nat.lor", "Nat.xor", "Nat.shiftLeft", "Nat.shiftRight",
-        ]:
-            self.nat_bin_ops.append(intern_name(s, op))
+        self.match_zero = NONE
+        self.match_succ = NONE
+        self.nat_at = NONE
+        self.str_at = NONE
+        self.bytes_at = NONE
+        self.str_bytes = False
         self.n_nat = intern_name(s, "Nat")
         self.n_string = intern_name(s, "String")
         self.n_bool_false = intern_name(s, "Bool.false")
@@ -323,8 +345,8 @@ struct TypeChecker(Movable):
         self.n_uint8 = intern_name(s, "UInt8")
         self.n_uint8_of_nat = intern_name(s, "UInt8.ofNat")
         self.n_bytes = intern_name(s, "ByteArray")
-        self.n_bytes_size = intern_name(s, "ByteArray.size")
-        self.n_bytes_get = intern_name(s, "ByteArray.getAsNat!")
+        self.n_bytes_size = NONE
+        self.n_bytes_get = NONE
         self.n_quot = intern_name(s, "Quot")
         self.n_quot_mk = intern_name(s, "Quot.mk")
         self.n_quot_lift = intern_name(s, "Quot.lift")
@@ -363,6 +385,26 @@ struct TypeChecker(Movable):
             var q = env[].decls[Int(self.quot_index)]
             if q.kind != D_QUOT or q.quot_kind != QUOT_TYPE:
                 self.quot_index = NONE
+        self.use_prelude()
+
+    def use_prelude(mut self) raises:
+        """Take the shortcuts Env.prelude allows, and no others."""
+        ref p = self.env[].prelude
+        self.match_zero = self.n_nat_zero if p.nat_ok else NONE
+        self.match_succ = self.n_nat_succ if p.nat_ok else NONE
+        self.nat_at = p.nat_at
+        self.str_at = p.str_at
+        self.bytes_at = p.bytes_at
+        self.str_bytes = self.v438 and p.str_bytes
+        self.nat_bin_ops.clear()
+        var names = nat_op_names()
+        for i in range(len(names)):
+            var n = intern_name(self.s, names[i])
+            self.nat_bin_ops.append(n if i < len(p.ops) and p.ops[i] else NONE)
+        var size = intern_name(self.s, "ByteArray.size")
+        self.n_bytes_size = size if p.bytes_size else NONE
+        var get = intern_name(self.s, "ByteArray.getAsNat!")
+        self.n_bytes_get = get if p.bytes_get else NONE
 
     def begin_decl(mut self, cur: UInt32, d: Decl):
         """begin with d's universe parameters, read in place."""
@@ -1039,12 +1081,44 @@ struct TypeChecker(Movable):
             raise Error("kernel: invalid projection")
         return r
 
+    @no_inline
+    def need_literal(mut self, k: UInt32) raises:
+        """Fail unless literals of kind k have a type here: the constants
+        they abbreviate are visible and have the standard types."""
+        ref p = self.env[].prelude
+        var names: List[UInt32]
+        var ok: Bool
+        var what: String
+        if k == E_NAT:
+            names = [self.n_nat, self.n_nat_zero, self.n_nat_succ]
+            ok = p.nat_ok
+            what = "numeral"
+        elif k == E_STR:
+            names = [self.n_string, self.n_string_of_list, self.n_char_of_nat, self.n_list_nil, self.n_list_cons]
+            ok = p.str_ok
+            what = "string"
+        else:
+            names = [self.n_bytes, self.n_array_mk, self.n_uint8_of_nat, self.n_list_nil, self.n_list_cons]
+            ok = p.bytes_ok
+            what = "byte array"
+        for n in names:
+            if self.find_const(n) == NONE:
+                raise Error("kernel: a " + what + " literal needs the unknown constant '" + self.s[].name_to_string(n) + "'")
+        if not ok:
+            raise Error("kernel: a " + what + " literal needs the standard types of the constants it abbreviates")
+
     def infer_lit(mut self, e: UInt32) raises -> UInt32:
         if kind(self.s, e) == E_NAT:
+            if not self.cur > self.nat_at:
+                self.need_literal(E_NAT)
             self.check_nat_size(nat_size_bytes(lit_limbs(self.s, e)))
             return mk_const(self.s, self.n_nat, 0)
         if kind(self.s, e) == E_BYTES:
+            if not self.cur > self.bytes_at:
+                self.need_literal(E_BYTES)
             return mk_const(self.s, self.n_bytes, 0)
+        if not self.cur > self.str_at:
+            self.need_literal(E_STR)
         return mk_const(self.s, self.n_string, 0)
 
     def infer_type_core(mut self, e: UInt32, infer_only: Bool) raises -> UInt32:
@@ -1262,7 +1336,7 @@ struct TypeChecker(Movable):
         var mk = kind(self.s, major)
         if mk == E_NAT:
             major = self.nat_lit_to_constructor(major)
-        elif mk == E_STR and not self.v438:
+        elif mk == E_STR and not self.str_bytes:
             major = self._rec_whnf(self.string_lit_to_constructor(major), cheap_rec, cheap_proj)
         else:
             major = self.to_cnstr_when_structure(d, major, cheap_rec, cheap_proj)
@@ -1378,7 +1452,7 @@ struct TypeChecker(Movable):
     def reduce_proj_core(mut self, c0: UInt32, sname: UInt32, idx: Int) raises -> UInt32:
         var c = c0
         var lk = kind(self.s, c)
-        if self.v438 and (lk == E_STR or lk == E_BYTES):
+        if lk == E_BYTES or (lk == E_STR and self.str_bytes):
             # `String` and `ByteArray` have eta, so a recursor on a literal
             # needs only these projections
             if idx != 0:
@@ -1522,7 +1596,7 @@ struct TypeChecker(Movable):
         return kind(self.s, e) == E_CONST and self.s[].a(e) == name
 
     def is_nat_lit_ext(self, e: UInt32) -> Bool:
-        return kind(self.s, e) == E_NAT or (self.is_const_named(e, self.n_nat_zero) and self.num_levels(self.s[].b(e)) == 0)
+        return kind(self.s, e) == E_NAT or (self.is_const_named(e, self.match_zero) and self.num_levels(self.s[].b(e)) == 0)
 
     def nat_val(self, e: UInt32) -> List[UInt64]:
         if kind(self.s, e) == E_NAT:
@@ -1549,7 +1623,7 @@ struct TypeChecker(Movable):
                 if kind(self.s, ba) != E_BYTES:
                     return NONE
                 return mk_nat_lit(self.s, nat_small(UInt64(self.s[].str_len[Int(self.s[].a(ba))])))
-            if self.is_const_named(f, self.n_nat_succ) and self.num_levels(self.s[].b(f)) == 0:
+            if self.is_const_named(f, self.match_succ) and self.num_levels(self.s[].b(f)) == 0:
                 var arg = self.whnf(self.s[].b(e))
                 if not self.is_nat_lit_ext(arg):
                     return NONE
@@ -1925,7 +1999,7 @@ struct TypeChecker(Movable):
         return R_CONTINUE
 
     def is_nat_zero(self, t: UInt32) -> Bool:
-        if self.is_const_named(t, self.n_nat_zero) and self.num_levels(self.s[].b(t)) == 0:
+        if self.is_const_named(t, self.match_zero) and self.num_levels(self.s[].b(t)) == 0:
             return True
         var x = self.s[].node(t)
         return (x.info & 0xF) == E_NAT and x.b == 0 and x.a == 0
@@ -1939,7 +2013,7 @@ struct TypeChecker(Movable):
             else:
                 return mk_nat_lit(self.s, nat_sub(lit_limbs(self.s, t), nat_small(1)))
         var f = get_app_fn(self.s, t)
-        if self.is_const_named(f, self.n_nat_succ) and self.num_levels(self.s[].b(f)) == 0 and get_app_num_args(self.s, t) == 1:
+        if self.is_const_named(f, self.match_succ) and self.num_levels(self.s[].b(f)) == 0 and get_app_num_args(self.s, t) == 1:
             return self.s[].b(t)
         return NONE
 

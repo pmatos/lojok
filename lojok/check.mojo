@@ -28,6 +28,7 @@ from lojok.fast import FastChecker, TPtr
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
+from lojok.prelude import inspect
 from lojok.quot import add_quot, check_quot
 from lojok.replay import needs_replay, replay_plan
 from lojok.env import DEP_NAME
@@ -180,6 +181,7 @@ def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises
     var published = Env()
     published.ids = export[].ids.copy()
     published.rules = export[].rules.copy()
+    published.prelude = export[].prelude.types_only()
     var env = EPtr(unsafe_from_address=Int(Pointer(to=published)))
     var tc = TypeChecker(s, env, setup.verify)
     tc.replaying = True
@@ -857,6 +859,8 @@ def check_env(
     var sel = _Selection(only)
     var failures = 0
     var tc = TypeChecker(s, env, verify)
+    env[].prelude = inspect(s, env, tc)
+    tc.use_prelude()
     s[].verify_levels = verify
     tc.verify_every = verify_every
     tc.shallow = vmode == 1

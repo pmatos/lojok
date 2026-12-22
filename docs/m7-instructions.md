@@ -690,8 +690,12 @@ Before it, two builds of the port gave 20.8 to 21.0 G on init, 33.3 to
 33.6 G on std and 378.1 G on mathlib, so the round saved 16% to 17%, 15%
 and 14.8%.
 
-Verification of the merged code: all 503 fixtures, and the arena's bugs,
-other, renovation, tutorial and `perf/` tests, give the expected verdict.
+The counts are from before the prelude checks were merged. With them and a
+retrained profile, init takes 17.56 G instead of 17.54 G.
+
+Verification of the merged code: all 559 fixtures, and the arena's
+bad-prelude, bugs, other, renovation, tutorial and `perf/` tests, give the
+expected verdict.
 `LOJOK_ENGINE=both` agrees outside `perf/`, `--verify-caches` finds no
 mismatch, and `compare_jobs.py` finds none on the fixtures. 3,000 randomly
 corrupted exports get the same exit code as from the port. On init
