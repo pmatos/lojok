@@ -3202,7 +3202,9 @@ struct FastChecker[V: Bool](Movable):
     def _def_eq_miss(mut self, t: UInt32, s: UInt32, a: UInt32, b: UInt32) raises Fault -> Bool:
         if COUNTS:
             self.dc[0] += 1
-        var r = self.def_eq_core(t, s)
+        self.tick()
+        var q = self._quick(t, s)
+        var r = q == L_TRUE if q != L_UNDEF else self._def_eq_slow(t, s)
         if COUNTS and not r and (self.kind(t) == V_LAM or self.kind(s) == V_LAM):
             self.dc[9] += 1
         if r or (not self.deriving and self.kind(t) != V_LAM and self.kind(s) != V_LAM):
@@ -3229,6 +3231,11 @@ struct FastChecker[V: Bool](Movable):
                 if self.fv_on:
                     self._fv_eq(t, s, a, b)
             return L_TRUE
+        return self._quick(t, s)
+
+    @always_inline
+    def _quick(mut self, t: UInt32, s: UInt32) raises Fault -> Int:
+        """quick for distinct values with no entry in eqtab."""
         var k = self.kind(t)
         if k == self.kind(s):
             if k == V_LAM or k == V_PI:
@@ -3281,6 +3288,11 @@ struct FastChecker[V: Bool](Movable):
         var r = self.quick(t, s)
         if r != L_UNDEF:
             return r == L_TRUE
+        return self._def_eq_slow(t, s)
+
+    def _def_eq_slow(mut self, t: UInt32, s: UInt32) raises Fault -> Bool:
+        """def_eq_core after quick did not decide."""
+        var r: Int
         if self.is_named(s, self.tc[].n_bool_true) and self.nargs(s) == 0 and (self.eager or not self._vopen(t)):
             var w = self.whnf(t)
             if self.is_named(w, self.tc[].n_bool_true) and self.nargs(w) == 0:
@@ -3430,11 +3442,27 @@ struct FastChecker[V: Bool](Movable):
         return False
 
     def args_eq(mut self, t: UInt32, s: UInt32) raises Fault -> Bool:
-        var n = self.nargs(t)
-        if n != self.nargs(s):
+        return self._args_eq(self.spine(t), self.spine(s), NONE)
+
+    @always_inline
+    def _args_eq(mut self, st: UInt32, ss: UInt32, i: UInt32) raises Fault -> Bool:
+        """Whether two spines have equal items, where those that
+        cmp_mask(i) leaves out count as equal."""
+        if st == ss:
+            return True
+        var a = self.sps.unsafe_get(Int(st))
+        var b = self.sps.unsafe_get(Int(ss))
+        if a.n != b.n:
             return False
-        for i in range(n):
-            if not self.def_eq(self.arg(t, i), self.arg(s, i)):
+        var m = ~UInt64(0)
+        if i != NONE:
+            m = self.cmp_mask(i, Int(a.n))
+        for j in range(Int(a.n)):
+            var x = self.sp_items.unsafe_get(Int(a.off) + j)
+            var y = self.sp_items.unsafe_get(Int(b.off) + j)
+            if x == y or (j < 63 and ((m >> UInt64(j)) & 1) == 0):
+                continue
+            if not self.def_eq(x, y):
                 return False
         return True
 
@@ -3584,16 +3612,7 @@ struct FastChecker[V: Bool](Movable):
     def args_eq_rel(mut self, t: UInt32, s: UInt32, i: UInt32) raises Fault -> Bool:
         """args_eq for two applications of definition i, skipping arguments
         its body never reads: unfolding both sides would make them equal."""
-        var n = self.nargs(t)
-        if n != self.nargs(s):
-            return False
-        var m = self.cmp_mask(i, n)
-        for j in range(n):
-            if j < 63 and ((m >> UInt64(j)) & 1) == 0:
-                continue
-            if not self.def_eq(self.arg(t, j), self.arg(s, j)):
-                return False
-        return True
+        return self._args_eq(self.spine(t), self.spine(s), i)
 
     def def_eq_app(mut self, t: UInt32, s: UInt32) raises Fault -> Bool:
         if not self.is_neu(t) or not self.is_neu(s):
