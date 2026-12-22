@@ -63,6 +63,72 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Status on 2026-12-22
+
+A profiling round on init, std and a slice of mathlib. The counts are
+callgrind's on `--target-cpu x86-64-v3` builds, optimised with the
+committed profile through nixpkgs' LLVM 23 as in the arena build, at
+`-j 1`. The cloud machine has no hardware counters, so they are not
+comparable with the `perf stat` figures below: compare the two columns.
+
+| Corpus (Lean 4.36.0) | Before (6980e82) | After | Change |
+|---|---:|---:|---:|
+| init | 18.37 G | 15.17 G | −17.4% |
+| std | 31.79 G | 26.22 G | −17.5% |
+| `Ext.mk₀_comp_mk₀` and its dependencies | 4.33 G | 3.58 G | −17.2% |
+
+The changes, in order. Each figure is the total after the change, with a
+profile trained on the measured inputs, so it differs a little from the
+table above. "i3" is the first 2.6 M lines of init and "m1" the mathlib
+slice.
+
+| Change | i3 | m1 |
+|---|---:|---:|
+| Before | 7.777 G | 4.300 G |
+| Pi telescopes, lambda arguments, shared partial applications | 6.983 G | 3.923 G |
+| Per-name table (on its own) | 6.858 G | 3.875 G |
+| Packed records (on its own) | 6.883 G | 3.858 G |
+| Both, and inductive blocks without dictionaries | 6.734 G | 3.719 G |
+| Arguments evaluated into place (without the block change) | 6.583 G | 3.703 G |
+
+- **Pi telescopes.** 93% of the Pi values built on init were new:
+  mostly the types between the arguments of one application. The
+  first time a Pi meets an argument, `infer_app` now follows the
+  codomain's own binders with the remaining arguments and evaluates only
+  the final type. The second time it builds and caches the type.
+- **Lambda arguments.** A lambda passed where a Pi is expected is checked
+  under its binder against the codomain, so its own type is never built.
+- **Shared partial applications.** The loader counts, up to two, how
+  often an application is itself applied. `infer_app` infers a shared
+  prefix on its own, so later uses find it in the cache.
+- **Per-name table.** A constant's declaration, and whether it can
+  unfold or reduce, come from an array indexed by name. Constructors,
+  inductive types and axioms leave `whnf_core` at once.
+- **Packed records.** Spines, closures, thunks and environments are
+  records at fixed reserved addresses, with a pointer four steps out in
+  each environment. Appending checks no capacity and moves nothing.
+- **Inductive blocks.** The block checks keep their memos in `Memo`
+  instead of `Dict`, and skip terms that mention no type of the block.
+- **Arguments in place.** Evaluation reserves room for a spine and
+  writes each argument straight into its slot.
+
+After this round the profile is flat again. On i3, loading is 14%,
+`_eval_miss` 31% and `_infer_miss` 17%, with no line above 3%.
+
+Tried and rejected: looking open applications up only in `evp`
+(m1 1.5% worse), and a separate function for far environment lookups.
+
+Verification of the final code: all 496 tests in export format 3.1 give
+the expected verdict. On the 450 outside `perf/`, `LOJOK_ENGINE=both`
+agrees and `--verify-caches` finds no mismatch, except that the two
+`corner-cases/*-no-whnf` files ran past its 60 s limit. Shallow and fresh
+verification of init and std recomputed over 99.9% of the cache hits
+without a mismatch. `compare_jobs.py` finds none on 448
+files, again without those two. About 3,600
+randomly corrupted exports get the same exit code from the old and new
+checkers. Mathlib is accepted with no fallbacks, at 9.7 GB peak RSS.
+Shallow and fresh verification have not been run on mathlib.
+
 ### Status on 2026-12-02
 
 A profiling round (callgrind on mathlib, `--target-cpu x86-64-v3` build
@@ -488,6 +554,15 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   cannot change the unfolding. A proof argument whose proposition depends
   only on compared or skipped arguments has a type that is equal on both
   sides, so the two proofs are equal by proof irrelevance.
+- **Lambdas against an expected type.** `fun x : A => b` has type
+  `(x : B) → C` when `A` and `B` are equal and `b` has type `C` under
+  the binder. The check compares exactly those, and still infers `A`'s
+  sort. A success is remembered for that lambda, environment and type,
+  and the verify modes repeat the check.
+- **Telescopes in inference.** The type of `f a b` is the codomain of
+  `f`'s type with both arguments bound. Binding them together or one at
+  a time evaluates the same body under the same environment. In checking
+  mode every argument is still compared with its domain.
 - **Redexes in inference.** `(fun x => b) a` is checked once under a local
   and the value of `a` is substituted into the type of `b`. That is the
   type the reference computes by instantiating the body.
