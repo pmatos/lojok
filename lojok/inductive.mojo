@@ -24,6 +24,7 @@ from lojok.expr import (
 from lojok.fast import FastChecker
 from lojok.kernel import TypeChecker, TMP_BLOCK, intern_name
 from lojok.level import SPtr, mk_param, is_not_zero, is_equivalent, is_geq, normalizes_to_zero
+from lojok.memo import Memo, MISS
 from lojok.names import mk_name_str, name_append_after, name_concat, name_replace_prefix, name_is_prefix_of
 from lojok.store import (
     NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_PROJ, E_FVAR,
@@ -263,13 +264,15 @@ def _mk_decl(kind_: UInt8, name: UInt32, mut tc: TypeChecker, lparams: List[UInt
 
 def _uniform_occs(
     mut tc: TypeChecker, e: UInt32, offset: Int, names: List[UInt32], nparams: Int, ll: UInt32,
-    mut seen: Set[UInt64],
+    mut seen: Memo,
 ) raises:
     var s = tc.s
-    var key = (UInt64(e) << 32) | UInt64(offset)
-    if key in seen:
+    if not _mentions_any(tc, e, names):
         return
-    seen.add(key)
+    var key = (UInt64(e) << 32) | UInt64(offset)
+    if seen.get(key) != MISS:
+        return
+    seen.put(key, 1)
     var args = List[UInt32]()
     var f = get_app_args(s, e, args)
     var descend = True
@@ -309,8 +312,9 @@ def _uniform_occs(
 def check_uniform_ind_occs(mut tc: TypeChecker, d: IndDecl, nparams: Int, ll: UInt32) raises:
     for i in range(len(d.names)):
         for j in range(len(d.c_types[i])):
-            var seen = Set[UInt64]()
+            var seen = tc.s[].take_memo()
             _uniform_occs(tc, d.c_types[i][j], 0, d.names, nparams, ll, seen)
+            tc.s[].give_memo(seen^)
 
 
 # ----------------------------------------------------------------------
@@ -378,58 +382,30 @@ def _mentions_any(mut tc: TypeChecker, e: UInt32, names: List[UInt32]) raises ->
     """Whether e mentions a constant in names, the block's type names, which
     only grow while a block is checked; memoised for the block."""
     if tc.occ_len != len(names):
-        tc.occ_memo = Dict[UInt32, Bool]()
+        tc.occ_memo.reset()
         tc.occ_len = len(names)
-    var hit = tc.occ_memo.get(e)
-    if hit:
-        return hit.value()
+    return _mentions(tc, e, names)
+
+
+def _mentions(mut tc: TypeChecker, e: UInt32, names: List[UInt32]) raises -> Bool:
     var s = tc.s
-    var stack = List[UInt32]()
-    stack.append(e)
-    while len(stack) > 0:
-        var t = stack[len(stack) - 1]
-        if t in tc.occ_memo:
-            _ = stack.pop()
-            continue
-        var k = kind(s, t)
-        if k == E_CONST:
-            var n = s[].a(t)
-            var r = False
-            for i in range(len(names)):
-                if names[i] == n:
-                    r = True
-                    break
-            tc.occ_memo[t] = r
-            _ = stack.pop()
-        elif k == E_APP or k == E_LAM or k == E_PI or k == E_LET:
-            var a = s[].a(t)
-            var b = s[].b(t)
-            var c = s[].c(t) if k == E_LET else a
-            var ha = tc.occ_memo.get(a)
-            var hb = tc.occ_memo.get(b)
-            var hc = tc.occ_memo.get(c)
-            if ha and hb and hc:
-                tc.occ_memo[t] = ha.value() or hb.value() or hc.value()
-                _ = stack.pop()
-            else:
-                if not hc:
-                    stack.append(c)
-                if not hb:
-                    stack.append(b)
-                if not ha:
-                    stack.append(a)
-        elif k == E_PROJ:
-            var a = s[].a(t)
-            var ha = tc.occ_memo.get(a)
-            if ha:
-                tc.occ_memo[t] = ha.value()
-                _ = stack.pop()
-            else:
-                stack.append(a)
-        else:
-            tc.occ_memo[t] = False
-            _ = stack.pop()
-    return tc.occ_memo[e]
+    var k = kind(s, e)
+    if k == E_CONST:
+        var n = s[].a(e)
+        for i in range(len(names)):
+            if names[i] == n:
+                return True
+        return False
+    if k != E_APP and k != E_LAM and k != E_PI and k != E_LET and k != E_PROJ:
+        return False
+    var hit = tc.occ_memo.get(UInt64(e))
+    if hit != MISS:
+        return hit == 1
+    var r = _mentions(tc, s[].a(e), names)
+    if not r and k != E_PROJ:
+        r = _mentions(tc, s[].b(e), names) or (k == E_LET and _mentions(tc, s[].c(e), names))
+    tc.occ_memo.put(UInt64(e), UInt32(1) if r else UInt32(0))
+    return r
 
 
 def check_inductive_types(mut tc: TypeChecker, mut st: AddInd) raises:
@@ -1231,10 +1207,13 @@ def _replace_if_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: U
     return result
 
 
-def _replace_all_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: UInt32, mut memo: Dict[UInt32, UInt32]) raises -> UInt32:
-    var hit = memo.get(e)
-    if hit:
-        return hit.value()
+def _replace_all_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: UInt32, mut memo: Memo) raises -> UInt32:
+    # a nested occurrence mentions a type of the declaration
+    if not _mentions_any(tc, e, el.new.names):
+        return e
+    var hit = memo.get(UInt64(e))
+    if hit != MISS:
+        return hit
     var s = tc.s
     var r = _replace_if_nested(tc, el, As, e)
     if r == NONE:
@@ -1252,7 +1231,7 @@ def _replace_all_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: 
             r = _rebuild(s, e, _replace_all_nested(tc, el, As, s[].a(e), memo), NONE, NONE)
         else:
             r = e
-    memo[e] = r
+    memo.put(UInt64(e), r)
     return r
 
 
@@ -1266,8 +1245,9 @@ def elim_nested(mut tc: TypeChecker, mut el: Elim) raises:
         for j in range(n):
             var As = List[UInt32]()
             var t = _get_params(tc, el.new.c_types[qhead][j], el.nparams, As)
-            var memo = Dict[UInt32, UInt32]()
+            var memo = tc.s[].take_memo()
             var nt = _replace_all_nested(tc, el, As, t, memo)
+            tc.s[].give_memo(memo^)
             if nt != t:
                 el.new.c_types[qhead][j] = _pi(tc, As, nt)
         qhead += 1
@@ -1330,11 +1310,11 @@ def _restore_ctor_name(mut tc: TypeChecker, rs: Restore, el: Elim, c: UInt32) ra
 
 def _restore_replace(
     mut tc: TypeChecker, rs: Restore, el: Elim, As: List[UInt32], use_rec_map: Bool, e: UInt32,
-    mut memo: Dict[UInt32, UInt32],
+    mut memo: Memo,
 ) raises -> UInt32:
-    var hit = memo.get(e)
-    if hit:
-        return hit.value()
+    var hit = memo.get(UInt64(e))
+    if hit != MISS:
+        return hit
     var s = tc.s
     var np = len(el.params)
     var r = NONE
@@ -1383,7 +1363,7 @@ def _restore_replace(
             r = _rebuild(s, e, _restore_replace(tc, rs, el, As, use_rec_map, s[].a(e), memo), NONE, NONE)
         else:
             r = e
-    memo[e] = r
+    memo.put(UInt64(e), r)
     return r
 
 
@@ -1399,8 +1379,9 @@ def _restore_nested(mut tc: TypeChecker, rs: Restore, el: Elim, e0: UInt32, use_
         var a = _raw_local(tc, s[].a(e))
         As.append(a)
         e = instantiate1(s, s[].b(e), a)
-    var memo = Dict[UInt32, UInt32]()
+    var memo = s[].take_memo()
     e = _restore_replace(tc, rs, el, As, use_rec_map, e, memo)
+    s[].give_memo(memo^)
     return _pi(tc, As, e) if is_pi else _lam(tc, As, e)
 
 

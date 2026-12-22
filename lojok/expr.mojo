@@ -184,7 +184,8 @@ def _rebuild(s: SPtr, e: UInt32, a: UInt32, b: UInt32, c: UInt32) raises -> UInt
     var k = x.info & 0xF
     if k == E_LET:
         k |= x.info & NONDEP_INFO
-    return s[].add_node(k, a, b, c)
+    # an application's c is a use count of the loaded node, not an operand
+    return s[].add_node(k, a, b, 0 if k == E_APP else c)
 
 
 struct Subst(TrivialRegisterPassable):

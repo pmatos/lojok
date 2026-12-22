@@ -689,9 +689,11 @@ struct Store(Movable):
         return l - 1 if l > 0 else UInt32(0)
 
     @always_inline
-    def finish(self, e: Int) raises:
+    def finish[loading: Bool = True](self, e: Int) raises:
         """Compute the flags, loose bound-variable range and hash of node e
-        from its operands, which must already be finished."""
+        from its operands, which must already be finished. While loading, an
+        application's c counts its uses as a function, up to 2; nodes made
+        while checking leave it alone, because threads share the store."""
         var n = self.nodes[unsafe_offset=e]
         var k = n.info & 0xF
         if k == E_APP or k == E_LAM or k == E_PI:
@@ -704,6 +706,8 @@ struct Store(Movable):
             var lb = xb.info & HI
             if k != E_APP:
                 lb = lb - (1 << _LBR_SHIFT) if lb != 0 else UInt32(0)
+            elif loading and (xa.info & 0xF) == E_APP and xa.c < 2:
+                self.nodes[unsafe_offset=Int(n.a)].c = xa.c + 1
             var info = k | ((xa.info | xb.info) & (F_INHERITED << _FLAG_SHIFT)) | max(la, lb)
             comptime H_APP = mix(0xB0, UInt64(E_APP))
             comptime H_LAM = mix(0xB0, UInt64(E_LAM))
@@ -842,7 +846,7 @@ struct Store(Movable):
         if e >= self.limit:
             raise Error("resource: out of term memory")
         self.nodes[unsafe_offset=e] = Node(kind, a, b, c)
-        self.finish(e)
+        self.finish[loading=False](e)
         var x = self.nodes[unsafe_offset=e]
         var h = self.hash(UInt32(e))
         if 2 * (self.sc_count + 1) > self.sc_mask + 1:
