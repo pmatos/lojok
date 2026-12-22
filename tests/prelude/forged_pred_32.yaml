@@ -1,0 +1,2 @@
+outcome: reject
+# False from Lean's own Nat.sub over a Nat.pred that is the identity

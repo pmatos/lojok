@@ -1,0 +1,2 @@
+outcome: reject
+# False from a ByteArray.getAsNat! that is always 0

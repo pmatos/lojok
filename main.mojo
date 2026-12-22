@@ -6,6 +6,7 @@ from lojok.exit_codes import ACCEPT, REJECT, DECLINE, ERROR
 from lojok.io import MappedFile, max_rss_bytes, monotonic_ns
 from lojok.env import Env
 from lojok.loader import Parser
+from lojok.prelude import print_digests
 from lojok.pload import CHUNK_BYTES, LoadStats, load_parallel
 from lojok.store import Store
 from lojok.threads import Pool, CHECKER_STACK_BYTES
@@ -26,7 +27,7 @@ def _capacity(size: Int, workers: Int) -> Int:
 
 def usage():
     print("usage: lojok [-j N] [--stats] [--dump] [--no-check] [--verify-caches] [--verify-sample N] [--verify-shallow N] [--verify-fresh N]\n"
-          "             [--verify-budget STEPS] FILE.ndjson")
+          "             [--verify-budget STEPS] [--prelude-digests] FILE.ndjson")
 
 
 def main():
@@ -35,6 +36,7 @@ def main():
     var workers = 1
     var stats = False
     var dump = False
+    var digests = False
     var check = True
     var verify = False
     var verify_every = 1
@@ -109,6 +111,8 @@ def main():
             stats = True
         elif arg == "--dump":
             dump = True
+        elif arg == "--prelude-digests":
+            digests = True
         elif arg == "--no-check":
             check = False
         elif arg == "--verify-caches":
@@ -145,7 +149,7 @@ def main():
         var env = Env()
         try:
             load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls)
-            finish(store, env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
+            finish(store, env, ls, t0, stats, dump, digests, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
         except e:
             fallback = String(e)
         try:
@@ -169,7 +173,7 @@ def main():
         exit(REJECT)
     ls.lines = loader.lines
     ls.fast_lines = loader.fast_lines
-    finish(store, loader.env, ls, t0, stats, dump, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
+    finish(store, loader.env, ls, t0, stats, dump, digests, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
 
 
 struct _CheckJob:
@@ -222,7 +226,7 @@ def _run_check(ctx: Int, t: Int):
 
 
 def finish(
-    store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, fallback: String,
+    store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, digests: Bool, fallback: String,
     check: Bool, verify: Bool, trace: Bool, only: String, verify_every: Int, vmode: Int,
     verify_budget: Int, threads: Int,
 ):
@@ -245,6 +249,17 @@ def finish(
         store.hash_all(0, store.count)
         dump_decls(store, env)
         print("declined: checking skipped with --dump")
+        exit(DECLINE)
+    if digests:
+        try:
+            print_digests(
+                Pointer[Store, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=store))),
+                Pointer[Env, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=env))),
+            )
+        except e:
+            print("error:", e)
+            exit(ERROR)
+        print("declined: checking skipped with --prelude-digests")
         exit(DECLINE)
     if not check:
         print("declined: checking skipped with --no-check")
@@ -276,6 +291,7 @@ def finish(
         print("cache_hits", r.cache_hits, "cache_verified", r.cache_verified, "cache_abandoned", r.cache_abandoned,
               "cache_mismatches", r.cache_mismatches,
               "check_ms", (t2 - t1) // 1_000_000)
+        print("prelude", env.prelude.summary())
         print("nat_ops", r.nat_ops, "nat_big_ops", r.nat_big_ops)
         print("peak_scratch_nodes", r.peak_nodes, "in", r.peak_decl)
         print("fast_accepts", r.fast_accepts, "fast_fallbacks", r.fast_fallbacks)

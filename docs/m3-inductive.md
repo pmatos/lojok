@@ -136,6 +136,37 @@ that changes the reference verdict.
 - **String literals**: expansion to `String.ofList` of `Char.ofNat`
   literals, in projections, in conversion and as recursor majors.
 
+### Trusted names
+
+The official kernel gives `Nat`, `String` and `ByteArray` literals and the
+native operations their usual meaning by name. An export that defines one of
+those names differently can then prove `False`, and `leanchecker` accepts it.
+lojok checks the names once per file (`lojok/prelude.mojo`), so here it
+rejects files that the official kernel accepts:
+
+- **Literals** abbreviate terms: a numeral is built from `Nat.zero` and
+  `Nat.succ`, a string is `String.ofList` of a `List` of `Char.ofNat`, a byte
+  array is `ByteArray.mk (Array.mk ...)` of `UInt8.ofNat`. A literal has a type
+  only if the constants in it have the types this needs. Otherwise a
+  declaration that uses one is rejected.
+- **Native operations** (the fourteen on `Nat`, `ByteArray.size` and
+  `ByteArray.getAsNat!`) are used only if the definition and everything it
+  depends on match a Lean release. Each closure is hashed with SHA-256, and
+  `lojok/prelude_table.mojo` lists the accepted digests. Theorems count by
+  their statement only. Any other definition is unfolded like an ordinary
+  one: sound, but slow on large numbers.
+
+A Lean release that changes one of these definitions needs new digests from
+`scripts/prelude_table.py`, or its files lose native arithmetic. `--stats`
+prints a `prelude` line with what the file qualified for.
+
+`tests/prelude` (written by `scripts/gen_prelude_tests.py`) holds a proof of
+`False`, which the official kernel accepts, for each native operation and for
+string literals. It also has other unusual preludes, valid ones included. Two other names are
+trusted without harm: `optParam` and its relatives, dropped from the types of
+constructor fields, because the type of the recursor is then checked in full
+(`optparam_not_id`), and `dontcare`, which only fills unused variables.
+
 ### D3: bignum arithmetic
 
 Single-limb values, addition, subtraction, comparison, the bitwise
