@@ -3011,20 +3011,11 @@ struct FastChecker[V: Bool](Movable):
                 self._check_arg(env, sub, a, self._va(p))
             var c = self._vb(p)
             var x = self.ev(env, sub, a) if self.uses_arg(c) else self.dummy
-            if i == 0 or self._c_typed(c) or self.ek(self._c_body(c)) != E_PI:
-                ft = self.inst_pi(p, x)
-                continue
-            var hit = self.insttab.get(UInt64(p), UInt64(x))
-            if hit != NONE and hit != NOV:
-                ft = hit
-                continue
-            if hit == NOV:
+            if self._c_typed(c):
                 ft = self.inst(c, x)
-                self.insttab.put(UInt64(p), UInt64(x), ft)
                 continue
-            # first visit: follow the codomain's own binders with the
-            # remaining arguments, without building the Pi values between
-            self.insttab.put(UInt64(p), UInt64(x), NOV)
+            # follow the codomain's own binders with the remaining arguments,
+            # without building the Pi values between
             var tsub = self._c_sub(c)
             var tenv = self.push(self._c_env(c), x)
             var tb = self._c_body(c)
@@ -3092,12 +3083,48 @@ struct FastChecker[V: Bool](Movable):
                 raise self.fault("application type mismatch")
             var x = self.enter(dom)
             var c = self._vb(ty)
-            ty = self.inst(c, x if self.uses_arg(c) else self.dummy)
             e = self.eb(e)
             env = self._bind(env, x, e)
+            if self._c_typed(c):
+                ty = self.inst(c, x)
+                continue
+            self._lam_walk(env, sub, e, self._bind(self._c_env(c), x, self._c_body(c)), self._c_sub(c), self._c_body(c))
+            self.depth = d0
+            return
         var at = self.infer(env, sub, e, CHECK)
         if at != ty and not self.def_eq(at, ty):
             raise self.fault("application type mismatch")
+        self.depth = d0
+
+    def _lam_walk(mut self, env0: UInt32, sub: UInt32, e0: UInt32, tenv0: UInt32, tsub: UInt32, t0: UInt32) raises Fault:
+        """e0 must have the type that the node t0 stands for in tenv0. The
+        binders of the two are entered together."""
+        var e = e0
+        var env = env0
+        var t = t0
+        var tenv = tenv0
+        var d0 = self.depth
+        while self.ek(e) == E_LAM and self.ek(t) == E_PI:
+            self.tick()
+            var de = self.ea(e)
+            _ = self.ensure_sort(self.infer(env, sub, de, CHECK))
+            var dom = self.ev(env, sub, de)
+            if de != self.ea(t) or env != tenv or sub != tsub:
+                var dt = self.ev(tenv, tsub, self.ea(t))
+                if dom != dt and not self.def_eq(dom, dt):
+                    raise self.fault("application type mismatch")
+            var x = self.enter(dom)
+            e = self.eb(e)
+            env = self._bind(env, x, e)
+            t = self.eb(t)
+            tenv = self._bind(tenv, x, t)
+        var ty = self.ev(tenv, tsub, t)
+        if self.ek(e) == E_LAM and self.kind(ty) == V_PI:
+            self.check_lam(env, sub, e, ty)
+        else:
+            var at = self.infer(env, sub, e, CHECK)
+            if at != ty and not self.def_eq(at, ty):
+                raise self.fault("application type mismatch")
         self.depth = d0
 
     @always_inline
@@ -4743,11 +4770,4 @@ struct FastChecker[V: Bool](Movable):
             return
         if d.kind == D_THM and not normalizes_to_zero(self.s, srt):
             raise self.fault("theorem type is not Prop")
-        var tv = self.eval(0, 0, d.type)
-        _ = self._root(d.value)
-        if self.ek(d.value) == E_LAM and self.kind(tv) == V_PI:
-            self.check_lam(0, 0, d.value, tv)
-            return
-        var vt = self.infer(0, 0, d.value, CHECK)
-        if not self.def_eq(vt, tv):
-            raise self.fault("declaration type mismatch")
+        self._lam_walk(0, 0, self._root(d.value), 0, 0, d.type)
