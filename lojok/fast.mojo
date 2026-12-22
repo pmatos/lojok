@@ -460,7 +460,8 @@ struct Cache(Movable):
 @fieldwise_init
 struct VRec(TrivialRegisterPassable):
     var k: UInt8
-    var open: Bool
+    var open: UInt8
+    """Whether it contains a local: 0 not known yet, else 1 no, 2 yes."""
     var a: UInt32
     var b: UInt32
     var c: UInt32
@@ -473,11 +474,11 @@ struct VRec(TrivialRegisterPassable):
 
 @fieldwise_init
 struct SpRec(TrivialRegisterPassable):
-    """A spine: its items' offset, length << 1 | open, the high half of its
-    hash, and the first constant application made with it (or NONE)."""
+    """A spine: its items' offset and number, the high half of its hash, and
+    the first constant application made with it (or NONE)."""
 
     var off: UInt32
-    var lo: UInt32
+    var n: UInt32
     var hash: UInt32
     var first: UInt32
 
@@ -505,14 +506,20 @@ struct ZRec(TrivialRegisterPassable):
 
 @fieldwise_init
 struct ERec(TrivialRegisterPassable):
-    """An environment: its last value, the rest, size << 1 | open, and the
-    environment four steps out."""
+    """An environment: its last value, the rest, its size with VRec.open's
+    state in the top two bits, and the environment four steps out."""
 
     var head: UInt32
     var tail: UInt32
     var so: UInt32
     var far: UInt32
 
+
+comptime ENV_SIZE: UInt32 = 0x3FFF_FFFF
+comptime ENV_CLOSED: UInt32 = 0x4000_0000
+comptime ENV_OPEN: UInt32 = 0x8000_0000
+# how deep _vopen_slow follows a value
+comptime OPEN_DEPTH = 10000
 
 comptime WIDE32: UInt32 = 0x8000_0000
 
@@ -924,7 +931,7 @@ struct FastChecker[V: Bool](Movable):
         self.nl_items.clear()
         self.nl_slots = List[UInt32](length=64, fill=NONE)
         self.nl_mask = 63
-        self.dummy = self.mk(V_CONST, self.tc[].n_dontcare, 0, 0, 0, False)
+        self.dummy = self.mk(V_CONST, self.tc[].n_dontcare, 0, 0, 0)
         self.hot.reset()
         self.mptab.reset()
         self.unittab.reset()
@@ -1180,44 +1187,43 @@ struct FastChecker[V: Bool](Movable):
     # values
 
     @always_inline
-    def mk(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool) raises Fault -> UInt32:
+    def mk(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32) raises Fault -> UInt32:
         var k1 = (UInt64(a) << 32) | UInt64(b)
         var k2 = (UInt64(c) << 32) | (UInt64(d) << 4) | UInt64(k)
         var i = self.vtab.find(k1, k2)
         var hit = self.vtab.val(i)
         if hit != NONE:
             return hit
-        return self._mk_new(k, a, b, c, d, open, i)
+        return self._mk_new(k, a, b, c, d, i)
 
     @always_inline
     def mk_capp(mut self, name: UInt32, ll: UInt32, sp: UInt32) raises Fault -> UInt32:
         """The application of a constant to spine sp. The first one made with
         a spine is found through the spine and is not in vtab."""
         if sp == 0:
-            return self.mk(V_CONST, name, ll, 0, 0, False)
+            return self.mk(V_CONST, name, ll, 0, 0)
         ref rec = self.sps.unsafe_get(Int(sp))
-        var open = (rec.lo & 1) != 0
         var v = rec.first
         if v == NONE:
-            v = self._new_val(V_CONST, name, ll, sp, 0, open)
+            v = self._new_val(V_CONST, name, ll, sp, 0)
             rec.first = v
             return v
         if self.vals.unsafe_get(Int(v)).a == name and self.vals.unsafe_get(Int(v)).b == ll:
             return v
-        return self.mk(V_CONST, name, ll, sp, 0, open)
+        return self.mk(V_CONST, name, ll, sp, 0)
 
     @no_inline
-    def _mk_new(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool, i: Int) raises Fault -> UInt32:
-        var v = self._new_val(k, a, b, c, d, open)
+    def _mk_new(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, i: Int) raises Fault -> UInt32:
+        var v = self._new_val(k, a, b, c, d)
         self.vtab.fill(i, (UInt64(a) << 32) | UInt64(b), (UInt64(c) << 32) | (UInt64(d) << 4) | UInt64(k), v)
         return v
 
     @always_inline
-    def _new_val(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool) raises Fault -> UInt32:
+    def _new_val(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32) raises Fault -> UInt32:
         var id = len(self.vals)
         if id >= self.vlimit:
             raise self.fault("value limit")
-        self.vals.append(VRec(k, open, a, b, c, d, NONE, NONE, NONE, NONE))
+        self.vals.append(VRec(k, 0, a, b, c, d, NONE, NONE, NONE, NONE))
         return UInt32(id)
 
     @always_inline
@@ -1237,8 +1243,52 @@ struct FastChecker[V: Bool](Movable):
         return self.vals.unsafe_get(Int(i)).d
 
     @always_inline
-    def _vopen(self, i: UInt32) -> Bool:
-        return self.vals.unsafe_get(Int(i)).open
+    def _vopen(mut self, i: UInt32) raises Fault -> Bool:
+        """Whether v contains a local. Few values are ever asked."""
+        var m = self.vals.unsafe_get(Int(i)).open
+        if m != 0:
+            return m == 2
+        return self._vopen_slow(i, 0)
+
+    def _vopen_slow(mut self, v: UInt32, depth: Int) raises Fault -> Bool:
+        var rec = self.vals.unsafe_get(Int(v))
+        if rec.open != 0:
+            return rec.open == 2
+        if depth > OPEN_DEPTH:
+            raise self.fault("value too deep")
+        var k = rec.k
+        var open = k == V_LOCAL
+        if k == V_PROJ:
+            open = self._vopen_slow(rec.c, depth + 1)
+        elif k == V_PI:
+            open = self._vopen_slow(rec.a, depth + 1)
+        if k == V_PI or k == V_LAM:
+            open = open or self._eopen_slow(self._c_env(rec.b), depth + 1)
+        elif k == V_CONST or k == V_PROJ:
+            var sp = self.sps.unsafe_get(Int(self.spine(v)))
+            var j = Int(sp.off)
+            var end = j + Int(sp.n)
+            while not open and j < end:
+                open = self._vopen_slow(self.sp_items.unsafe_get(j), depth + 1)
+                j += 1
+        self.vals.unsafe_get(Int(v)).open = 2 if open else 1
+        return open
+
+    def _eopen_slow(mut self, env: UInt32, depth: Int) raises Fault -> Bool:
+        # out to the first environment whose state is known, then back
+        var base = self.top
+        var x = env
+        while x != 0 and (self.envs.unsafe_get(Int(x)).so & ~ENV_SIZE) == 0:
+            self.stack.unsafe_set(self._reserve(1), x)
+            x = self.envs.unsafe_get(Int(x)).tail
+        var open = x != 0 and (self.envs.unsafe_get(Int(x)).so & ENV_OPEN) != 0
+        while self.top > base:
+            x = self.stack.unsafe_get(self.top - 1)
+            if not open:
+                open = self._vopen_slow(self.envs.unsafe_get(Int(x)).head, depth + 1)
+            self.envs.unsafe_get(Int(x)).so |= ENV_OPEN if open else ENV_CLOSED
+            self.top -= 1
+        return open
 
     @always_inline
     def _c_env(self, i: UInt32) -> UInt32:
@@ -1269,8 +1319,8 @@ struct FastChecker[V: Bool](Movable):
         return self.lzs.unsafe_get(Int(i)).e
 
     @always_inline
-    def _e_open(self, i: UInt32) -> Bool:
-        return (self.envs.unsafe_get(Int(i)).so & 1) != 0
+    def _e_open(mut self, i: UInt32) raises Fault -> Bool:
+        return self._eopen_slow(i, 0)
 
     @always_inline
     def _l_type(self, i: UInt32) -> UInt32:
@@ -1278,7 +1328,7 @@ struct FastChecker[V: Bool](Movable):
 
     @always_inline
     def _e_size(self, i: UInt32) -> UInt32:
-        return self.envs.unsafe_get(Int(i)).so >> 1
+        return self.envs.unsafe_get(Int(i)).so & ENV_SIZE
 
     @always_inline
     def kind(self, v: UInt32) -> UInt8:
@@ -1302,7 +1352,7 @@ struct FastChecker[V: Bool](Movable):
 
     @always_inline
     def nargs(self, v: UInt32) -> Int:
-        return Int((self.sps.unsafe_get(Int(self.spine(v))).lo >> 1))
+        return Int(self.sps.unsafe_get(Int(self.spine(v))).n)
 
     @always_inline
     def arg(self, v: UInt32, i: Int) -> UInt32:
@@ -1312,19 +1362,16 @@ struct FastChecker[V: Bool](Movable):
     def args_into(self, v: UInt32, mut out: List[UInt32]):
         var sp = Int(self.spine(v))
         var o = Int(self.sps.unsafe_get(sp).off)
-        for i in range(Int((self.sps.unsafe_get(sp).lo >> 1))):
+        for i in range(Int(self.sps.unsafe_get(sp).n)):
             out.append(self.sp_items.unsafe_get(o + i))
 
     def intern_spine(mut self, items: List[UInt32], start: Int, n: Int) raises Fault -> UInt32:
         if n == 0:
             return 0
         var h = UInt64(n) * 0x9E3779B97F4A7C15
-        var open = False
         for i in range(start, start + n):
             var x = items.unsafe_get(i)
             h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9
-            if self.vals.unsafe_get(Int(x)).open:
-                open = True
         if (len(self.sps) + 1) * 2 > self.sp_mask + 1:
             self._grow_spines()
         var slot = Int(h >> self.sp_shift)
@@ -1333,7 +1380,7 @@ struct FastChecker[V: Bool](Movable):
             if w == 0:
                 break
             var id = Int(UInt32(w & 0xFFFF_FFFF))
-            if (w >> 32) == (h >> 32) and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
+            if (w >> 32) == (h >> 32) and Int(self.sps.unsafe_get(id).n) == n:
                 var o = Int(self.sps.unsafe_get(id).off)
                 var same = True
                 for i in range(n):
@@ -1349,7 +1396,7 @@ struct FastChecker[V: Bool](Movable):
         var o2 = len(self.sp_items)
         if o2 + n > MAX_ITEMS:
             raise self.fault("spine item limit")
-        self.sps.append(SpRec(UInt32(o2), (UInt32(n) << 1) | (UInt32(1) if open else UInt32(0)), UInt32(h >> 32), NONE))
+        self.sps.append(SpRec(UInt32(o2), UInt32(n), UInt32(h >> 32), NONE))
         for i in range(n):
             self.sp_items.unsafe_get(o2 + i) = items.unsafe_get(start + i)
         self.sp_items.n = o2 + n
@@ -1361,12 +1408,9 @@ struct FastChecker[V: Bool](Movable):
         if n == 0:
             return 0
         var h = UInt64(n) * 0x9E3779B97F4A7C15
-        var open = False
         for i in range(start, start + n):
             var x = self.stack.unsafe_get(i)
             h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9
-            if self.vals.unsafe_get(Int(x)).open:
-                open = True
         if (len(self.sps) + 1) * 2 > self.sp_mask + 1:
             self._grow_spines()
         var slot = Int(h >> self.sp_shift)
@@ -1375,7 +1419,7 @@ struct FastChecker[V: Bool](Movable):
             if w == 0:
                 break
             var id = Int(UInt32(w & 0xFFFF_FFFF))
-            if (w >> 32) == (h >> 32) and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
+            if (w >> 32) == (h >> 32) and Int(self.sps.unsafe_get(id).n) == n:
                 var o = Int(self.sps.unsafe_get(id).off)
                 var same = True
                 for i in range(n):
@@ -1391,7 +1435,7 @@ struct FastChecker[V: Bool](Movable):
         var o2 = len(self.sp_items)
         if o2 + n > MAX_ITEMS:
             raise self.fault("spine item limit")
-        self.sps.append(SpRec(UInt32(o2), (UInt32(n) << 1) | (UInt32(1) if open else UInt32(0)), UInt32(h >> 32), NONE))
+        self.sps.append(SpRec(UInt32(o2), UInt32(n), UInt32(h >> 32), NONE))
         for i in range(n):
             self.sp_items.unsafe_get(o2 + i) = self.stack.unsafe_get(start + i)
         self.sp_items.n = o2 + n
@@ -1414,13 +1458,12 @@ struct FastChecker[V: Bool](Movable):
         """The neutral v with its spine replaced by sp."""
         var k = self.kind(v)
         var i = Int(v)
-        var so = ((self.sps.unsafe_get(Int(sp)).lo & 1) != 0)
         if k == V_LOCAL:
-            return self.mk(V_LOCAL, self.vals.unsafe_get(i).a, sp, 0, 0, True)
+            return self.mk(V_LOCAL, self.vals.unsafe_get(i).a, sp, 0, 0)
         if k == V_CONST:
             return self.mk_capp(self.vals.unsafe_get(i).a, self.vals.unsafe_get(i).b, sp)
         var st = self.vals.unsafe_get(i).c
-        return self.mk(V_PROJ, self.vals.unsafe_get(i).a, self.vals.unsafe_get(i).b, st, sp, so or self.vals.unsafe_get(Int(st)).open)
+        return self.mk(V_PROJ, self.vals.unsafe_get(i).a, self.vals.unsafe_get(i).b, st, sp)
 
     def head_only(mut self, v: UInt32) raises Fault -> UInt32:
         return self.with_spine(v, 0)
@@ -1450,7 +1493,7 @@ struct FastChecker[V: Bool](Movable):
             return v
         var sp = Int(self.spine(v))
         var o = Int(self.sps.unsafe_get(sp).off)
-        var m = Int(self.sps.unsafe_get(sp).lo >> 1)
+        var m = Int(self.sps.unsafe_get(sp).n)
         var base = self._reserve(m + n)
         for i in range(m):
             self.stack.unsafe_set(base + i, self.sp_items.unsafe_get(o + i))
@@ -1461,37 +1504,35 @@ struct FastChecker[V: Bool](Movable):
         return self.with_spine(v, nsp)
 
     def mk_const(mut self, name: UInt32, ll: UInt32) raises Fault -> UInt32:
-        return self.mk(V_CONST, name, ll, 0, 0, False)
+        return self.mk(V_CONST, name, ll, 0, 0)
 
     def mk_sort(mut self, l: UInt32) raises Fault -> UInt32:
-        return self.mk(V_SORT, l, 0, 0, 0, False)
+        return self.mk(V_SORT, l, 0, 0, 0)
 
     def mk_pi(mut self, dom: UInt32, clo: UInt32) raises Fault -> UInt32:
-        var open = self.vals.unsafe_get(Int(dom)).open or ((self.envs.unsafe_get(Int(self.clos.unsafe_get(Int(clo)).env)).so & 1) != 0)
-        return self._mk_binder(V_PI, dom, clo, open)
+        return self._mk_binder(V_PI, dom, clo)
 
     def mk_lam(mut self, lz: UInt32, clo: UInt32) raises Fault -> UInt32:
-        var open = ((self.envs.unsafe_get(Int(self.clos.unsafe_get(Int(clo)).env)).so & 1) != 0)
-        return self._mk_binder(V_LAM, lz, clo, open)
+        return self._mk_binder(V_LAM, lz, clo)
 
     @always_inline
-    def _mk_binder(mut self, k: UInt8, dom: UInt32, clo: UInt32, open: Bool) raises Fault -> UInt32:
+    def _mk_binder(mut self, k: UInt8, dom: UInt32, clo: UInt32) raises Fault -> UInt32:
         """The first binder made with a closure is found through the closure
         and is not in vtab."""
         ref rec = self.clos.unsafe_get(Int(clo))
         var v = rec.first
         if v == NONE:
-            v = self._new_val(k, dom, clo, 0, 0, open)
+            v = self._new_val(k, dom, clo, 0, 0)
             rec.first = v
             return v
         if self.vals.unsafe_get(Int(v)).k == k and self.vals.unsafe_get(Int(v)).a == dom:
             return v
-        return self.mk(k, dom, clo, 0, 0, open)
+        return self.mk(k, dom, clo, 0, 0)
 
     def local(mut self, ty: UInt32) raises Fault -> UInt32:
         var id = UInt32(len(self.l_type))
         self.l_type.append(ty)
-        return self.mk(V_LOCAL, id, 0, 0, 0, True)
+        return self.mk(V_LOCAL, id, 0, 0, 0)
 
     def enter(mut self, ty: UInt32) raises Fault -> UInt32:
         """The local for a binder of type ty, then one level deeper. It is
@@ -1566,10 +1607,9 @@ struct FastChecker[V: Bool](Movable):
         if id >= MAX_RECS:
             raise self.fault("environment limit")
         var pe = self.envs.unsafe_get(Int(env))
-        var open = (pe.so & 1) | (UInt32(1) if self._vopen(v) else UInt32(0))
         # the empty environment is its own tail
         var far = self.envs.unsafe_get(Int(self.envs.unsafe_get(Int(pe.tail)).tail)).tail
-        self.envs.append(ERec(v, env, ((pe.so >> 1) + 1) << 1 | open, far))
+        self.envs.append(ERec(v, env, (pe.so & ENV_SIZE) + 1, far))
         self.etab.fill(i, (UInt64(v) << 32) | UInt64(env), id)
         return id
 
@@ -1836,7 +1876,7 @@ struct FastChecker[V: Bool](Movable):
                 x = self.ea(x)
             if self.ek(f) == E_CONST:
                 var sp = self.intern_spine_st(base, n)
-                r = self.mk_capp(self.ea(f), self.inst_ll(sub, self.eb(f)) if self.elp(f) else self.eb(f), sp)
+                r = self.mk_capp(self.ea(f), self.inst_ll(sub, self.eb(f)) if (sub != 0 and self.elp(f)) else self.eb(f), sp)
             else:
                 r = self.apply_st(self.eval(en, sub, f), base, n)
             self.top = base
@@ -1856,9 +1896,9 @@ struct FastChecker[V: Bool](Movable):
         elif k == E_NAT:
             r = self.nat_value(lit_limbs(self.s, e))
         elif k == E_STR:
-            r = self.mk(V_STR, e, 0, 0, 0, False)
+            r = self.mk(V_STR, e, 0, 0, 0)
         elif k == E_BYTES:
-            r = self.mk(V_BYTES, self.ea(e), 0, 0, 0, False)
+            r = self.mk(V_BYTES, self.ea(e), 0, 0, 0)
         else:
             raise self.fault("unexpected expression kind")
             return NONE
@@ -1997,7 +2037,7 @@ struct FastChecker[V: Bool](Movable):
                 var j = Int(d.n2) + Int(idx)
                 if j < self.nargs(sv):
                     return self.arg(sv, j)
-        return self.mk(V_PROJ, sname, idx, sv, 0, self._vopen(sv))
+        return self.mk(V_PROJ, sname, idx, sv, 0)
 
     # ------------------------------------------------------------------
     # constants
@@ -2101,7 +2141,7 @@ struct FastChecker[V: Bool](Movable):
             r = self.apply_st(f, base, n)
         else:
             var sp = self.intern_spine_st(base, n)
-            r = self.mk(V_PROJ, g.ind, g.idx, sv, sp, self._vopen(sv) or (self.sps.unsafe_get(Int(sp)).lo & 1) != 0)
+            r = self.mk(V_PROJ, g.ind, g.idx, sv, sp)
         self.top = base
         return r
 
@@ -2267,7 +2307,7 @@ struct FastChecker[V: Bool](Movable):
         if self.kind(v) == V_STR:
             if sname != self.tc[].n_string:
                 return NONE
-            return self.mk(V_BYTES, self.ea(self._va(v)), 0, 0, 0, False)
+            return self.mk(V_BYTES, self.ea(self._va(v)), 0, 0, 0)
         if sname != self.tc[].n_bytes:
             return NONE
         var x = Int(self._va(v))
@@ -2384,9 +2424,9 @@ struct FastChecker[V: Bool](Movable):
         while n > 0 and limbs[n - 1] == 0:
             n -= 1
         if n == 0:
-            return self.mk(V_NAT, 0, 0, 0, 0, False)
+            return self.mk(V_NAT, 0, 0, 0, 0)
         if n == 1 and limbs[0] <= 0xFFFF_FFFF:
-            return self.mk(V_NAT, UInt32(limbs[0]), 0, 0, 0, False)
+            return self.mk(V_NAT, UInt32(limbs[0]), 0, 0, 0)
         var h = UInt64(n)
         for i in range(n):
             h = _mix(h, limbs[i])
@@ -2410,7 +2450,7 @@ struct FastChecker[V: Bool](Movable):
                         same = False
                         break
                 if same:
-                    return self.mk(V_NAT, UInt32(id), 1, 0, 0, False)
+                    return self.mk(V_NAT, UInt32(id), 1, 0, 0)
             slot = (slot + 1) & self.nl_mask
         var id = UInt32(len(self.nl_off))
         self.nl_off.append(UInt32(len(self.nl_items)))
@@ -2419,7 +2459,7 @@ struct FastChecker[V: Bool](Movable):
         for i in range(n):
             self.nl_items.append(limbs[i])
         self.nl_slots[slot] = id
-        return self.mk(V_NAT, id, 1, 0, 0, False)
+        return self.mk(V_NAT, id, 1, 0, 0)
 
     def nat_limbs(self, v: UInt32) -> List[UInt64]:
         var out = List[UInt64]()
@@ -2592,6 +2632,14 @@ struct FastChecker[V: Bool](Movable):
     def nat_lit(mut self, var r: List[UInt64]) raises Fault -> UInt32:
         self._tc_check_nat_size(nat_size_bytes(r))
         return self.nat_value(r)
+
+    @always_inline
+    def _maybe_nat_op(self, v: UInt32) -> Bool:
+        """Whether reduce_nat has to look at v at all."""
+        if self.kind(v) != V_CONST or self._vb(v) != 0:
+            return False
+        var n = self.nargs(v)
+        return n == 1 or n == 2
 
     def reduce_nat(mut self, v: UInt32) raises Fault -> UInt32:
         if self.kind(v) != V_CONST or self._vb(v) != 0:
@@ -2844,9 +2892,9 @@ struct FastChecker[V: Bool](Movable):
         elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
             var head: UInt32
             if k == V_LOCAL:
-                head = v if self._va(t) == xid else self.mk(V_LOCAL, self._va(t), 0, 0, 0, True)
+                head = v if self._va(t) == xid else self.mk(V_LOCAL, self._va(t), 0, 0, 0)
             elif k == V_CONST:
-                head = self.mk(V_CONST, self._va(t), self._vb(t), 0, 0, False)
+                head = self.mk(V_CONST, self._va(t), self._vb(t), 0, 0)
             else:
                 head = self.proj(self._va(t), self._vb(t), self.zeta(xid, v, self._vc(t)))
             var n = self.nargs(t)
@@ -3239,7 +3287,7 @@ struct FastChecker[V: Bool](Movable):
         var r = self.quick(t, s)
         if r != L_UNDEF:
             return r == L_TRUE
-        if (not self._vopen(t) or self.eager) and self.is_named(s, self.tc[].n_bool_true) and self.nargs(s) == 0:
+        if self.is_named(s, self.tc[].n_bool_true) and self.nargs(s) == 0 and (self.eager or not self._vopen(t)):
             var w = self.whnf(t)
             if self.is_named(w, self.tc[].n_bool_true) and self.nargs(w) == 0:
                 return True
@@ -3689,7 +3737,7 @@ struct FastChecker[V: Bool](Movable):
             var r = self.offset(t, s)
             if r != L_UNDEF:
                 return r
-            if (not self._vopen(t) and not self._vopen(s)) or self.eager:
+            if (self._maybe_nat_op(t) or self._maybe_nat_op(s)) and (self.eager or not (self._vopen(t) or self._vopen(s))):
                 var tv = self.reduce_nat(t)
                 if tv != NONE:
                     return L_TRUE if self.def_eq_core(tv, s) else L_FALSE
@@ -4348,12 +4396,12 @@ struct FastChecker[V: Bool](Movable):
                 return (-1, NONE, NONE)
         return (-1, NONE, NONE)
 
-    def template_size(self, v: UInt32) -> Int:
+    def template_size(mut self, v: UInt32) raises Fault -> Int:
         var n = 0
         self._tsize(v, n)
         return n
 
-    def _tsize(self, v: UInt32, mut n: Int):
+    def _tsize(mut self, v: UInt32, mut n: Int) raises Fault:
         if not self._vopen(v) or n > TEMPLATE_NODES:
             return
         n += 1
@@ -4484,9 +4532,9 @@ struct FastChecker[V: Bool](Movable):
             var head: UInt32
             if k == V_LOCAL:
                 var b = self._sb_lookup(self._va(t))
-                head = b if b != NONE else self.mk(V_LOCAL, self._va(t), 0, 0, 0, True)
+                head = b if b != NONE else self.mk(V_LOCAL, self._va(t), 0, 0, 0)
             elif k == V_CONST:
-                head = self.mk(V_CONST, self._va(t), self._vb(t), 0, 0, False)
+                head = self.mk(V_CONST, self._va(t), self._vb(t), 0, 0)
             else:
                 head = self.proj(self._va(t), self._vb(t), self.subst(self._vc(t)))
             var n = self.nargs(t)
