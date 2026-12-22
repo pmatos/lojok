@@ -72,6 +72,8 @@ comptime CHEAP_PROBE_BUDGET = 1024
 comptime PAST = 4
 comptime MAX_SPINE_ID = 1 << 28
 comptime MAX_ITEMS = 1 << 32
+# argument words on the evaluation stack
+comptime MAX_STACK = 1 << 28
 comptime MAX_RECS = 1 << 30
 
 # derived rules: a definition unfolded HOT times in a session gets a rule
@@ -536,7 +538,8 @@ struct FastChecker[V: Bool](Movable):
     var insttab: Cache
 
     var lists: List[List[UInt32]]
-    var stack: List[UInt32]
+    var stack: ZArr[UInt32]
+    var top: Int
     var nl_off: List[UInt32]
     var nl_len: List[UInt32]
     var nl_hash: List[UInt64]
@@ -731,7 +734,8 @@ struct FastChecker[V: Bool](Movable):
         self.rhstab = Cache(16 + xs)
         self.insttab = Cache(20 + xs)
         self.lists = List[List[UInt32]]()
-        self.stack = List[UInt32](capacity=4096)
+        self.stack = ZArr[UInt32](MAX_STACK)
+        self.top = 0
         self.nl_off = List[UInt32]()
         self.nl_len = List[UInt32]()
         self.nl_hash = List[UInt64]()
@@ -905,6 +909,7 @@ struct FastChecker[V: Bool](Movable):
         self.fv_name = d.name
         if self.x_failscope:
             self.failtab.reset()
+        self.top = 0
         self.sb_ids.clear()
         self.sb_vals.clear()
         self.sb_base = 0
@@ -1251,18 +1256,28 @@ struct FastChecker[V: Bool](Movable):
         self.give(l^)
         return self.with_spine(v, sp)
 
+    @always_inline
+    def _reserve(mut self, n: Int) raises -> Int:
+        """Room for n words on the stack; the caller sets top back."""
+        var base = self.top
+        self.top = base + n
+        if self.top > MAX_STACK:
+            self.fail("argument stack limit")
+        return base
+
     def neu_append_st(mut self, v: UInt32, start: Int, n: Int) raises -> UInt32:
         if n == 0:
             return v
-        var base = len(self.stack)
         var sp = Int(self.spine(v))
         var o = Int(self.sps.unsafe_get(sp).off)
-        for i in range(Int((self.sps.unsafe_get(sp).lo >> 1))):
-            self.stack.append(self.sp_items.unsafe_get(o + i))
-        for i in range(start, start + n):
-            self.stack.append(self.stack.unsafe_get(i))
-        var nsp = self.intern_spine_st(base, len(self.stack) - base)
-        self.stack.resize(base, 0)
+        var m = Int(self.sps.unsafe_get(sp).lo >> 1)
+        var base = self._reserve(m + n)
+        for i in range(m):
+            self.stack.unsafe_set(base + i, self.sp_items.unsafe_get(o + i))
+        for i in range(n):
+            self.stack.unsafe_set(base + m + i, self.stack.unsafe_get(start + i))
+        var nsp = self.intern_spine_st(base, m + n)
+        self.top = base
         return self.with_spine(v, nsp)
 
     def mk_const(mut self, name: UInt32, ll: UInt32) raises -> UInt32:
@@ -1591,25 +1606,25 @@ struct FastChecker[V: Bool](Movable):
         elif k == E_CONST:
             r = self.mk_const(self.s[].a(e), self.inst_ll(sub, self.s[].b(e)))
         elif k == E_APP:
-            var base = len(self.stack)
-            var f = e
+            var n = 1
+            var f = self.s[].a(e)
             while self.s[].kind(f) == E_APP:
-                self.stack.append(self.s[].b(f))
+                n += 1
                 f = self.s[].a(f)
-            var n = len(self.stack) - base
-            var vbase = base + n
-            var i = n
-            while i > 0:
+            var base = self._reserve(n)
+            var i = base + n
+            var x = e
+            while i > base:
                 i -= 1
-                var v = self.ev(en, sub, self.stack.unsafe_get(base + i))
-                self.stack.append(v)
+                var v = self.ev(en, sub, self.s[].b(x))
+                self.stack.unsafe_set(i, v)
+                x = self.s[].a(x)
             if self.s[].kind(f) == E_CONST:
-                var sp = self.intern_spine_st(vbase, n)
+                var sp = self.intern_spine_st(base, n)
                 r = self.mk(V_CONST, self.s[].a(f), self.inst_ll(sub, self.s[].b(f)), sp, 0, ((self.sps.unsafe_get(Int(sp)).lo & 1) != 0))
             else:
-                var fv = self.eval(en, sub, f)
-                r = self.apply_st(fv, vbase, n)
-            self.stack.resize(base, 0)
+                r = self.apply_st(self.eval(en, sub, f), base, n)
+            self.top = base
         elif k == E_LAM:
             var te = self.trim(en, e)
             r = self.mk_lam(self.lazy(te, sub, self.s[].a(e)), self.clo(te, sub, self.s[].b(e), False))
@@ -2519,24 +2534,28 @@ struct FastChecker[V: Bool](Movable):
         return self.zeta(self._va(x), self.ev(env, sub, a), t)
 
     def infer_app(mut self, env: UInt32, sub: UInt32, e: UInt32, mode: UInt64) raises -> UInt32:
-        var args = self.take()
-        args.append(self.s[].b(e))
-        var f = self.s[].a(e)
         # a shared partial application is inferred on its own, so its other
         # uses find the result
+        var i = 1
+        var f = self.s[].a(e)
         while self.s[].kind(f) == E_APP and self.s[].c(f) < 2:
-            args.append(self.s[].b(f))
+            i += 1
             f = self.s[].a(f)
-        var i = len(args)
+        # the arguments, last one first
+        var base = self._reserve(i)
+        var g = e
+        for j in range(base, base + i):
+            self.stack.unsafe_set(j, self.s[].b(g))
+            g = self.s[].a(g)
         var ft: UInt32
         if mode == CHECK and self.x_redex and self.s[].kind(f) == E_LAM:
             i -= 1
-            ft = self.infer_redex(env, sub, f, args[i])
+            ft = self.infer_redex(env, sub, f, self.stack.unsafe_get(base + i))
         else:
             ft = self.infer(env, sub, f, mode)
         while i > 0:
             i -= 1
-            var a = args[i]
+            var a = self.stack.unsafe_get(base + i)
             var p = self.ensure_pi(ft)
             if mode == CHECK:
                 self._check_arg(env, sub, a, self._va(p))
@@ -2561,7 +2580,7 @@ struct FastChecker[V: Bool](Movable):
             var tb = self._c_body(c)
             while i > 0 and self.s[].kind(tb) == E_PI:
                 i -= 1
-                a = args[i]
+                a = self.stack.unsafe_get(base + i)
                 if mode == CHECK:
                     self._check_arg(env, sub, a, self.ev(tenv, tsub, self.s[].a(tb)))
                 tb = self.s[].b(tb)
@@ -2572,7 +2591,7 @@ struct FastChecker[V: Bool](Movable):
                         y = self.ev(env, sub, a)
                 tenv = self.push(tenv, y)
             ft = self.ev(tenv, tsub, tb)
-        self.give(args^)
+        self.top = base
         return ft
 
     @always_inline
@@ -3010,7 +3029,7 @@ struct FastChecker[V: Bool](Movable):
             return False
         if self.in_probe:
             return self.args_eq_rel(t, s, i)
-        var sp = len(self.stack)
+        var sp = self.top
         var d0 = self.depth
         var e0 = self.eager
         self._set_probe(True, budget)
@@ -3027,7 +3046,7 @@ struct FastChecker[V: Bool](Movable):
             self.n_probe_out += 1
             if self.trace:
                 print("probe- out")
-            self.stack.resize(sp, 0)
+            self.top = sp
             self.depth = d0
             self.eager = e0
         if self.trace and self.in_probe:
@@ -3402,7 +3421,7 @@ struct FastChecker[V: Bool](Movable):
             return False
         var ip = self.in_probe
         var pl = self._probe_left()
-        var sp = len(self.stack)
+        var sp = self.top
         var d0 = self.depth
         var e0 = self.eager
         self._set_probe(False, 0)
@@ -3412,7 +3431,7 @@ struct FastChecker[V: Bool](Movable):
             ok = self.def_eq(a, b)
         except:
             ok = False
-            self.stack.resize(sp, 0)
+            self.top = sp
         self.fv_depth -= 1
         self._set_probe(ip, pl)
         self.probe_hit = False
@@ -3606,7 +3625,7 @@ struct FastChecker[V: Bool](Movable):
         if f == NONE:
             f = self.eval(0, self.sub(d, ll), d.value)
             self.deltab.put(UInt64(i), UInt64(ll), f)
-        var sp = len(self.stack)
+        var sp = self.top
         var d0 = self.depth
         var e0 = self.eager
         var ip = self.in_probe
@@ -3629,7 +3648,7 @@ struct FastChecker[V: Bool](Movable):
             root = self.explore(f, arity, 0, nodes)
         except:
             root = NONE
-            self.stack.resize(sp, 0)
+            self.top = sp
         self.depth = d0
         self.eager = e0
         self.deriving = False
