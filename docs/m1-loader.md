@@ -33,6 +33,7 @@ in `tests/loader/`, with the oracle's outcome in a `.yaml` beside each.
 | Ids of any size | accepted | same: from the first id above the dense tables' range on, the loader reads every line on the slow path, which gives such ids, by their digits, slots above that range |
 | A number field | Lean keeps a mantissa and a decimal exponent without normalizing, and a field matches only exponent 0 and a mantissa of at least 0: `0e0`, `1.5e1`, `1.0e1` and `-0` are natural numbers, `0.0`, `10e-1`, `0e-1` and `-1` reject | same |
 | A positive exponent above 100,000 anywhere in a line | reject (invalid JSON) | same |
+| Counts and indices of any size (`numParams`, `numFields`, `idx`, …) | compared as natural numbers; v4.36.0 keeps `numParams` of a type modulo 2^32 ([lean4#12746](https://github.com/leanprover/lean4/issues/12746)) | every value of 2^32 - 1 or more is kept as 2^32 - 1, which no computed count reaches. A `numParams` that v4.36.0 truncates therefore rejects, as in v4.38.0-rc1 |
 | `Name.num` components of any size | accepted | same: from 2^63 up they are stored by their digits |
 | Definition height (`regular`) of any size | kept modulo 2^32 (`toUInt32`) | same |
 | Invalid UTF-8 | `getLine` replaces each invalid sequence (the bad byte and the continuation bytes after it) with U+FFFD | same |

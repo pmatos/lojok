@@ -1,0 +1,3 @@
+outcome: reject
+# leanchecker v4.36.0 accepts: it keeps numParams modulo 2^32 (Lean issue 12746,
+# fixed by v4.38.0). See docs/m1-loader.md.
