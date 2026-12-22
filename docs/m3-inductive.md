@@ -169,14 +169,14 @@ constructor fields, because the type of the recursor is then checked in full
 
 ### D3: bignum arithmetic
 
-Single-limb values, addition, subtraction, comparison, the bitwise
-operations and shifts are computed in Mojo. Multiplication of values
-above 2^32, division, modulo, gcd and powers of multi-limb values go to
-libgmp through FFI. GMP calls take their `mpz_t` structs from a buffer
-that outlives every call: Mojo may destroy a value right after its last
-use, which freed the structs before the call ran in a first version.
+All arithmetic is Mojo. `lojok/nat.mojo` has the operations on values of one
+limb, addition, subtraction, comparison, the bitwise operations and shifts.
+`lojok/bignum.mojo` has multiplication, division, modulo, gcd and powers of
+larger ones, and `lojok/transform.mojo` the products of the largest.
 
-Measured with `--stats` (`nat_ops`, `nat_big_ops`):
+M3 used libgmp for `bignum.mojo`'s part, because it cannot move the
+instruction count of a corpus. Measured with `--stats` (`nat_ops`,
+`nat_big_ops`):
 
 | Corpus | Nat operations | With a multi-limb operand |
 |---|---|---|
@@ -185,9 +185,47 @@ Measured with `--stats` (`nat_ops`, `nat_big_ops`):
 | navier-stokes-euler | 250,797 | 12 |
 | mathlib | 1,118,546 | 3,128 |
 
-Multi-limb operations are under 0.5% of all Nat operations, so the choice
-of bignum code cannot move the instruction count. D3 is settled: libgmp
-for multi-limb operations, Mojo for the rest.
+The user asked for pure Mojo on 2026-12-22 unless it cost much speed. Most of
+it is faster. Instructions per operation, result allocation included
+(callgrind, `x86-64-v3`, random operands of n limbs, 2n by n for division):
+
+| Operation | Limbs | libgmp | Mojo | Mojo / libgmp |
+|---|---:|---:|---:|---:|
+| Multiply | 2 | 2,003 | 578 | 0.29 |
+| Multiply | 4 | 2,154 | 702 | 0.33 |
+| Multiply | 16 | 3,872 | 2,595 | 0.67 |
+| Multiply | 64 | 20,372 | 27,174 | 1.33 |
+| Multiply | 128 | 59,293 | 56,433 | 0.95 |
+| Multiply | 256 | 169,972 | 117,629 | 0.69 |
+| Multiply | 1,024 | 1,124,350 | 558,703 | 0.50 |
+| Multiply | 4,096 | 7,544,656 | 2,459,682 | 0.33 |
+| Divide | 2 | 2,365 | 1,404 | 0.59 |
+| Divide | 4 | 2,771 | 1,708 | 0.62 |
+| Divide | 16 | 4,787 | 3,889 | 0.81 |
+| Divide | 64 | 22,395 | 31,140 | 1.39 |
+| Divide | 128 | 68,813 | 119,407 | 1.74 |
+| Divide | 256 | 243,018 | 363,273 | 1.49 |
+| Divide | 1,024 | 2,119,790 | 2,540,717 | 1.20 |
+| Gcd | 2 | 3,928 | 7,142 | 1.82 |
+| Gcd | 4 | 9,108 | 12,551 | 1.38 |
+| Gcd | 16 | 36,590 | 46,749 | 1.28 |
+| Gcd | 64 | 190,057 | 240,913 | 1.27 |
+| Gcd | 256 | 1,421,488 | 1,830,295 | 1.29 |
+| Gcd | 1,024 | 13,598,169 | 21,945,690 | 1.61 |
+
+- Below about 16 limbs, preparing GMP's `mpz_t` structs cost more than the
+  arithmetic.
+- From 88 limbs, products use number-theoretic transforms in vectors of
+  `Float64`. The three primes are below 2^49.5, so rounding errors are exact
+  numbers too, and every step is exact. The bounds are in the comments of
+  `transform.mojo`.
+- Division and gcd of many limbs stay behind GMP. Gcd takes quadratic time
+  here, and less in GMP, so the gap grows with the size.
+
+A wrong digit could make lojok accept a wrong proof. `scripts/test_nat.py`
+checks 15,905 results against Python's integers, with operands chosen to
+reach the rare carries and quotient corrections; pre-commit and CI run it.
+During development, 20 million random cases also agreed with GMP.
 
 ## Verification
 

@@ -29,7 +29,7 @@ sed -E -e 's/ nocreateundeforpoison//g' \
   -e 's/(call void @llvm\.lifetime\.(start|end)\.p0)\(ptr/\1(i64 -1, ptr/g' \
   "$work/raw.ll" > "$work/lojok.ll"
 
-link=(-L"$lib" -lKGENCompilerRTShared -lAsyncRTMojoBindings -lm -lgmp -Wl,-rpath,"$lib")
+link=(-L"$lib" -lKGENCompilerRTShared -lAsyncRTMojoBindings -lm -Wl,-rpath,"$lib")
 if stdcxx="$(cc -print-file-name=libstdc++.so.6 2>/dev/null)" && [[ "$stdcxx" == /nix/store/* ]]; then
   link+=(-Wl,--disable-new-dtags -Wl,-rpath,"$(dirname "$stdcxx")")
 fi

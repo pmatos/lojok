@@ -75,12 +75,25 @@ with `base` subtracted, say the same:
 
 The profiles suggest two different causes:
 
-- On tau, 73% of lojok's instructions are inside libgmp, and 32% on bell.
-  Both kernels use GMP for this work, so a faster evaluator changes little.
+- On tau, 73% of lojok's instructions were inside libgmp, and 32% on bell.
+  Both kernels used GMP for this work, so a faster evaluator changed little.
 - divisorsum uses no GMP. Freeing memory takes 13% of its instructions,
   `memset` 11%, and one library function that callgrind could not name 18%.
   lojok's own evaluator functions are each under 5%. Allocation in the
   small-number path is the first thing to look at.
+
+lojok has had its own arithmetic instead of GMP since then (see "D3" in
+[m3-inductive.md](m3-inductive.md)). Both computations multiply numbers of
+many limbs, which it does with fewer instructions. Profile-guided
+`x86-64-v3` builds before and after that change, this time with `base`
+included:
+
+| Case | With GMP | Mojo only |
+|---|---:|---:|
+| tau T2-0 | 3.44 G | 1.59 G |
+| bell B2-0 | 3.11 G | 2.70 G |
+| divisorsum D2-0 | 1.18 G | 1.18 G |
+| keccak256 H1-0 | 0.32 G | 0.32 G |
 
 ## Lean 4.37.0 against 4.36.0
 
