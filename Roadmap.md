@@ -224,7 +224,7 @@ This milestone builds engine-agnostic infrastructure. The NbE engine in M7 plugs
 ### M8: Arena submission
 
 - [x] An entry that builds in the arena's environment: [arena/checker.yaml](arena/checker.yaml). The arena already lists `mojo` as a language.
-- [ ] The arena PR that adds it as `checkers/lojok.yaml`. The user opens it by hand (decided 2026-12-22).
+- [ ] The arena PR that adds it as `checkers/lojok.yaml`. The user opens it by hand (decided 2026-12-22). It waits until lojok has a perfect arena score and would lead the performance ranking (decided 2026-12-22).
 
 ## GPU research track
 
