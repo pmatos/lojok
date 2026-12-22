@@ -123,6 +123,12 @@ def _hi(a: UInt64, b: UInt64) -> UInt64:
     return (a ^ (b * 0x9E3779B97F4A7C15)) * 0xBF58476D1CE4E5B9
 
 
+@always_inline
+def _pair(p: Pointer[UInt32, MutUntrackedOrigin], i: Int) -> UInt64:
+    """Words i and i + 1 of p."""
+    return p.unsafe_offset(i).unsafe_bitcast[UInt64]()[]
+
+
 def _zmap(bytes: Int) -> Int:
     """Zeroed, lazily faulted memory: no user-space fill."""
     try:
@@ -788,7 +794,7 @@ struct FastChecker[V: Bool](Movable):
         self.rhstab = Cache(16 + xs)
         self.insttab = Cache(20 + xs)
         self.lists = List[List[UInt32]]()
-        self.stack = ZArr[UInt32](MAX_STACK)
+        self.stack = ZArr[UInt32](MAX_STACK + 1)
         self.top = 0
         self.nl_off = List[UInt32]()
         self.nl_len = List[UInt32]()
@@ -1366,51 +1372,27 @@ struct FastChecker[V: Bool](Movable):
             out.append(self.sp_items.unsafe_get(o + i))
 
     def intern_spine(mut self, items: List[UInt32], start: Int, n: Int) raises Fault -> UInt32:
-        if n == 0:
-            return 0
-        var h = UInt64(n) * 0x9E3779B97F4A7C15
-        for i in range(start, start + n):
-            var x = items.unsafe_get(i)
-            h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9
-        if (len(self.sps) + 1) * 2 > self.sp_mask + 1:
-            self._grow_spines()
-        var slot = Int(h >> self.sp_shift)
-        while True:
-            var w = self.sp_slots.unsafe_get(slot)
-            if w == 0:
-                break
-            var id = Int(UInt32(w & 0xFFFF_FFFF))
-            if (w >> 32) == (h >> 32) and Int(self.sps.unsafe_get(id).n) == n:
-                var o = Int(self.sps.unsafe_get(id).off)
-                var same = True
-                for i in range(n):
-                    if self.sp_items.unsafe_get(o + i) != items.unsafe_get(start + i):
-                        same = False
-                        break
-                if same:
-                    return UInt32(id)
-            slot = (slot + 1) & self.sp_mask
-        var id = len(self.sps)
-        if id >= MAX_SPINE_ID:
-            raise self.fault("spine limit")
-        var o2 = len(self.sp_items)
-        if o2 + n > MAX_ITEMS:
-            raise self.fault("spine item limit")
-        self.sps.append(SpRec(UInt32(o2), UInt32(n), UInt32(h >> 32), NONE))
+        var base = self._reserve(n)
         for i in range(n):
-            self.sp_items.unsafe_get(o2 + i) = items.unsafe_get(start + i)
-        self.sp_items.n = o2 + n
-        self.sp_slots.unsafe_set(slot, (h >> 32 << 32) | UInt64(id))
-        return UInt32(id)
+            self.stack.unsafe_set(base + i, items.unsafe_get(start + i))
+        var sp = self.intern_spine_st(base, n)
+        self.top = base
+        return sp
 
     def intern_spine_st(mut self, start: Int, n: Int) raises Fault -> UInt32:
-        """intern_spine on self.stack[start:start + n]."""
+        """The spine with the items self.stack[start:start + n]. They are
+        hashed, compared and copied two at a time; an odd last one is
+        copied with the word after it, which nothing reads."""
         if n == 0:
             return 0
+        var args = self.stack.p.unsafe_offset(start)
         var h = UInt64(n) * 0x9E3779B97F4A7C15
-        for i in range(start, start + n):
-            var x = self.stack.unsafe_get(i)
-            h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9
+        var i = 0
+        while i + 1 < n:
+            h = (h ^ _pair(args, i)) * 0xBF58476D1CE4E5B9
+            i += 2
+        if i < n:
+            h = (h ^ UInt64(args[unsafe_offset=i])) * 0xBF58476D1CE4E5B9
         if (len(self.sps) + 1) * 2 > self.sp_mask + 1:
             self._grow_spines()
         var slot = Int(h >> self.sp_shift)
@@ -1420,25 +1402,26 @@ struct FastChecker[V: Bool](Movable):
                 break
             var id = Int(UInt32(w & 0xFFFF_FFFF))
             if (w >> 32) == (h >> 32) and Int(self.sps.unsafe_get(id).n) == n:
-                var o = Int(self.sps.unsafe_get(id).off)
-                var same = True
-                for i in range(n):
-                    if self.sp_items.unsafe_get(o + i) != self.stack.unsafe_get(start + i):
-                        same = False
-                        break
-                if same:
+                var old = self.sp_items.p.unsafe_offset(Int(self.sps.unsafe_get(id).off))
+                i = 0
+                while i + 1 < n and _pair(old, i) == _pair(args, i):
+                    i += 2
+                if i == n or (i + 1 == n and old[unsafe_offset=i] == args[unsafe_offset=i]):
                     return UInt32(id)
             slot = (slot + 1) & self.sp_mask
         var id = len(self.sps)
         if id >= MAX_SPINE_ID:
             raise self.fault("spine limit")
-        var o2 = len(self.sp_items)
-        if o2 + n > MAX_ITEMS:
+        var o = len(self.sp_items)
+        if o + n >= MAX_ITEMS:
             raise self.fault("spine item limit")
-        self.sps.append(SpRec(UInt32(o2), UInt32(n), UInt32(h >> 32), NONE))
-        for i in range(n):
-            self.sp_items.unsafe_get(o2 + i) = self.stack.unsafe_get(start + i)
-        self.sp_items.n = o2 + n
+        self.sps.append(SpRec(UInt32(o), UInt32(n), UInt32(h >> 32), NONE))
+        var to = self.sp_items.p.unsafe_offset(o)
+        i = 0
+        while i < n:
+            to.unsafe_offset(i).unsafe_bitcast[UInt64]()[] = _pair(args, i)
+            i += 2
+        self.sp_items.n = o + n
         self.sp_slots.unsafe_set(slot, (h >> 32 << 32) | UInt64(id))
         return UInt32(id)
 
