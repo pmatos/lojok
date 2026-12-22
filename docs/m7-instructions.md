@@ -63,6 +63,70 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Status on 2026-12-22
+
+A profiling round on init, std and a slice of mathlib. The counts are
+callgrind's on `--target-cpu x86-64-v3` builds, optimised with the
+committed profile through nixpkgs' LLVM 23 as in the arena build, at
+`-j 1`. The cloud machine has no hardware counters, so they are not
+comparable with the `perf stat` figures below: compare the two columns.
+
+| Corpus (Lean 4.36.0) | Before (6980e82) | After | Change |
+|---|---:|---:|---:|
+| init | 18.37 G | 15.17 G | −17.4% |
+| std | 31.79 G | 26.22 G | −17.5% |
+| `Ext.mk₀_comp_mk₀` and its dependencies | 4.33 G | 3.58 G | −17.2% |
+
+The changes, in order. Each figure is the total after the change, with a
+profile trained on the measured inputs, so it differs a little from the
+table above. "i3" is the first 2.6 M lines of init and "m1" the mathlib
+slice.
+
+| Change | i3 | m1 |
+|---|---:|---:|
+| Before | 7.777 G | 4.300 G |
+| Pi telescopes, lambda arguments, shared partial applications | 6.983 G | 3.923 G |
+| Per-name table (on its own) | 6.858 G | 3.875 G |
+| Packed records (on its own) | 6.883 G | 3.858 G |
+| Both, and inductive blocks without dictionaries | 6.734 G | 3.719 G |
+| Arguments evaluated into place (without the block change) | 6.583 G | 3.703 G |
+
+- **Pi telescopes.** 93% of the Pi values built on init were new:
+  mostly the types between the arguments of one application. The
+  first time a Pi meets an argument, `infer_app` now follows the
+  codomain's own binders with the remaining arguments and evaluates only
+  the final type. The second time it builds and caches the type.
+- **Lambda arguments.** A lambda passed where a Pi is expected is checked
+  under its binder against the codomain, so its own type is never built.
+- **Shared partial applications.** The loader counts, up to two, how
+  often an application is itself applied. `infer_app` infers a shared
+  prefix on its own, so later uses find it in the cache.
+- **Per-name table.** A constant's declaration, and whether it can
+  unfold or reduce, come from an array indexed by name. Constructors,
+  inductive types and axioms leave `whnf_core` at once.
+- **Packed records.** Spines, closures, thunks and environments are
+  records at fixed reserved addresses, with a pointer four steps out in
+  each environment. Appending checks no capacity and moves nothing.
+- **Inductive blocks.** The block checks keep their memos in `Memo`
+  instead of `Dict`, and skip terms that mention no type of the block.
+- **Arguments in place.** Evaluation reserves room for a spine and
+  writes each argument straight into its slot.
+
+After this round the profile is flat again. On i3, loading is 14%,
+`_eval_miss` 31% and `_infer_miss` 17%, with no line above 3%.
+
+Tried and rejected: looking open applications up only in `evp`
+(m1 1.5% worse), and a separate function for far environment lookups.
+
+Verification before the merge with the Lean 4.38 port, on exports from
+Lean 4.36: all 496 tests in format 3.1 give the expected verdict, with
+`LOJOK_ENGINE=both` agreeing and `--verify-caches` clean on the 450
+outside `perf/`, except that the two `corner-cases/*-no-whnf` files ran
+past its 60 s limit. About 3,600 randomly corrupted exports get the same
+exit code from the old and new checkers. Mathlib is accepted with no
+fallbacks, at 9.7 GB peak RSS. The numbers and the verification for 4.38
+are in [Lean 4.38 exports](#lean-438-exports-2026-12-22).
+
 ### Status on 2026-12-02
 
 A profiling round (callgrind on mathlib, `--target-cpu x86-64-v3` build
@@ -488,6 +552,15 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   cannot change the unfolding. A proof argument whose proposition depends
   only on compared or skipped arguments has a type that is equal on both
   sides, so the two proofs are equal by proof irrelevance.
+- **Lambdas against an expected type.** `fun x : A => b` has type
+  `(x : B) → C` when `A` and `B` are equal and `b` has type `C` under
+  the binder. The check compares exactly those, and still infers `A`'s
+  sort. A success is remembered for that lambda, environment and type,
+  and the verify modes repeat the check.
+- **Telescopes in inference.** The type of `f a b` is the codomain of
+  `f`'s type with both arguments bound. Binding them together or one at
+  a time evaluates the same body under the same environment. In checking
+  mode every argument is still compared with its domain.
 - **Redexes in inference.** `(fun x => b) a` is checked once under a local
   and the value of `a` is substituted into the type of `b`. That is the
   type the reference computes by instantiating the body.
@@ -608,10 +681,27 @@ its snapshot of 2026-12-21, so the comparison is only indicative.
 
 | Test | lojok (callgrind) | hyperlean | lean-jl | aitp | slean | nano-lean |
 |---|---:|---:|---:|---:|---:|---:|
-| init | 20.8 G | 11.7 G | 15.2 G | 19.5 G | 21.1 G | 22.0 G |
-| std | 33.3 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
-| mathlib | 378.1 G | 262.0 G | 250.0 G | 281.8 G | 325.8 G | 332.5 G |
+| init | 17.5 G | 11.7 G | 15.2 G | 19.5 G | 21.1 G | 22.0 G |
+| std | 31.2 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
+| mathlib | 322.3 G | 262.0 G | 250.0 G | 281.8 G | 325.8 G | 332.5 G |
 
-Cache verification with `--verify-shallow 1` and `--verify-fresh 1` found no
-mismatch on init (26 M hits), std (38 M) and mathlib (406 M). On mathlib the
-fresh run had a budget of 10,000 steps, and no recomputation was abandoned.
+The lojok column is the code after the profiling round of the same day.
+Before it, two builds of the port gave 20.8 and 21.0 G on init, and 36.4
+and 36.8 G on std. One gave 378.1 G on mathlib. So the round saved about
+16% on init and 15% on std and mathlib. std is the arena's file
+(699,427,631 bytes), exported from `tests/std_module.lean`. A plain
+`leanexport Std` gives a smaller one (655,560,418 bytes), which took
+33.6 G before the round and 28.4 G after it.
+
+The init and mathlib counts are from before the prelude checks were merged.
+With them and a retrained profile, init takes 17.56 G instead of 17.54 G.
+
+Verification of the merged code: all 559 fixtures, and the arena's
+bad-prelude, bugs, other, renovation, tutorial and `perf/` tests, give the
+expected verdict.
+`LOJOK_ENGINE=both` agrees outside `perf/`, `--verify-caches` finds no
+mismatch, and `compare_jobs.py` finds none on the fixtures. 3,000 randomly
+corrupted exports get the same exit code as from the port. On init
+(29 M hits), std (43 M) and mathlib (505 M), `--verify-shallow 1` and
+`--verify-fresh 1` found no mismatch.
+The fresh run on mathlib had a budget of 10,000 steps and abandoned none.
