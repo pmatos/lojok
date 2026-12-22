@@ -1658,7 +1658,7 @@ struct FastChecker[V: Bool](Movable):
         if self._c_typed(c):
             return self.inst(c, a)
         var hit = self.insttab.get(UInt64(p), UInt64(a))
-        if hit != NONE:
+        if hit != NONE and hit != NOV:
             return hit
         var r = self.inst(c, a)
         self.insttab.put(UInt64(p), UInt64(a), r)
@@ -2465,22 +2465,58 @@ struct FastChecker[V: Bool](Movable):
             var a = args[i]
             var p = self.ensure_pi(ft)
             if mode == CHECK:
-                var at = self.infer(env, sub, a, CHECK)
-                var ok: Bool
-                if self.is_eager_reduce(a):
-                    var saved = self.eager
-                    self.eager = True
-                    ok = self.def_eq(at, self._va(p))
-                    self.eager = saved
-                else:
-                    ok = self.def_eq(at, self._va(p))
-                if not ok:
-                    self.fail("application type mismatch")
+                self._check_arg(env, sub, a, self._va(p))
             var c = self._vb(p)
             var x = self.ev(env, sub, a) if self.uses_arg(c) else self.dummy
-            ft = self.inst_pi(p, x)
+            if i == 0 or self._c_typed(c) or self.s[].kind(self._c_body(c)) != E_PI:
+                ft = self.inst_pi(p, x)
+                continue
+            var hit = self.insttab.get(UInt64(p), UInt64(x))
+            if hit != NONE and hit != NOV:
+                ft = hit
+                continue
+            if hit == NOV:
+                ft = self.inst(c, x)
+                self.insttab.put(UInt64(p), UInt64(x), ft)
+                continue
+            # first visit: follow the codomain's own binders with the
+            # remaining arguments, without building the Pi values between
+            self.insttab.put(UInt64(p), UInt64(x), NOV)
+            var tsub = self._c_sub(c)
+            var tenv = self.push(self._c_env(c), x)
+            var tb = self._c_body(c)
+            while i > 0 and self.s[].kind(tb) == E_PI:
+                i -= 1
+                a = args[i]
+                if mode == CHECK:
+                    self._check_arg(env, sub, a, self.ev(tenv, tsub, self.s[].a(tb)))
+                tb = self.s[].b(tb)
+                var y = self.dummy
+                if self.s[].lbr(tb) > 0:
+                    var m = self.sup(tb)
+                    if (m & 1) != 0 or (m >> 63) != 0:
+                        y = self.ev(env, sub, a)
+                tenv = self.push(tenv, y)
+            ft = self.ev(tenv, tsub, tb)
         self.give(args^)
         return ft
+
+    @always_inline
+    def _check_arg(mut self, env: UInt32, sub: UInt32, a: UInt32, dom: UInt32) raises:
+        """The argument a must have type dom."""
+        var at = self.infer(env, sub, a, CHECK)
+        if at == dom:
+            return
+        var ok: Bool
+        if self.is_eager_reduce(a):
+            var saved = self.eager
+            self.eager = True
+            ok = self.def_eq(at, dom)
+            self.eager = saved
+        else:
+            ok = self.def_eq(at, dom)
+        if not ok:
+            self.fail("application type mismatch")
 
     def is_eager_reduce(self, e: UInt32) -> Bool:
         return self.tc[].is_eager_reduce(e)
