@@ -71,6 +71,8 @@ comptime PROBE_BUDGET = 16384
 comptime CHEAP_PROBE_BUDGET = 1024
 comptime PAST = 4
 comptime MAX_SPINE_ID = 1 << 28
+comptime MAX_ITEMS = 1 << 32
+comptime MAX_RECS = 1 << 30
 
 # derived rules: a definition unfolded HOT times in a session gets a rule
 comptime HOT: UInt32 = 32
@@ -145,6 +147,41 @@ struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
     @always_inline
     def unsafe_set(self, i: Int, v: Self.T):
         self.p[unsafe_offset=i] = v
+
+
+struct Recs[T: TrivialRegisterPassable](Movable, Sized):
+    """A growing array of records at a fixed address: the address range for
+    `cap` records is reserved up front and faulted in as records are added,
+    so appending neither checks a capacity nor moves anything. The caller
+    keeps len() below cap."""
+
+    var p: Pointer[Self.T, MutUntrackedOrigin]
+    var n: Int
+    var cap: Int
+
+    def __init__(out self, cap: Int):
+        self.cap = cap
+        self.n = 0
+        self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(cap * size_of[Self.T]()))
+
+    def __deinit__(deinit self):
+        release(Int(self.p), self.cap * size_of[Self.T]())
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self.n
+
+    @always_inline
+    def unsafe_get(self, i: Int) -> ref[MutUntrackedOrigin] Self.T:
+        return self.p[unsafe_offset=i]
+
+    @always_inline
+    def append(mut self, v: Self.T):
+        self.p[unsafe_offset=self.n] = v
+        self.n += 1
+
+    def clear(mut self):
+        self.n = 0
 
 
 @fieldwise_init
@@ -408,6 +445,45 @@ struct VRec(TrivialRegisterPassable):
     var ty: UInt32
 
 
+@fieldwise_init
+struct SpRec(TrivialRegisterPassable):
+    """A spine: its items' offset, length << 1 | open, and hash."""
+
+    var off: UInt32
+    var lo: UInt32
+    var hash: UInt64
+
+
+@fieldwise_init
+struct CRec(TrivialRegisterPassable):
+    """A closure: body, environment, substitution << 1 | typed."""
+
+    var body: UInt32
+    var env: UInt32
+    var st: UInt32
+
+
+@fieldwise_init
+struct ZRec(TrivialRegisterPassable):
+    """A suspended evaluation and its value once forced."""
+
+    var env: UInt32
+    var sub: UInt32
+    var e: UInt32
+    var val: UInt32
+
+
+@fieldwise_init
+struct ERec(TrivialRegisterPassable):
+    """An environment: its last value, the rest, size << 1 | open, and the
+    environment four steps out."""
+
+    var head: UInt32
+    var tail: UInt32
+    var so: UInt32
+    var far: UInt32
+
+
 comptime WIDE32: UInt32 = 0x8000_0000
 
 
@@ -418,15 +494,12 @@ struct FastChecker[V: Bool](Movable):
     var s: SPtr
 
     # values
-    var vals: List[VRec]
+    var vals: Recs[VRec]
     var vtab: Tab
 
     # spines: id 0 is empty
-    var sp_off: List[UInt32]
-    var sp_len: List[UInt32]
-    var sp_hash: List[UInt64]
-    var sp_open: List[Bool]
-    var sp_items: List[UInt32]
+    var sps: Recs[SpRec]
+    var sp_items: Recs[UInt32]
     var sp_slots: List[UInt32]
     var sp_gens: List[UInt32]
     var sp_gen: UInt32
@@ -434,23 +507,13 @@ struct FastChecker[V: Bool](Movable):
     var sp_shift: UInt64
 
     # closures and lazies
-    var c_body: List[UInt32]
-    var c_env: List[UInt32]
-    var c_sub: List[UInt32]
-    var c_typed: List[Bool]
+    var clos: Recs[CRec]
     var ctab: Tab
-    var z_env: List[UInt32]
-    var z_sub: List[UInt32]
-    var z_e: List[UInt32]
-    var z_val: List[UInt32]
+    var lzs: Recs[ZRec]
     var ztab: Tab
 
     # environments: id 0 is empty
-    var e_head: List[UInt32]
-    var e_tail: List[UInt32]
-    var e_size: List[UInt32]
-    var e_open: List[Bool]
-    var e_jump: List[UInt32]
+    var envs: Recs[ERec]
     var etab: Tab1
 
     # level substitutions: id 0 is the identity
@@ -637,33 +700,20 @@ struct FastChecker[V: Bool](Movable):
         self.n_fire_misses = 0
         self.n_rule_checks = 0
         self.s = tc[].s
-        self.vals = List[VRec]()
+        self.vals = Recs[VRec](MAX_VALUES)
         self.vtab = Tab(tl)
-        self.sp_off = List[UInt32]()
-        self.sp_len = List[UInt32]()
-        self.sp_hash = List[UInt64]()
-        self.sp_open = List[Bool]()
-        self.sp_items = List[UInt32]()
+        self.sps = Recs[SpRec](MAX_SPINE_ID)
+        self.sp_items = Recs[UInt32](MAX_ITEMS)
         self.sp_slots = List[UInt32](length=1 << (tl - 2), fill=0)
         self.sp_gens = List[UInt32](length=1 << (tl - 2), fill=0)
         self.sp_gen = 1
         self.sp_mask = (1 << (tl - 2)) - 1
         self.sp_shift = UInt64(64 - (tl - 2))
-        self.c_body = List[UInt32]()
-        self.c_env = List[UInt32]()
-        self.c_sub = List[UInt32]()
-        self.c_typed = List[Bool]()
+        self.clos = Recs[CRec](MAX_RECS)
         self.ctab = Tab(tl - 1)
-        self.z_env = List[UInt32]()
-        self.z_sub = List[UInt32]()
-        self.z_e = List[UInt32]()
-        self.z_val = List[UInt32]()
+        self.lzs = Recs[ZRec](MAX_RECS)
         self.ztab = Tab(tl - 3)
-        self.e_head = List[UInt32]()
-        self.e_tail = List[UInt32]()
-        self.e_size = List[UInt32]()
-        self.e_open = List[Bool]()
-        self.e_jump = List[UInt32]()
+        self.envs = Recs[ERec](MAX_RECS)
         self.etab = Tab1(tl)
         self.u_poff = List[UInt32]()
         self.u_n = List[UInt32]()
@@ -769,41 +819,21 @@ struct FastChecker[V: Bool](Movable):
         """Drop every value and cache: a new session."""
         self.vals.clear()
         self.vtab.reset()
-        self.sp_off.clear()
-        self.sp_len.clear()
-        self.sp_hash.clear()
-        self.sp_open.clear()
+        self.sps.clear()
         self.sp_items.clear()
         self.sp_gen += 1
         if self.sp_gen == 0:
             for i in range(len(self.sp_gens)):
                 self.sp_gens[i] = 0
             self.sp_gen = 1
-        self.sp_off.append(0)
-        self.sp_len.append(0)
-        self.sp_hash.append(0)
-        self.sp_open.append(False)
-        self.c_body.clear()
-        self.c_env.clear()
-        self.c_sub.clear()
-        self.c_typed.clear()
+        self.sps.append(SpRec(0, 0, 0))
+        self.clos.clear()
         self.ctab.reset()
-        self.z_env.clear()
-        self.z_sub.clear()
-        self.z_e.clear()
-        self.z_val.clear()
+        self.lzs.clear()
         self.ztab.reset()
-        self.e_head.clear()
-        self.e_tail.clear()
-        self.e_size.clear()
-        self.e_open.clear()
-        self.e_jump.clear()
+        self.envs.clear()
         self.etab.reset()
-        self.e_head.append(NONE)
-        self.e_tail.append(0)
-        self.e_size.append(0)
-        self.e_open.append(False)
-        self.e_jump.append(0)
+        self.envs.append(ERec(NONE, 0, 0, 0))
         self.u_poff.clear()
         self.u_n.clear()
         self.u_ll.clear()
@@ -927,9 +957,9 @@ struct FastChecker[V: Bool](Movable):
         if len(self.lists) < 64:
             self.lists.append(l^)
 
-    @always_inline
-    def fail(self, why: String) raises:
-        raise Error("fast: " + why)
+    @no_inline
+    def fail(self, why: StaticString) raises:
+        raise Error("fast: " + String(why))
 
     @always_inline
     def tick(mut self) raises:
@@ -1030,35 +1060,35 @@ struct FastChecker[V: Bool](Movable):
 
     @always_inline
     def _c_env(self, i: UInt32) -> UInt32:
-        return self.c_env.unsafe_get(Int(i))
+        return self.clos.unsafe_get(Int(i)).env
 
     @always_inline
     def _c_sub(self, i: UInt32) -> UInt32:
-        return self.c_sub.unsafe_get(Int(i))
+        return self.clos.unsafe_get(Int(i)).st >> 1
 
     @always_inline
     def _c_body(self, i: UInt32) -> UInt32:
-        return self.c_body.unsafe_get(Int(i))
+        return self.clos.unsafe_get(Int(i)).body
 
     @always_inline
     def _c_typed(self, i: UInt32) -> Bool:
-        return self.c_typed.unsafe_get(Int(i))
+        return (self.clos.unsafe_get(Int(i)).st & 1) != 0
 
     @always_inline
     def _z_env(self, i: UInt32) -> UInt32:
-        return self.z_env.unsafe_get(Int(i))
+        return self.lzs.unsafe_get(Int(i)).env
 
     @always_inline
     def _z_sub(self, i: UInt32) -> UInt32:
-        return self.z_sub.unsafe_get(Int(i))
+        return self.lzs.unsafe_get(Int(i)).sub
 
     @always_inline
     def _z_e(self, i: UInt32) -> UInt32:
-        return self.z_e.unsafe_get(Int(i))
+        return self.lzs.unsafe_get(Int(i)).e
 
     @always_inline
     def _e_open(self, i: UInt32) -> Bool:
-        return self.e_open.unsafe_get(Int(i))
+        return (self.envs.unsafe_get(Int(i)).so & 1) != 0
 
     @always_inline
     def _l_type(self, i: UInt32) -> UInt32:
@@ -1066,7 +1096,7 @@ struct FastChecker[V: Bool](Movable):
 
     @always_inline
     def _e_size(self, i: UInt32) -> UInt32:
-        return self.e_size.unsafe_get(Int(i))
+        return self.envs.unsafe_get(Int(i)).so >> 1
 
     @always_inline
     def kind(self, v: UInt32) -> UInt8:
@@ -1090,17 +1120,17 @@ struct FastChecker[V: Bool](Movable):
 
     @always_inline
     def nargs(self, v: UInt32) -> Int:
-        return Int(self.sp_len.unsafe_get(Int(self.spine(v))))
+        return Int((self.sps.unsafe_get(Int(self.spine(v))).lo >> 1))
 
     @always_inline
     def arg(self, v: UInt32, i: Int) -> UInt32:
         var sp = Int(self.spine(v))
-        return self.sp_items.unsafe_get(Int(self.sp_off.unsafe_get(sp)) + i)
+        return self.sp_items.unsafe_get(Int(self.sps.unsafe_get(sp).off) + i)
 
     def args_into(self, v: UInt32, mut out: List[UInt32]):
         var sp = Int(self.spine(v))
-        var o = Int(self.sp_off.unsafe_get(sp))
-        for i in range(Int(self.sp_len.unsafe_get(sp))):
+        var o = Int(self.sps.unsafe_get(sp).off)
+        for i in range(Int((self.sps.unsafe_get(sp).lo >> 1))):
             out.append(self.sp_items.unsafe_get(o + i))
 
     def intern_spine(mut self, items: List[UInt32], start: Int, n: Int) raises -> UInt32:
@@ -1113,13 +1143,13 @@ struct FastChecker[V: Bool](Movable):
             h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9
             if self.vals.unsafe_get(Int(x)).open:
                 open = True
-        if (len(self.sp_off) + 1) * 2 > self.sp_mask + 1:
+        if (len(self.sps) + 1) * 2 > self.sp_mask + 1:
             self._grow_spines()
         var slot = Int(h >> self.sp_shift)
         while self.sp_gens.unsafe_get(slot) == self.sp_gen:
             var id = Int(self.sp_slots.unsafe_get(slot))
-            if self.sp_hash.unsafe_get(id) == h and Int(self.sp_len.unsafe_get(id)) == n:
-                var o = Int(self.sp_off.unsafe_get(id))
+            if self.sps.unsafe_get(id).hash == h and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
+                var o = Int(self.sps.unsafe_get(id).off)
                 var same = True
                 for i in range(n):
                     if self.sp_items.unsafe_get(o + i) != items.unsafe_get(start + i):
@@ -1128,17 +1158,16 @@ struct FastChecker[V: Bool](Movable):
                 if same:
                     return UInt32(id)
             slot = (slot + 1) & self.sp_mask
-        var id = len(self.sp_off)
+        var id = len(self.sps)
         if id >= MAX_SPINE_ID:
             self.fail("spine limit")
-        self.sp_off.append(UInt32(len(self.sp_items)))
-        self.sp_len.append(UInt32(n))
-        self.sp_hash.append(h)
-        self.sp_open.append(open)
         var o2 = len(self.sp_items)
-        self.sp_items.resize(unsafe_uninit_length=o2 + n)
+        if o2 + n > MAX_ITEMS:
+            self.fail("spine item limit")
+        self.sps.append(SpRec(UInt32(o2), (UInt32(n) << 1) | (UInt32(1) if open else UInt32(0)), h))
         for i in range(n):
-            self.sp_items.unsafe_set(o2 + i, items.unsafe_get(start + i))
+            self.sp_items.unsafe_get(o2 + i) = items.unsafe_get(start + i)
+        self.sp_items.n = o2 + n
         self.sp_gens.unsafe_set(slot, self.sp_gen)
         self.sp_slots.unsafe_set(slot, UInt32(id))
         return UInt32(id)
@@ -1154,13 +1183,13 @@ struct FastChecker[V: Bool](Movable):
             h = (h ^ UInt64(x)) * 0xBF58476D1CE4E5B9
             if self.vals.unsafe_get(Int(x)).open:
                 open = True
-        if (len(self.sp_off) + 1) * 2 > self.sp_mask + 1:
+        if (len(self.sps) + 1) * 2 > self.sp_mask + 1:
             self._grow_spines()
         var slot = Int(h >> self.sp_shift)
         while self.sp_gens.unsafe_get(slot) == self.sp_gen:
             var id = Int(self.sp_slots.unsafe_get(slot))
-            if self.sp_hash.unsafe_get(id) == h and Int(self.sp_len.unsafe_get(id)) == n:
-                var o = Int(self.sp_off.unsafe_get(id))
+            if self.sps.unsafe_get(id).hash == h and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
+                var o = Int(self.sps.unsafe_get(id).off)
                 var same = True
                 for i in range(n):
                     if self.sp_items.unsafe_get(o + i) != self.stack.unsafe_get(start + i):
@@ -1169,17 +1198,16 @@ struct FastChecker[V: Bool](Movable):
                 if same:
                     return UInt32(id)
             slot = (slot + 1) & self.sp_mask
-        var id = len(self.sp_off)
+        var id = len(self.sps)
         if id >= MAX_SPINE_ID:
             self.fail("spine limit")
-        self.sp_off.append(UInt32(len(self.sp_items)))
-        self.sp_len.append(UInt32(n))
-        self.sp_hash.append(h)
-        self.sp_open.append(open)
         var o2 = len(self.sp_items)
-        self.sp_items.resize(unsafe_uninit_length=o2 + n)
+        if o2 + n > MAX_ITEMS:
+            self.fail("spine item limit")
+        self.sps.append(SpRec(UInt32(o2), (UInt32(n) << 1) | (UInt32(1) if open else UInt32(0)), h))
         for i in range(n):
-            self.sp_items.unsafe_set(o2 + i, self.stack.unsafe_get(start + i))
+            self.sp_items.unsafe_get(o2 + i) = self.stack.unsafe_get(start + i)
+        self.sp_items.n = o2 + n
         self.sp_gens.unsafe_set(slot, self.sp_gen)
         self.sp_slots.unsafe_set(slot, UInt32(id))
         return UInt32(id)
@@ -1190,8 +1218,8 @@ struct FastChecker[V: Bool](Movable):
         self.sp_gens = List[UInt32](length=n, fill=0)
         self.sp_mask = n - 1
         self.sp_shift -= 1
-        for id in range(1, len(self.sp_off)):
-            var slot = Int(self.sp_hash.unsafe_get(id) >> self.sp_shift)
+        for id in range(1, len(self.sps)):
+            var slot = Int(self.sps.unsafe_get(id).hash >> self.sp_shift)
             while self.sp_gens.unsafe_get(slot) == self.sp_gen:
                 slot = (slot + 1) & self.sp_mask
             self.sp_gens.unsafe_set(slot, self.sp_gen)
@@ -1201,7 +1229,7 @@ struct FastChecker[V: Bool](Movable):
         """The neutral v with its spine replaced by sp."""
         var k = self.kind(v)
         var i = Int(v)
-        var so = self.sp_open.unsafe_get(Int(sp))
+        var so = ((self.sps.unsafe_get(Int(sp)).lo & 1) != 0)
         if k == V_LOCAL:
             return self.mk(V_LOCAL, self.vals.unsafe_get(i).a, sp, 0, 0, True)
         if k == V_CONST:
@@ -1228,8 +1256,8 @@ struct FastChecker[V: Bool](Movable):
             return v
         var base = len(self.stack)
         var sp = Int(self.spine(v))
-        var o = Int(self.sp_off.unsafe_get(sp))
-        for i in range(Int(self.sp_len.unsafe_get(sp))):
+        var o = Int(self.sps.unsafe_get(sp).off)
+        for i in range(Int((self.sps.unsafe_get(sp).lo >> 1))):
             self.stack.append(self.sp_items.unsafe_get(o + i))
         for i in range(start, start + n):
             self.stack.append(self.stack.unsafe_get(i))
@@ -1244,11 +1272,11 @@ struct FastChecker[V: Bool](Movable):
         return self.mk(V_SORT, l, 0, 0, 0, False)
 
     def mk_pi(mut self, dom: UInt32, clo: UInt32) raises -> UInt32:
-        var open = self.vals.unsafe_get(Int(dom)).open or self.e_open.unsafe_get(Int(self.c_env.unsafe_get(Int(clo))))
+        var open = self.vals.unsafe_get(Int(dom)).open or ((self.envs.unsafe_get(Int(self.clos.unsafe_get(Int(clo)).env)).so & 1) != 0)
         return self.mk(V_PI, dom, clo, 0, 0, open)
 
     def mk_lam(mut self, lz: UInt32, clo: UInt32) raises -> UInt32:
-        var open = self.e_open.unsafe_get(Int(self.c_env.unsafe_get(Int(clo))))
+        var open = ((self.envs.unsafe_get(Int(self.clos.unsafe_get(Int(clo)).env)).so & 1) != 0)
         return self.mk(V_LAM, lz, clo, 0, 0, open)
 
     def local(mut self, ty: UInt32) raises -> UInt32:
@@ -1273,11 +1301,10 @@ struct FastChecker[V: Bool](Movable):
         var hit = self.ctab.get(k1, k2)
         if hit != NONE:
             return hit
-        var id = UInt32(len(self.c_body))
-        self.c_body.append(body)
-        self.c_env.append(env)
-        self.c_sub.append(sub)
-        self.c_typed.append(typed)
+        var id = UInt32(len(self.clos))
+        if id >= MAX_RECS:
+            self.fail("closure limit")
+        self.clos.append(CRec(body, env, UInt32(k2)))
         self.ctab.put(k1, k2, id)
         return id
 
@@ -1288,20 +1315,19 @@ struct FastChecker[V: Bool](Movable):
         var hit = self.ztab.get(k1, k2)
         if hit != NONE:
             return hit
-        var id = UInt32(len(self.z_e))
-        self.z_env.append(env)
-        self.z_sub.append(sub)
-        self.z_e.append(e)
-        self.z_val.append(NONE)
+        var id = UInt32(len(self.lzs))
+        if id >= MAX_RECS:
+            self.fail("thunk limit")
+        self.lzs.append(ZRec(env, sub, e, NONE))
         self.ztab.put(k1, k2, id)
         return id
 
     def force(mut self, lz: UInt32) raises -> UInt32:
-        var v = self.z_val[Int(lz)]
+        var v = self.lzs.unsafe_get(Int(lz)).val
         if v != NONE:
             return v
         v = self.eval(self._z_env(lz), self._z_sub(lz), self._z_e(lz))
-        self.z_val[Int(lz)] = v
+        self.lzs.unsafe_get(Int(lz)).val = v
         return v
 
     @always_inline
@@ -1314,19 +1340,14 @@ struct FastChecker[V: Bool](Movable):
 
     @no_inline
     def _push_new(mut self, env: UInt32, v: UInt32, k1: UInt64) raises -> UInt32:
-        var id = UInt32(len(self.e_head))
-        self.e_head.append(v)
-        self.e_tail.append(env)
-        self.e_size.append(self.e_size[Int(env)] + 1)
-        self.e_open.append(self._vopen(v) or self._e_open(env))
-        var pj = self.e_jump.unsafe_get(Int(env))
-        var ppj = self.e_jump.unsafe_get(Int(pj))
-        var sp = self.e_size.unsafe_get(Int(env))
-        var spj = self.e_size.unsafe_get(Int(pj))
-        if env != 0 and sp - spj == spj - self.e_size.unsafe_get(Int(ppj)):
-            self.e_jump.append(ppj)
-        else:
-            self.e_jump.append(env)
+        var id = UInt32(len(self.envs))
+        if id >= MAX_RECS:
+            self.fail("environment limit")
+        var pe = self.envs.unsafe_get(Int(env))
+        var open = (pe.so & 1) | (UInt32(1) if self._vopen(v) else UInt32(0))
+        # the empty environment is its own tail
+        var far = self.envs.unsafe_get(Int(self.envs.unsafe_get(Int(pe.tail)).tail)).tail
+        self.envs.append(ERec(v, env, ((pe.so >> 1) + 1) << 1 | open, far))
         self.etab.put(k1, id)
         return id
 
@@ -1346,24 +1367,20 @@ struct FastChecker[V: Bool](Movable):
             return 0
         return self.push(env, x if self._reads0(b) else self.dummy)
 
+    @always_inline
     def env_get(self, env: UInt32, i: UInt32) raises -> UInt32:
-        """Slot i of env. Jump pointers make this logarithmic in i."""
-        var n = self.e_size.unsafe_get(Int(env))
-        if i >= n:
+        """Slot i of env: four steps at a time, then one at a time."""
+        if i >= self._e_size(env):
             self.fail("loose bound variable")
         var x = env
-        if i < 8:
-            for _ in range(Int(i)):
-                x = self.e_tail.unsafe_get(Int(x))
-            return self.e_head.unsafe_get(Int(x))
-        var d = n - i
-        while self.e_size.unsafe_get(Int(x)) > d:
-            var j = self.e_jump.unsafe_get(Int(x))
-            if self.e_size.unsafe_get(Int(j)) >= d:
-                x = j
-            else:
-                x = self.e_tail.unsafe_get(Int(x))
-        return self.e_head.unsafe_get(Int(x))
+        var n = i
+        while n >= 4:
+            x = self.envs.unsafe_get(Int(x)).far
+            n -= 4
+        while n > 0:
+            x = self.envs.unsafe_get(Int(x)).tail
+            n -= 1
+        return self.envs.unsafe_get(Int(x)).head
 
     # ------------------------------------------------------------------
     # environment trimming
@@ -1415,10 +1432,10 @@ struct FastChecker[V: Bool](Movable):
         while mm != 0:
             if a == b:
                 return True
-            if (mm & 1) != 0 and self.e_head.unsafe_get(Int(a)) != self.e_head.unsafe_get(Int(b)):
+            if (mm & 1) != 0 and self.envs.unsafe_get(Int(a)).head != self.envs.unsafe_get(Int(b)).head:
                 return False
-            a = self.e_tail.unsafe_get(Int(a))
-            b = self.e_tail.unsafe_get(Int(b))
+            a = self.envs.unsafe_get(Int(a)).tail
+            b = self.envs.unsafe_get(Int(b)).tail
             mm >>= 1
         return True
 
@@ -1454,8 +1471,8 @@ struct FastChecker[V: Bool](Movable):
         var vals = self.take()
         var x = env
         for i in range(k):
-            vals.append(self.e_head.unsafe_get(Int(x)) if ((m >> UInt64(i)) & 1) != 0 else self.dummy)
-            x = self.e_tail.unsafe_get(Int(x))
+            vals.append(self.envs.unsafe_get(Int(x)).head if ((m >> UInt64(i)) & 1) != 0 else self.dummy)
+            x = self.envs.unsafe_get(Int(x)).tail
         var r = x if k < n else UInt32(0)
         var j = k
         while j > 0:
@@ -1588,7 +1605,7 @@ struct FastChecker[V: Bool](Movable):
                 self.stack.append(v)
             if self.s[].kind(f) == E_CONST:
                 var sp = self.intern_spine_st(vbase, n)
-                r = self.mk(V_CONST, self.s[].a(f), self.inst_ll(sub, self.s[].b(f)), sp, 0, self.sp_open.unsafe_get(Int(sp)))
+                r = self.mk(V_CONST, self.s[].a(f), self.inst_ll(sub, self.s[].b(f)), sp, 0, ((self.sps.unsafe_get(Int(sp)).lo & 1) != 0))
             else:
                 var fv = self.eval(en, sub, f)
                 r = self.apply_st(fv, vbase, n)
@@ -1626,14 +1643,14 @@ struct FastChecker[V: Bool](Movable):
             var k = self.kind(f)
             if k == V_LAM:
                 var c = Int(self.vals.unsafe_get(Int(f)).b)
-                var env = self.push(self.c_env.unsafe_get(c), args.unsafe_get(i))
-                var body = self.c_body.unsafe_get(c)
+                var env = self.push(self.clos.unsafe_get(c).env, args.unsafe_get(i))
+                var body = self.clos.unsafe_get(c).body
                 i += 1
                 while i < end and self.s[].kind(body) == E_LAM:
                     env = self.push(env, args.unsafe_get(i))
                     body = self.s[].b(body)
                     i += 1
-                f = self.eval(env, self.c_sub.unsafe_get(c), body)
+                f = self.eval(env, (self.clos.unsafe_get(c).st >> 1), body)
             elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
                 return self.neu_append(f, args, i, end - i)
             else:
@@ -1649,14 +1666,14 @@ struct FastChecker[V: Bool](Movable):
             var k = self.kind(f)
             if k == V_LAM:
                 var c = Int(self.vals.unsafe_get(Int(f)).b)
-                var env = self.push(self.c_env.unsafe_get(c), self.stack.unsafe_get(i))
-                var body = self.c_body.unsafe_get(c)
+                var env = self.push(self.clos.unsafe_get(c).env, self.stack.unsafe_get(i))
+                var body = self.clos.unsafe_get(c).body
                 i += 1
                 while i < end and self.s[].kind(body) == E_LAM:
                     env = self.push(env, self.stack.unsafe_get(i))
                     body = self.s[].b(body)
                     i += 1
-                f = self.eval(env, self.c_sub.unsafe_get(c), body)
+                f = self.eval(env, (self.clos.unsafe_get(c).st >> 1), body)
             elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
                 return self.neu_append_st(f, i, end - i)
             else:
@@ -1672,14 +1689,14 @@ struct FastChecker[V: Bool](Movable):
 
     def inst(mut self, c: UInt32, x: UInt32) raises -> UInt32:
         var ci = Int(c)
-        var env = self.push(self.c_env[ci], x)
-        if self.c_typed[ci]:
-            return self.infer(env, self.c_sub[ci], self.c_body[ci], ONLY)
-        return self.eval(env, self.c_sub[ci], self.c_body[ci])
+        var env = self.push(self.clos.unsafe_get(ci).env, x)
+        if ((self.clos.unsafe_get(ci).st & 1) != 0):
+            return self.infer(env, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body, ONLY)
+        return self.eval(env, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body)
 
     def uses_arg(mut self, c: UInt32) raises -> Bool:
         """Whether the closure's body reads its argument (bound variable 0)."""
-        var b = self.c_body.unsafe_get(Int(c))
+        var b = self.clos.unsafe_get(Int(c)).body
         if self.s[].lbr(b) == 0:
             return False
         var m = self.sup(b)
@@ -2447,8 +2464,8 @@ struct FastChecker[V: Bool](Movable):
         var hit = self.zetatab.get(kx, k2)
         if hit != NONE:
             return hit
-        var tl = self.e_tail.unsafe_get(Int(env))
-        var hd = self.e_head.unsafe_get(Int(env))
+        var tl = self.envs.unsafe_get(Int(env)).tail
+        var hd = self.envs.unsafe_get(Int(env)).head
         var tl2 = self.zeta_env(xid, v, tl)
         var hd2 = self.zeta(xid, v, hd)
         var r = env if (tl2 == tl and hd2 == hd) else self.push(tl2, hd2)
@@ -2457,11 +2474,11 @@ struct FastChecker[V: Bool](Movable):
 
     def zeta_clo(mut self, xid: UInt32, v: UInt32, c: UInt32) raises -> UInt32:
         var ci = Int(c)
-        var env = self.c_env[ci]
+        var env = self.clos.unsafe_get(ci).env
         var env2 = self.zeta_env(xid, v, env)
         if env2 == env:
             return c
-        return self.clo(env2, self.c_sub[ci], self.c_body[ci], self.c_typed[ci])
+        return self.clo(env2, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body, ((self.clos.unsafe_get(ci).st & 1) != 0))
 
     def zeta_lazy(mut self, xid: UInt32, v: UInt32, lz: UInt32) raises -> UInt32:
         var env = self._z_env(lz)
@@ -2645,7 +2662,7 @@ struct FastChecker[V: Bool](Movable):
         elif k == V_LAM:
             var c = Int(self._vb(v))
             var dom = self.force(self._va(v))
-            r = self.mk_pi(dom, self.clo(self.c_env[c], self.c_sub[c], self.c_body[c], True))
+            r = self.mk_pi(dom, self.clo(self.clos.unsafe_get(c).env, (self.clos.unsafe_get(c).st >> 1), self.clos.unsafe_get(c).body, True))
         else:
             var t: UInt32
             if k == V_LOCAL:
@@ -3929,8 +3946,8 @@ struct FastChecker[V: Bool](Movable):
         var hit = self.sbtab.get(UInt64(env), (self.sb_fid << 1) | 1)
         if hit != NONE:
             return hit
-        var tl = self.e_tail.unsafe_get(Int(env))
-        var hd = self.e_head.unsafe_get(Int(env))
+        var tl = self.envs.unsafe_get(Int(env)).tail
+        var hd = self.envs.unsafe_get(Int(env)).head
         var tl2 = self.subst_env(tl)
         var hd2 = self.subst(hd)
         var r = env if (tl2 == tl and hd2 == hd) else self.push(tl2, hd2)
@@ -3939,11 +3956,11 @@ struct FastChecker[V: Bool](Movable):
 
     def subst_clo(mut self, c: UInt32) raises -> UInt32:
         var ci = Int(c)
-        var env = self.c_env[ci]
+        var env = self.clos.unsafe_get(ci).env
         var env2 = self.subst_env(env)
         if env2 == env:
             return c
-        return self.clo(env2, self.c_sub[ci], self.c_body[ci], self.c_typed[ci])
+        return self.clo(env2, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body, ((self.clos.unsafe_get(ci).st & 1) != 0))
 
     def subst_lazy(mut self, lz: UInt32) raises -> UInt32:
         var env = self._z_env(lz)
