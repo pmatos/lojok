@@ -58,6 +58,8 @@ comptime E_COPY: UInt32 = 10
 comptime E_FVAR: UInt32 = 11
 """Transient: a node equal to node `a`, made by parallel loading for mdata.
 finish() replaces it with a copy of node `a`."""
+# A byte array literal; `a` indexes the pool that string literals use.
+comptime E_BYTES: UInt32 = 12
 
 comptime F_LPARAM: UInt32 = 1
 comptime F_FVAR: UInt32 = 2
@@ -196,6 +198,11 @@ struct Store(Movable):
     # names, shared by the stores that fork() makes
     var nm: ArcPointer[Names]
 
+    var v438: Bool
+    """Check by the rules of the Lean 4.38 kernel, for exports in format
+    3.2. Exports in format 3.1 get the rules of the 4.36 kernel. The loader
+    sets it before it reads the first record."""
+
     # levels
     var l_kind: List[UInt8]
     var l_a: List[UInt32]
@@ -249,6 +256,7 @@ struct Store(Movable):
 
     def __init__(out self, expr_capacity: Int, name_hint: Int = 0) raises:
         self.nm = ArcPointer(Names(max((name_hint if name_hint > 0 else expr_capacity) // 32, 1024)))
+        self.v438 = False
         self.l_kind = List[UInt8]()
         self.l_a = List[UInt32]()
         self.l_b = List[UInt32]()
@@ -311,6 +319,7 @@ struct Store(Movable):
             self.nm = ArcPointer(names^)
         else:
             self.nm = fork_of.nm
+        self.v438 = fork_of.v438
         self.l_kind = fork_of.l_kind.copy()
         self.l_a = fork_of.l_a.copy()
         self.l_b = fork_of.l_b.copy()
@@ -773,7 +782,7 @@ struct Store(Movable):
                 h = mix(h, UInt64(len_))
                 for i in range(len_):
                     h = mix(h, self.nat_limbs[o + i])
-        elif k == E_STR:
+        elif k == E_STR or k == E_BYTES:
             var o = Int(self.str_off[Int(n.a)])
             var len_ = Int(self.str_len[Int(n.a)])
             h = mix(h, UInt64(len_))
@@ -962,10 +971,14 @@ struct Store(Movable):
                 if self.nat_limbs[ox + i] != self.nat_limbs[oy + i]:
                     return False
             return True
-        var ox = Int(self.str_off[Int(nx.a)])
-        var oy = Int(self.str_off[Int(ny.a)])
-        var n = Int(self.str_len[Int(nx.a)])
-        if n != Int(self.str_len[Int(ny.a)]):
+        return self.pool_eq(nx.a, ny.a)
+
+    def pool_eq(self, x: UInt32, y: UInt32) -> Bool:
+        """Equality of two entries of the string pool."""
+        var ox = Int(self.str_off[Int(x)])
+        var oy = Int(self.str_off[Int(y)])
+        var n = Int(self.str_len[Int(x)])
+        if n != Int(self.str_len[Int(y)]):
             return False
         for i in range(n):
             if self.str_bytes[ox + i] != self.str_bytes[oy + i]:

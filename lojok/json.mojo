@@ -75,12 +75,12 @@ def _utf8_one(p: BytePtr, i: Int, end: Int) -> Int:
     return n
 
 
-def unescape[clear_output: Bool = True](p: BytePtr, start: Int, end: Int, mut out: List[UInt8]) raises:
+def unescape[clear_output: Bool = True](p: BytePtr, start: Int, end: Int, mut out: List[UInt8], strict: Bool = False) raises:
     """Decode the contents of a JSON string (already validated by JsonDoc)
     into UTF-8 bytes, as LeanChecker reads them. Its getLine replaces each
     invalid UTF-8 sequence with U+FFFD (lean_mk_string_lossy_recover), and
     Lean's JSON parser turns a \\u escape that leaves a lone surrogate into
-    U+FFFD."""
+    U+FFFD. With strict, both are errors: such text denotes no String."""
     comptime if clear_output:
         out.clear()
     var i = start
@@ -93,6 +93,8 @@ def unescape[clear_output: Bool = True](p: BytePtr, start: Int, end: Int, mut ou
                     out.append(p[unsafe_offset=i + k])
                 i += n
             else:
+                if strict:
+                    raise Error("invalid UTF-8 in a string")
                 _push_utf8(0xFFFD, out)
                 i += 1
                 while i < end and p[unsafe_offset=i] & 0xC0 == 0x80:
@@ -119,8 +121,12 @@ def unescape[clear_output: Bool = True](p: BytePtr, start: Int, end: Int, mut ou
                             i += 6
                             paired = True
                 if not paired:
-                    cp = 0xFFFD
+                    cp = -1
             elif cp >= 0xDC00 and cp < 0xE000:
+                cp = -1
+            if cp < 0:
+                if strict:
+                    raise Error("lone surrogate in a string")
                 cp = 0xFFFD
             _push_utf8(cp, out)
             continue
@@ -211,6 +217,8 @@ struct JsonDoc(Movable):
     var next: List[Int]
     var escaped: List[Bool]
     var key_bytes: List[UInt8]
+    var ints_only: Bool
+    """Refuse fractions and exponents, as the reader of format 3.2 does."""
 
     def __init__(out self):
         self.p = BytePtr.unsafe_dangling()
@@ -220,6 +228,7 @@ struct JsonDoc(Movable):
         self.next = List[Int]()
         self.escaped = List[Bool]()
         self.key_bytes = List[UInt8]()
+        self.ints_only = False
 
     def parse(mut self, p: BytePtr, start: Int, end: Int) raises:
         self.p = p
@@ -432,6 +441,8 @@ struct JsonDoc(Movable):
         else:
             while i < end and _is_digit(self._at(i)):
                 i += 1
+        if self.ints_only and i < end and (self._at(i) == 46 or self._at(i) == 101 or self._at(i) == 69):
+            raise Error("invalid number: not an integer")
         if i < end and self._at(i) == 46:
             i += 1
             if i >= end or not _is_digit(self._at(i)):

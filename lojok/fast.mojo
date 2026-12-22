@@ -3,7 +3,7 @@
 Terms evaluate to hash-consed values: sorts, Pi and lambda closures over an
 environment, neutral spines headed by a local, a constant or a projection,
 and literals. Inference, reduction and conversion follow v4.36.0's rules on
-these values, in the official order.
+these values, in the official order, or v4.38.0's when `v438` is set.
 
 The engine may only accept. Any failure, limit or unsupported case raises,
 and the caller then checks the declaration with the reference engine
@@ -31,7 +31,7 @@ from lojok.nat import (
     nat_mod, nat_div, nat_cmp, nat_land, nat_lor, nat_xor, nat_shl, nat_shr,
 )
 from lojok.store import (
-    L_PARAM, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_PROJ,
+    L_PARAM, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ,
 )
 
 comptime TPtr = Pointer[TypeChecker, MutUntrackedOrigin]
@@ -50,6 +50,8 @@ comptime V_CONST: UInt8 = 4
 comptime V_PROJ: UInt8 = 5
 comptime V_NAT: UInt8 = 6
 comptime V_STR: UInt8 = 7
+comptime V_BYTES: UInt8 = 8
+"""A byte array literal; `a` indexes the store's string pool."""
 
 # a memo entry meaning "computed, no result" (no unfolding)
 comptime NOV: UInt32 = 0xFFFF_FFFE
@@ -547,6 +549,12 @@ struct FastChecker[V: Bool](Movable):
     var x_pi_first: Bool
     var x_propskip: Bool
     var infp: PCache
+    var v438: Bool
+    """TypeChecker.v438."""
+    var mptab: Tab1
+    """By recursor: whether its major premise is a proof (4.38 rules)."""
+    var unittab: Tab1
+    """is_unit_type by type (4.38 rules)."""
     var dummy: UInt32
     var accepts: Int
     var n_session_resets: Int
@@ -716,7 +724,10 @@ struct FastChecker[V: Bool](Movable):
         self.zetatab = Cache(18 + xs)
         self.x_redex = getenv("LOJOK_X_NOREDEX").byte_length() == 0
         self.x_cheap_proj = getenv("LOJOK_X_CHEAPPROJ").byte_length() > 0
-        self.x_pi_first = getenv("LOJOK_X_PIFIRST").byte_length() > 0
+        self.v438 = tc[].v438
+        self.mptab = Tab1(8)
+        self.unittab = Tab1(8)
+        self.x_pi_first = self.v438 or getenv("LOJOK_X_PIFIRST").byte_length() > 0
         self.x_propskip = getenv("LOJOK_X_NOPROPSKIP").byte_length() == 0
         self.infp = PCache(19 + xs)
         self.dummy = NONE
@@ -824,6 +835,8 @@ struct FastChecker[V: Bool](Movable):
         self.nl_mask = 63
         self.dummy = self.mk(V_CONST, self.tc[].n_dontcare, 0, 0, 0, False)
         self.hot.reset()
+        self.mptab.reset()
+        self.unittab.reset()
         self.r_arity.clear()
         self.r_id0.clear()
         self.r_root.clear()
@@ -976,7 +989,7 @@ struct FastChecker[V: Bool](Movable):
     @always_inline
     def mk(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool) raises -> UInt32:
         var k1 = (UInt64(a) << 32) | UInt64(b)
-        var k2 = (UInt64(c) << 32) | (UInt64(d) << 3) | UInt64(k)
+        var k2 = (UInt64(c) << 32) | (UInt64(d) << 4) | UInt64(k)
         var hit = self.vtab.get(k1, k2)
         if hit != NONE:
             return hit
@@ -1577,6 +1590,8 @@ struct FastChecker[V: Bool](Movable):
             r = self.nat_value(lit_limbs(self.s, e))
         elif k == E_STR:
             r = self.mk(V_STR, e, 0, 0, 0, False)
+        elif k == E_BYTES:
+            r = self.mk(V_BYTES, self.s[].a(e), 0, 0, 0, False)
         else:
             self.fail("unexpected expression kind")
             return NONE
@@ -1841,9 +1856,11 @@ struct FastChecker[V: Bool](Movable):
                 r = self.whnf_core_cheap(x)
         else:
             var c = self.whnf_core_cheap(self._vc(v))
-            if self.kind(c) == V_STR:
-                c = self.whnf_core_cheap(self.str_to_ctor(c))
             var f = NONE
+            if self.v438 and (self.kind(c) == V_STR or self.kind(c) == V_BYTES):
+                f = self.lit_proj(c, self._va(v), self._vb(v))
+            elif self.kind(c) == V_STR:
+                c = self.whnf_core_cheap(self.str_to_ctor(c))
             if self.kind(c) == V_CONST:
                 var d = self.ctor_info(c)
                 var j = Int(d.n2) + Int(self._vb(v))
@@ -1860,6 +1877,8 @@ struct FastChecker[V: Bool](Movable):
 
     def reduce_proj(mut self, st: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
         var c = self.whnf(st)
+        if self.v438 and (self.kind(c) == V_STR or self.kind(c) == V_BYTES):
+            return self.lit_proj(c, sname, idx)
         if self.kind(c) == V_STR:
             c = self.whnf(self.str_to_ctor(c))
         if self.kind(c) != V_CONST:
@@ -1871,6 +1890,66 @@ struct FastChecker[V: Bool](Movable):
         if j < self.nargs(c):
             return self.arg(c, j)
         return NONE
+
+    @no_inline
+    def lit_proj(mut self, v: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
+        """v4.38.0's projections of literals: the bytes of a string and the
+        data of a byte array, `Array.mk [UInt8.ofNat b, ...]`."""
+        if idx != 0:
+            return NONE
+        if self.kind(v) == V_STR:
+            if sname != self.tc[].n_string:
+                return NONE
+            return self.mk(V_BYTES, self.s[].a(self._va(v)), 0, 0, 0, False)
+        if sname != self.tc[].n_bytes:
+            return NONE
+        var x = Int(self._va(v))
+        var o = Int(self.s[].str_off[x])
+        var k = Int(self.s[].str_len[x])
+        var tc = self.tc
+        var byte_t = self.mk_const(tc[].n_uint8, 0)
+        var cons = self.apply1(self.mk_const(tc[].n_list_cons, tc[].ll_zero), byte_t)
+        var of_nat = self.mk_const(tc[].n_uint8_of_nat, 0)
+        var r = self.apply1(self.mk_const(tc[].n_list_nil, tc[].ll_zero), byte_t)
+        var l = self.take()
+        while k > 0:
+            k -= 1
+            var b = self.apply1(of_nat, self.nat_value(nat_small(UInt64(self.s[].str_bytes[o + k]))))
+            l.clear()
+            l.append(b)
+            l.append(r)
+            r = self.apply(cons, l, 0, 2)
+        l.clear()
+        l.append(byte_t)
+        l.append(r)
+        r = self.apply(self.mk_const(tc[].n_array_mk, tc[].ll_zero), l, 0, 2)
+        self.give(l^)
+        return r
+
+    def major_prop(mut self, ri: UInt32, d: Decl, major: UInt32) raises -> Bool:
+        """Whether the major premise of recursor ri is a proof, which
+        v4.38.0 does not reduce."""
+        var c = self.mptab.get(UInt64(ri))
+        if c == NONE:
+            c = self._major_sort(d)
+            self.mptab.put(UInt64(ri), c)
+        if c == 2:
+            return self.is_prop_type(self.type_of(major))
+        return c == 1
+
+    @no_inline
+    def _major_sort(mut self, d: Decl) raises -> UInt32:
+        """1 when the inductive type of recursor d is always in Prop, 0 when
+        it never is, and 2 when its declared type does not tell."""
+        if d.k:
+            return 1
+        var ind = self.tc[].get_const(self.tc[].major_induct(d))
+        var r = self.strip_pis(ind.type, Int(ind.n0 + ind.n1))
+        if r == NONE or self.s[].kind(r) != E_SORT:
+            return 2
+        if normalizes_to_zero(self.s, self.s[].a(r)):
+            return 1
+        return 0 if is_not_zero(self.s, self.s[].a(r)) else 2
 
     def nat_to_ctor(mut self, v: UInt32) raises -> UInt32:
         var n = self.nat_limbs(v)
@@ -2002,14 +2081,18 @@ struct FastChecker[V: Bool](Movable):
         var major_idx = Int(d.n0 + d.n2 + d.n3 + d.n1)
         if major_idx >= self.nargs(v):
             return NONE
+        # without large elimination there are no rules (4.38)
+        if self.v438 and d.list_len == 0:
+            return NONE
         var major = self.arg(v, major_idx)
         if d.k:
             major = self.to_ctor_when_k(d, major)
-        major = self.whnf(major)
+        if not self.v438 or not self.major_prop(ri, d, major):
+            major = self.whnf(major)
         var mk = self.kind(major)
         if mk == V_NAT:
             major = self.nat_to_ctor(major)
-        elif mk == V_STR:
+        elif mk == V_STR and not self.v438:
             major = self.whnf(self.str_to_ctor(major))
         else:
             major = self.to_ctor_when_structure(d, major)
@@ -2103,7 +2186,7 @@ struct FastChecker[V: Bool](Movable):
         var e_type = self.whnf(self.type_of(e))
         if self.kind(e_type) != V_CONST or self._va(e_type) != induct:
             return e
-        if self.is_prop_type(e_type):
+        if not self.v438 and self.is_prop_type(e_type):
             return e
         return self.expand_eta_struct(e_type, e)
 
@@ -2149,6 +2232,11 @@ struct FastChecker[V: Bool](Movable):
         var n = self.nargs(v)
         var name = self._va(v)
         if n == 1:
+            if self.v438 and name == self.tc[].n_bytes_size:
+                var ba = self.whnf(self.arg(v, 0))
+                if self.kind(ba) != V_BYTES:
+                    return NONE
+                return self.nat_value(nat_small(UInt64(self.s[].str_len[Int(self._va(ba))])))
             if name != self.tc[].n_nat_succ:
                 return NONE
             var x = self.nat_val(self.arg(v, 0))
@@ -2157,6 +2245,19 @@ struct FastChecker[V: Bool](Movable):
             return self.nat_lit(nat_add(x[1], nat_small(1)))
         if n != 2:
             return NONE
+        if self.v438 and name == self.tc[].n_bytes_get:
+            var ba = self.whnf(self.arg(v, 0))
+            if self.kind(ba) != V_BYTES:
+                return NONE
+            var at = self.nat_val(self.arg(v, 1))
+            if not at[0]:
+                return NONE
+            var x = Int(self._va(ba))
+            var i = UInt64(0) if len(at[1]) == 0 else at[1][0]
+            var b = UInt64(0)
+            if len(at[1]) <= 1 and i < UInt64(self.s[].str_len[x]):
+                b = UInt64(self.s[].str_bytes[Int(self.s[].str_off[x]) + Int(i)])
+            return self.nat_value(nat_small(b))
         var op = -1
         for i in range(len(self.tc[].nat_bin_ops)):
             if self.tc[].nat_bin_ops[i] == name:
@@ -2342,6 +2443,8 @@ struct FastChecker[V: Bool](Movable):
             r = self.mk_const(self.tc[].n_nat, 0)
         elif k == E_STR:
             r = self.mk_const(self.tc[].n_string, 0)
+        elif k == E_BYTES:
+            r = self.mk_const(self.tc[].n_bytes, 0)
         else:
             self.fail("unexpected expression kind")
             return NONE
@@ -2505,6 +2608,8 @@ struct FastChecker[V: Bool](Movable):
             r = self.mk_const(self.tc[].n_nat, 0)
         elif k == V_STR:
             r = self.mk_const(self.tc[].n_string, 0)
+        elif k == V_BYTES:
+            r = self.mk_const(self.tc[].n_bytes, 0)
         elif k == V_PI:
             var dom = self._va(v)
             var s1 = self.ensure_sort(self.type_of(dom))
@@ -2548,6 +2653,8 @@ struct FastChecker[V: Bool](Movable):
         if I_info.kind != D_INDUCT or I_info.list_len != 1:
             self.fail("invalid projection")
         self.tc[].note_metadata(I_info)
+        if self.v438 and not I_info.has_proj:
+            self.fail("invalid projection")
         if self.nargs(ty) != Int(I_info.n0 + I_info.n1):
             self.fail("invalid projection")
         var ci = self.find(self.tc[].env[].ids[Int(I_info.list_off)])
@@ -2557,7 +2664,7 @@ struct FastChecker[V: Bool](Movable):
         for i in range(Int(I_info.n0)):
             var p = self.ensure_pi(r)
             r = self.inst_pi(p, self.arg(ty, i))
-        var is_prop = self.is_prop_type(ty)
+        var is_prop = not self.v438 and self.is_prop_type(ty)
         for i in range(idx):
             var p = self.ensure_pi(r)
             var c = self._vb(p)
@@ -2606,6 +2713,8 @@ struct FastChecker[V: Bool](Movable):
     def lit_eq(self, t: UInt32, s: UInt32) -> Bool:
         if self.kind(t) == V_NAT:
             return t == s
+        if self.kind(t) == V_BYTES:
+            return self.s[].pool_eq(self._va(t), self._va(s))
         return self.s[].lit_eq(self._va(t), self._va(s))
 
     def quick(mut self, t: UInt32, s: UInt32) raises -> Int:
@@ -2624,7 +2733,7 @@ struct FastChecker[V: Bool](Movable):
                 return L_TRUE if self.def_eq_binding(t, s) else L_FALSE
             if k == V_SORT:
                 return L_TRUE if is_equivalent(self.s, self._va(t), self._va(s)) else L_FALSE
-            if k == V_NAT or k == V_STR:
+            if k == V_NAT or k == V_STR or k == V_BYTES:
                 return L_TRUE if self.lit_eq(t, s) else L_FALSE
         return L_UNDEF
 
@@ -2725,6 +2834,8 @@ struct FastChecker[V: Bool](Movable):
             return True
         if self.eta_struct(t_n, s_n) or self.eta_struct(s_n, t_n):
             return True
+        if self.v438:
+            return self.unit_like_438(t_n, s_n)
         r = self.string_expand(t_n, s_n)
         if r != L_UNDEF:
             return r == L_TRUE
@@ -2774,7 +2885,7 @@ struct FastChecker[V: Bool](Movable):
         """Whether v is certainly not a proof, judged from declared types
         only, so proof irrelevance can be skipped."""
         var k = self.kind(v)
-        if k == V_SORT or k == V_PI or k == V_NAT or k == V_STR:
+        if k == V_SORT or k == V_PI or k == V_NAT or k == V_STR or k == V_BYTES:
             return True
         if k == V_CONST:
             return self.sort_after(self._va(v), self.nargs(v)) != 0
@@ -3139,6 +3250,8 @@ struct FastChecker[V: Bool](Movable):
     def proj_core(mut self, c: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
         """reduce_proj_core: the field when c is a constructor application."""
         var x = c
+        if self.v438 and (self.kind(x) == V_STR or self.kind(x) == V_BYTES):
+            return self.lit_proj(x, sname, idx)
         if self.kind(x) == V_STR:
             x = self.whnf(self.str_to_ctor(x))
         if self.kind(x) != V_CONST:
@@ -3222,6 +3335,57 @@ struct FastChecker[V: Bool](Movable):
             return False
         return self.def_eq_core(tt, self.type_of(s))
 
+    def unit_like_438(mut self, t: UInt32, s: UInt32) raises -> Bool:
+        var tt = self.whnf(self.type_of(t))
+        return self.is_unit_type(tt) and self.def_eq_core(tt, self.type_of(s))
+
+    def is_unit_type(mut self, t: UInt32) raises -> Bool:
+        """TypeChecker.is_unit_like: t is `A1 -> ... -> An -> I As` for a type
+        I with eta whose fields are all propositions or unit-like."""
+        var hit = self.unittab.get(UInt64(t))
+        if hit != NONE:
+            comptime if Self.V:
+                if self.fv_on and self._fv_pick():
+                    self.fv_depth += 1
+                    var d1 = self.depth
+                    var want = hit
+                    try:
+                        want = UInt32(1) if self._is_unit_type(t) else UInt32(0)
+                    except err:
+                        self.fv_depth -= 1
+                        raise err^
+                    self.depth = d1
+                    self.fv_depth -= 1
+                    if want != hit:
+                        self._fv_mismatch("unit type", want, hit)
+            return hit == 1
+        var d0 = self.depth
+        var r = self._is_unit_type(t)
+        self.depth = d0
+        self.unittab.put(UInt64(t), UInt32(1) if r else UInt32(0))
+        return r
+
+    @no_inline
+    def _is_unit_type(mut self, t0: UInt32) raises -> Bool:
+        self.tick()
+        var t = self.whnf(t0)
+        while self.kind(t) == V_PI:
+            t = self.whnf(self.inst_pi(t, self.enter(self._va(t))))
+        if self.kind(t) != V_CONST or not self.tc[].is_non_rec_structure(self._va(t)):
+            return False
+        var c = self.first_ctor_of(t)
+        if c == NONE:
+            return False
+        var ct = self.type_of(c)
+        for j in range(self.nargs(t)):
+            ct = self.inst_pi(self.ensure_pi(ct), self.arg(t, j))
+        ct = self.whnf(ct)
+        while self.kind(ct) == V_PI:
+            var dom = self._va(ct)
+            if not self.is_prop_type(dom) and not self.is_unit_type(dom):
+                return False
+            ct = self.whnf(self.inst_pi(ct, self.enter(dom)))
+        return True
 
 
     # ------------------------------------------------------------------
@@ -3392,7 +3556,7 @@ struct FastChecker[V: Bool](Movable):
         for j in range(len(self.tc[].nat_bin_ops)):
             if self.tc[].nat_bin_ops[j] == name:
                 return True
-        return False
+        return self.v438 and (name == self.tc[].n_bytes_size or name == self.tc[].n_bytes_get)
 
     def nat_backed(self, name: UInt32) -> Bool:
         if self.is_nat_op(name):
@@ -3625,7 +3789,7 @@ struct FastChecker[V: Bool](Movable):
                 if d.kind != D_REC:
                     return (-1, NONE, NONE)
                 var mi = Int(d.n0 + d.n2 + d.n3 + d.n1)
-                if mi >= self.nargs(r):
+                if mi >= self.nargs(r) or (self.v438 and self.major_prop(ri, d, self.arg(r, mi))):
                     return (-1, NONE, NONE)
                 var m = self.whnf(self.arg(r, mi))
                 if self.kind(m) == V_LOCAL and self.nargs(m) == 0:
@@ -3723,7 +3887,7 @@ struct FastChecker[V: Bool](Movable):
 
     def guard_match(mut self, w0: UInt32, start: Int, n: Int) raises -> UInt32:
         var w = w0
-        if self.kind(w) == V_STR:
+        if self.kind(w) == V_STR and not self.v438:
             w = self.whnf(self.str_to_ctor(w))
         if self.kind(w) == V_NAT:
             var zero = self._va(w) == 0 and self._vb(w) == 0

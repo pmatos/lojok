@@ -10,6 +10,12 @@ pinned nightly (probed by hand, see docs/m1-loader.md):
   (name 0 and level 0 are predefined);
 - a bound variable index of 2^20 - 1 or more is an error.
 
+That is format 3.1, which the 4.36 toolchain writes. The first line names the
+format. The reader of format 3.2 (Lean 4.38) is stricter:
+
+- every id is the next one of its sequence;
+- objects hold exactly the keys of their record, and numbers are integers.
+
 Errors raise. A message starting with "decline:" means the input is outside
 what lojok can faithfully read; any other message is a rejection.
 """
@@ -30,7 +36,7 @@ from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.store import (
     BIG_NUM,
     Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
-    E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
+    E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
 )
 
 comptime _NL = UInt8(10)
@@ -330,6 +336,11 @@ def _binder_info_len(p: BytePtr, pos: Int) -> Int:
     return 0
 
 
+@inline(.never)
+def _out_of_order(id: UInt64) raises:
+    raise Error("index " + String(id) + " out of order")
+
+
 struct Track(TrivialRegisterPassable):
     """Bookkeeping for one id sequence (names, levels or expressions) inside
     a chunk parsed in parallel. The chunk must bind consecutive ids; a
@@ -401,10 +412,16 @@ struct Parser[PAR: Bool](Movable):
     var line_end: Int
     var lines: Int
     var fast_lines: Int
+    var v32: Bool
+    """The file is in format 3.2 (Store.v438)."""
     # sequential mode
     var name_map: List[UInt32]
     var level_map: List[UInt32]
     var expr_map: List[UInt32]
+    var next_n: UInt64
+    """The next name, level and expression id, which format 3.2 requires."""
+    var next_l: UInt64
+    var next_e: UInt64
     var max_id: UInt64
     var big: Dict[String, UInt64]
     """Ids above max_id, by their digits: the k-th has slot max_id + 1 + k
@@ -469,6 +486,11 @@ struct Parser[PAR: Bool](Movable):
         self.line_end = 0
         self.lines = 0
         self.fast_lines = 0
+        self.v32 = st[].v438
+        self.doc.ints_only = self.v32
+        self.next_n = 1
+        self.next_l = 1
+        self.next_e = 0
         var est = size // 40 + 1024
         comptime if Self.PAR:
             self.name_map = List[UInt32]()
@@ -561,6 +583,13 @@ struct Parser[PAR: Bool](Movable):
             _bind_hi_in(self.expr_map, i, v, what, key)
 
     @always_inline
+    @staticmethod
+    def _in_order(strict: Bool, mut next: UInt64, id: UInt64) raises:
+        if strict and id != next:
+            _out_of_order(id)
+        next += 1
+
+    @always_inline
     def _name(mut self, id: UInt64) raises -> UInt32:
         comptime if Self.PAR:
             return _pref(self.tn, id)
@@ -585,6 +614,7 @@ struct Parser[PAR: Bool](Movable):
             _pbind(self.te, id, UInt64(self.st[].cap))
             self.st[].set_node(Int(id), kind, a, b, c)
             return Int(id)
+        Self._in_order(self.v32, self.next_e, id)
         var idx = self.st[].count
         if idx >= self.st[].cap:
             raise Error("decline: too many expressions")
@@ -690,6 +720,7 @@ struct Parser[PAR: Bool](Movable):
             for i in range(n):
                 self.c_name_bytes.append(bp[unsafe_offset=off + i])
             return
+        Self._in_order(self.v32, self.next_n, id)
         var nid = self.st[].name_str(parent, bp, off, n)
         if not _bind(self.name_map, id, nid, "Name", self.max_id):
             self._bind_hi(0, id, nid, "Name")
@@ -707,6 +738,7 @@ struct Parser[PAR: Bool](Movable):
             self.c_name_len.append(0)
             self.c_name_num.append(v)
             return
+        Self._in_order(self.v32, self.next_n, id)
         var nid = self.st[].name_num(parent, v)
         if not _bind(self.name_map, id, nid, "Name", self.max_id):
             self._bind_hi(0, id, nid, "Name")
@@ -730,6 +762,7 @@ struct Parser[PAR: Bool](Movable):
             self.c_level_a.append(ra)
             self.c_level_b.append(rb)
             return
+        Self._in_order(self.v32, self.next_l, id)
         var lid = self.st[].level(kind, ra, rb)
         if not _bind(self.level_map, id, lid, "Level", self.max_id):
             self._bind_hi(1, id, lid, "Level")
@@ -810,25 +843,26 @@ struct Parser[PAR: Bool](Movable):
         var k = self.st[].nat_pool_add(limbs)
         _ = self._put(id, E_NAT, k, 1, 0)
 
-    def _on_str(mut self, id: UInt64) raises:
-        """The string's bytes are in self.scratch."""
+    def _on_str(mut self, id: UInt64, kind: UInt32) raises:
+        """A string or byte array literal; its bytes are in self.scratch."""
         comptime if Self.PAR:
             var k = UInt32(len(self.c_str_off))
             self.c_str_off.append(UInt32(len(self.c_str_bytes)))
             self.c_str_len.append(UInt32(len(self.scratch)))
             for i in range(len(self.scratch)):
                 self.c_str_bytes.append(self.scratch[i])
-            var e = self._put(id, E_STR, k, 0, 0)
+            var e = self._put(id, kind, k, 0, 0)
             self.c_fix_str.append(UInt32(e))
             return
         var k = self.st[].str_pool_add(Span(self.scratch))
-        _ = self._put(id, E_STR, k, 0, 0)
+        _ = self._put(id, kind, k, 0, 0)
 
     def _on_mdata(mut self, id: UInt64, inner: UInt64) raises:
         var e = self._expr(inner)
         comptime if Self.PAR:
             _ = self._put(id, E_COPY, e, 0, 0)
             return
+        Self._in_order(self.v32, self.next_e, id)
         if not _bind(self.expr_map, id, e, "Expr", self.max_id):
             self._bind_hi(2, id, e, "Expr")
 
@@ -1550,28 +1584,31 @@ struct Parser[PAR: Bool](Movable):
                 return self._decl_inductive(v)
         raise Error("Unknown export object")
 
-    def _obj(self, tok: Int) raises -> Int:
+    def _obj(self, tok: Int, keys: Int) raises -> Int:
+        """The object `tok`, which has `keys` keys. Format 3.1 allows more."""
         if self.doc.kind[tok] != T_OBJ:
             raise Error("invalid record: expected an object")
+        if self.v32 and self.doc.num_fields(tok) != keys:
+            raise Error("invalid record: unknown or missing key")
         return tok
 
     def _slow_name(mut self, id: UInt64) raises:
         var v = self.doc.field(0, "str")
         if v >= 0:
-            var o = self._obj(v)
+            var o = self._obj(v, 2)
             var pre = self._req_id(o, "pre")
             var st = self._req(o, "str")
             if not self.doc.is_string(st):
                 raise Error("invalid Name.str")
             var sp = self.doc.string_span(st)
-            unescape(self.p, sp[0], sp[1], self.scratch)
+            unescape(self.p, sp[0], sp[1], self.scratch, self.v32)
             var bp = BytePtr(unsafe_from_address=Int(self.scratch.unsafe_ptr()))
             self._on_name_str(id, pre, bp, 0, len(self.scratch))
             _ = self.scratch[0] if len(self.scratch) > 0 else UInt8(0)
             return
         v = self.doc.field(0, "num")
         if v >= 0:
-            var o = self._obj(v)
+            var o = self._obj(v, 2)
             var pre = self._req_id(o, "pre")
             self._on_name_num(id, pre, self._name_num(self._req(o, "i")))
             return
@@ -1609,22 +1646,22 @@ struct Parser[PAR: Bool](Movable):
     def _slow_expr(mut self, id: UInt64) raises:
         var v = self.doc.field(0, "app")
         if v >= 0:
-            var o = self._obj(v)
+            var o = self._obj(v, 2)
             return self._on_app(id, self._req_id(o, "fn"), self._req_id(o, "arg"))
         v = self.doc.field(0, "lam")
         if v < 0:
             v = self.doc.field(0, "forallE")
             if v >= 0:
-                var o = self._obj(v)
+                var o = self._obj(v, 4)
                 self._binder_info_ok(o)
                 return self._on_binder(id, E_PI, self._req_id(o, "name"), self._req_id(o, "type"), self._req_id(o, "body"))
         else:
-            var o = self._obj(v)
+            var o = self._obj(v, 4)
             self._binder_info_ok(o)
             return self._on_binder(id, E_LAM, self._req_id(o, "name"), self._req_id(o, "type"), self._req_id(o, "body"))
         v = self.doc.field(0, "const")
         if v >= 0:
-            var o = self._obj(v)
+            var o = self._obj(v, 2)
             var n = self._req_id(o, "name")
             var us = self._req(o, "us")
             if self.doc.kind[us] != 2:
@@ -1646,14 +1683,14 @@ struct Parser[PAR: Bool](Movable):
             return self._on_sort(id, self._uid(v))
         v = self.doc.field(0, "letE")
         if v >= 0:
-            var o = self._obj(v)
+            var o = self._obj(v, 5)
             var nondep = self._req_bool(o, "nondep")
             return self._on_let(
                 id, self._req_id(o, "name"), self._req_id(o, "type"), self._req_id(o, "value"), self._req_id(o, "body"), nondep
             )
         v = self.doc.field(0, "proj")
         if v >= 0:
-            var o = self._obj(v)
+            var o = self._obj(v, 3)
             return self._on_proj(id, self._req_id(o, "typeName"), self._req_u(o, "idx"), self._req_id(o, "struct"))
         v = self.doc.field(0, "natVal")
         if v >= 0:
@@ -1663,12 +1700,18 @@ struct Parser[PAR: Bool](Movable):
             if not self.doc.is_string(v):
                 raise Error("Expr.lit strVal invalid")
             var sp = self.doc.string_span(v)
-            unescape(self.p, sp[0], sp[1], self.scratch)
-            self._on_str(id)
+            unescape(self.p, sp[0], sp[1], self.scratch, self.v32)
+            self._on_str(id, E_STR)
             return
+        if self.v32:
+            v = self.doc.field(0, "byteArrayVal")
+            if v >= 0:
+                self._hex_bytes(v)
+                self._on_str(id, E_BYTES)
+                return
         v = self.doc.field(0, "mdata")
         if v >= 0:
-            var o = self._obj(v)
+            var o = self._obj(v, 2)
             var inner = self._req_id(o, "expr")
             var data = self._req(o, "data")
             if self.doc.kind[data] != T_OBJ:
@@ -1677,13 +1720,46 @@ struct Parser[PAR: Bool](Movable):
             return
         raise Error("Unknown export object")
 
+    def _hex_bytes(mut self, tok: Int) raises:
+        """Put the bytes that a string of lowercase hex digit pairs denotes
+        in self.scratch."""
+        if not self.doc.is_string(tok):
+            raise Error("Expr.lit byteArrayVal invalid")
+        var sp = self.doc.string_span(tok)
+        unescape(self.p, sp[0], sp[1], self.scratch, self.v32)
+        var n = len(self.scratch)
+        if n % 2 != 0:
+            raise Error("Expr.lit byteArrayVal invalid")
+        for i in range(n):
+            var c = self.scratch[i]
+            var v: UInt8
+            if 48 <= c and c <= 57:
+                v = c - 48
+            elif 97 <= c and c <= 102:
+                v = c - 87
+            else:
+                raise Error("Expr.lit byteArrayVal invalid")
+            if i % 2 == 0:
+                self.scratch[i // 2] = v << 4
+            else:
+                self.scratch[i // 2] |= v
+        self.scratch.resize(n // 2, 0)
+
     def _on_nat(mut self, id: UInt64, tok: Int) raises:
         if not self.doc.is_string(tok):
             raise Error("Expr.lit natVal invalid")
         var sp = self.doc.string_span(tok)
+        var p = self.p
         var s = sp[0]
         var e = sp[1]
-        if sp[2] or s == e:
+        if sp[2] and self.v32:
+            unescape(self.p, s, e, self.scratch)
+            p = BytePtr(unsafe_from_address=Int(self.scratch.unsafe_ptr()))
+            s = 0
+            e = len(self.scratch)
+        elif sp[2]:
+            raise Error("Expr.lit natVal invalid")
+        if s == e:
             raise Error("Expr.lit natVal invalid")
         # Accumulate base-10^9 chunks into 32-bit limbs, then pack to 64 bits.
         var limbs32 = List[UInt32]()
@@ -1696,7 +1772,7 @@ struct Parser[PAR: Bool](Movable):
             var take = first if i == s else 9
             var scale = UInt64(1)
             for k in range(take):
-                var c = self.p[unsafe_offset=i + k]
+                var c = p[unsafe_offset=i + k]
                 if c < 48 or c > 57:
                     raise Error("Expr.lit natVal invalid")
                 chunk = chunk * 10 + UInt64(c - 48)
@@ -1719,6 +1795,7 @@ struct Parser[PAR: Bool](Movable):
             j += 2
         while len(limbs) > 0 and limbs[len(limbs) - 1] == 0:
             _ = limbs.pop()
+        _ = len(self.scratch)
         self._on_nat_limbs(id, limbs)
 
     # ------------------------------------------------------------------
@@ -1741,13 +1818,13 @@ struct Parser[PAR: Bool](Movable):
         d.all_len = r[1]
 
     def _decl_axiom(mut self, v: Int) raises:
-        var o = self._obj(v)
+        var o = self._obj(v, 4)
         var d = self._common(o, D_AXIOM)
         d.safety = UNSAFE if self._req_bool(o, "isUnsafe") else SAFE
         self._add_decl(d)
 
     def _decl_def(mut self, v: Int) raises:
-        var o = self._obj(v)
+        var o = self._obj(v, 7)
         var d = self._common(o, D_DEF)
         d.value = self._expr(self._req_id(o, "value"))
         var h = self._req(o, "hints")
@@ -1757,7 +1834,7 @@ struct Parser[PAR: Bool](Movable):
             d.hint = HINT_ABBREV
         elif self.doc.kind[h] == T_OBJ:
             var r = self.doc.field(h, "regular")
-            if r < 0:
+            if r < 0 or (self.v32 and self.doc.num_fields(h) != 1):
                 raise Error("defnInfo invalid")
             # the reference keeps `level.toUInt32`: the value modulo 2^32
             var over = False
@@ -1783,14 +1860,14 @@ struct Parser[PAR: Bool](Movable):
         self._add_decl(d)
 
     def _decl_thm(mut self, v: Int) raises:
-        var o = self._obj(v)
+        var o = self._obj(v, 5)
         var d = self._common(o, D_THM)
         d.value = self._expr(self._req_id(o, "value"))
         self._all(o, d)
         self._add_decl(d)
 
     def _decl_opaque(mut self, v: Int) raises:
-        var o = self._obj(v)
+        var o = self._obj(v, 6)
         var d = self._common(o, D_OPAQUE)
         d.value = self._expr(self._req_id(o, "value"))
         d.safety = UNSAFE if self._req_bool(o, "isUnsafe") else SAFE
@@ -1798,7 +1875,7 @@ struct Parser[PAR: Bool](Movable):
         self._add_decl(d)
 
     def _decl_quot(mut self, v: Int) raises:
-        var o = self._obj(v)
+        var o = self._obj(v, 4)
         var d = self._common(o, D_QUOT)
         var k = self._req(o, "kind")
         if self._str_is(k, "type"):
@@ -1820,7 +1897,7 @@ struct Parser[PAR: Bool](Movable):
         return UInt32(v)
 
     def _decl_inductive(mut self, v: Int) raises:
-        var o = self._obj(v)
+        var o = self._obj(v, 3)
         var types = self._req(o, "types")
         var ctors = self._req(o, "ctors")
         var recs = self._req(o, "recs")
@@ -1830,7 +1907,7 @@ struct Parser[PAR: Bool](Movable):
         self.env.num_blocks += 1
         var e = self.doc.array_first(types)
         while e >= 0:
-            var t = self._obj(e)
+            var t = self._obj(e, 15)
             var d = self._common(t, D_INDUCT)
             d.block = block
             d.n0 = self._small(t, "numParams")
@@ -1842,13 +1919,20 @@ struct Parser[PAR: Bool](Movable):
             d.list_off = r[0]
             d.list_len = r[1]
             d.is_rec = self._req_bool(t, "isRec")
-            d.is_reflexive = self._req_bool(t, "isReflexive")
+            if self.v32:
+                d.impredicative = self._req_bool(t, "isImpredicative")
+                d.k = self._req_bool(t, "isK")
+                d.has_proj = self._req_bool(t, "hasProjections")
+                d.has_eta = self._req_bool(t, "hasEta")
+                d.large_elim = self._req_bool(t, "hasLargeElim")
+            else:
+                d.is_reflexive = self._req_bool(t, "isReflexive")
             d.safety = UNSAFE if self._req_bool(t, "isUnsafe") else SAFE
             self._add_decl(d)
             e = self.doc.array_next(types, e)
         e = self.doc.array_first(ctors)
         while e >= 0:
-            var c = self._obj(e)
+            var c = self._obj(e, 8)
             var d = self._common(c, D_CTOR)
             d.block = block
             d.n0 = self._name(self._req_id(c, "induct"))
@@ -1860,7 +1944,7 @@ struct Parser[PAR: Bool](Movable):
             e = self.doc.array_next(ctors, e)
         e = self.doc.array_first(recs)
         while e >= 0:
-            var r = self._obj(e)
+            var r = self._obj(e, 11)
             var d = self._common(r, D_REC)
             d.block = block
             self._all(r, d)
@@ -1877,7 +1961,7 @@ struct Parser[PAR: Bool](Movable):
             var n = 0
             var x = self.doc.array_first(rules)
             while x >= 0:
-                var ro = self._obj(x)
+                var ro = self._obj(x, 3)
                 self.env.rules.append(self._name(self._req_id(ro, "ctor")))
                 self.env.rules.append(self._small(ro, "nfields"))
                 self.env.rules.append(self._expr(self._req_id(ro, "rhs")))
@@ -1898,11 +1982,14 @@ struct Parser[PAR: Bool](Movable):
         var pos = self.start
         var stop = self.stop
         comptime if not Self.PAR:
+            self.line_no = 1
+            read_format(p, size, self.st)
+            self.v32 = self.st[].v438
+            self.doc.ints_only = self.v32
             pos = find_line_end(p, 0, size)
             if pos >= size:
                 return
             pos += 1
-            self.line_no = 1
             stop = size
         var dropped = pos
         var line = pos
@@ -1955,6 +2042,46 @@ struct Parser[PAR: Bool](Movable):
             self.expr_map = List[UInt32]()
             self.name_map = List[UInt32]()
             self.level_map = List[UInt32]()
+
+
+def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) raises:
+    """Set Store.v438 from the format version in the file's first line. Any
+    line that names no version counts as format 3.1, whose reader skips it."""
+    st[].v438 = False
+    var end = find_line_end(p, 0, size)
+    var doc = JsonDoc()
+    var version = String()
+    var keys = 0
+    try:
+        doc.parse(p, 0, end)
+        var meta = doc.field(0, "meta")
+        var format = doc.field(meta, "format") if meta >= 0 else -1
+        var v = doc.field(format, "version") if format >= 0 else -1
+        if v < 0 or not doc.is_string(v):
+            return
+        var sp = doc.string_span(v)
+        for i in range(sp[0], sp[1]):
+            version += chr(Int(p[unsafe_offset=i]))
+        keys = doc.num_fields(0)
+    except:
+        return
+    var parts = version.split(".")
+    if len(parts) < 2:
+        return
+    var major: Int
+    var minor: Int
+    try:
+        major = Int(String(parts[0]))
+        minor = Int(String(parts[1]))
+    except:
+        return
+    if major > 3 or (major == 3 and minor > 2):
+        raise Error("decline: export format " + version + " is newer than 3.2")
+    if major < 3 or minor < 2:
+        return
+    if keys != 1:
+        raise Error("the meta header has another key")
+    st[].v438 = True
 
 
 @always_inline
