@@ -482,11 +482,13 @@ struct VRec(TrivialRegisterPassable):
 
 @fieldwise_init
 struct SpRec(TrivialRegisterPassable):
-    """A spine: its items' offset, length << 1 | open, and hash."""
+    """A spine: its items' offset, length << 1 | open, the high half of its
+    hash, and the first constant application made with it (or NONE)."""
 
     var off: UInt32
     var lo: UInt32
-    var hash: UInt64
+    var hash: UInt32
+    var first: UInt32
 
 
 @fieldwise_init
@@ -874,7 +876,7 @@ struct FastChecker[V: Bool](Movable):
             for i in range(len(self.sp_gens)):
                 self.sp_gens.unsafe_set(i, 0)
             self.sp_gen = 1
-        self.sps.append(SpRec(0, 0, 0))
+        self.sps.append(SpRec(0, 0, 0, NONE))
         self.clos.clear()
         self.ctab.reset()
         self.lzs.clear()
@@ -1109,6 +1111,26 @@ struct FastChecker[V: Bool](Movable):
             return hit
         return self._mk_new(k, a, b, c, d, open, k1, k2)
 
+    @always_inline
+    def mk_capp(mut self, name: UInt32, ll: UInt32, sp: UInt32) raises -> UInt32:
+        """The application of a constant to spine sp. The first one made with
+        a spine is found through the spine and is not in vtab."""
+        if sp == 0:
+            return self.mk(V_CONST, name, ll, 0, 0, False)
+        ref rec = self.sps.unsafe_get(Int(sp))
+        var open = (rec.lo & 1) != 0
+        var v = rec.first
+        if v == NONE:
+            v = UInt32(len(self.vals))
+            if Int(v) >= self.vlimit:
+                self.fail("value limit")
+            self.vals.append(VRec(V_CONST, open, name, ll, sp, 0, NONE, NONE, NONE, NONE))
+            rec.first = v
+            return v
+        if self.vals.unsafe_get(Int(v)).a == name and self.vals.unsafe_get(Int(v)).b == ll:
+            return v
+        return self.mk(V_CONST, name, ll, sp, 0, open)
+
     @no_inline
     def _mk_new(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool, k1: UInt64, k2: UInt64) raises -> UInt32:
         var id = len(self.vals)
@@ -1228,7 +1250,7 @@ struct FastChecker[V: Bool](Movable):
         var slot = Int(h >> self.sp_shift)
         while self.sp_gens.unsafe_get(slot) == self.sp_gen:
             var id = Int(self.sp_slots.unsafe_get(slot))
-            if self.sps.unsafe_get(id).hash == h and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
+            if self.sps.unsafe_get(id).hash == UInt32(h >> 32) and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
                 var o = Int(self.sps.unsafe_get(id).off)
                 var same = True
                 for i in range(n):
@@ -1244,7 +1266,7 @@ struct FastChecker[V: Bool](Movable):
         var o2 = len(self.sp_items)
         if o2 + n > MAX_ITEMS:
             self.fail("spine item limit")
-        self.sps.append(SpRec(UInt32(o2), (UInt32(n) << 1) | (UInt32(1) if open else UInt32(0)), h))
+        self.sps.append(SpRec(UInt32(o2), (UInt32(n) << 1) | (UInt32(1) if open else UInt32(0)), UInt32(h >> 32), NONE))
         for i in range(n):
             self.sp_items.unsafe_get(o2 + i) = items.unsafe_get(start + i)
         self.sp_items.n = o2 + n
@@ -1268,7 +1290,7 @@ struct FastChecker[V: Bool](Movable):
         var slot = Int(h >> self.sp_shift)
         while self.sp_gens.unsafe_get(slot) == self.sp_gen:
             var id = Int(self.sp_slots.unsafe_get(slot))
-            if self.sps.unsafe_get(id).hash == h and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
+            if self.sps.unsafe_get(id).hash == UInt32(h >> 32) and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
                 var o = Int(self.sps.unsafe_get(id).off)
                 var same = True
                 for i in range(n):
@@ -1284,7 +1306,7 @@ struct FastChecker[V: Bool](Movable):
         var o2 = len(self.sp_items)
         if o2 + n > MAX_ITEMS:
             self.fail("spine item limit")
-        self.sps.append(SpRec(UInt32(o2), (UInt32(n) << 1) | (UInt32(1) if open else UInt32(0)), h))
+        self.sps.append(SpRec(UInt32(o2), (UInt32(n) << 1) | (UInt32(1) if open else UInt32(0)), UInt32(h >> 32), NONE))
         for i in range(n):
             self.sp_items.unsafe_get(o2 + i) = self.stack.unsafe_get(start + i)
         self.sp_items.n = o2 + n
@@ -1299,7 +1321,7 @@ struct FastChecker[V: Bool](Movable):
         self.sp_mask = n - 1
         self.sp_shift -= 1
         for id in range(1, len(self.sps)):
-            var slot = Int(self.sps.unsafe_get(id).hash >> self.sp_shift)
+            var slot = Int((UInt64(self.sps.unsafe_get(id).hash) << 32) >> self.sp_shift)
             while self.sp_gens.unsafe_get(slot) == self.sp_gen:
                 slot = (slot + 1) & self.sp_mask
             self.sp_gens.unsafe_set(slot, self.sp_gen)
@@ -1313,7 +1335,7 @@ struct FastChecker[V: Bool](Movable):
         if k == V_LOCAL:
             return self.mk(V_LOCAL, self.vals.unsafe_get(i).a, sp, 0, 0, True)
         if k == V_CONST:
-            return self.mk(V_CONST, self.vals.unsafe_get(i).a, self.vals.unsafe_get(i).b, sp, 0, so)
+            return self.mk_capp(self.vals.unsafe_get(i).a, self.vals.unsafe_get(i).b, sp)
         var st = self.vals.unsafe_get(i).c
         return self.mk(V_PROJ, self.vals.unsafe_get(i).a, self.vals.unsafe_get(i).b, st, sp, so or self.vals.unsafe_get(Int(st)).open)
 
@@ -1704,7 +1726,7 @@ struct FastChecker[V: Bool](Movable):
                 x = self.ea(x)
             if self.ek(f) == E_CONST:
                 var sp = self.intern_spine_st(base, n)
-                r = self.mk(V_CONST, self.ea(f), self.inst_ll(sub, self.eb(f)) if self.elp(f) else self.eb(f), sp, 0, ((self.sps.unsafe_get(Int(sp)).lo & 1) != 0))
+                r = self.mk_capp(self.ea(f), self.inst_ll(sub, self.eb(f)) if self.elp(f) else self.eb(f), sp)
             else:
                 r = self.apply_st(self.eval(en, sub, f), base, n)
             self.top = base
