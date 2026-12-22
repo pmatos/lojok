@@ -2051,7 +2051,7 @@ def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) r
     var end = find_line_end(p, 0, size)
     var doc = JsonDoc()
     var version = String()
-    var keys = 0
+    var keys: Int
     try:
         doc.parse(p, 0, end)
         var meta = doc.field(0, "meta")
@@ -2081,6 +2081,8 @@ def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) r
         return
     if keys != 1:
         raise Error("the meta header has another key")
+    doc.ints_only = True
+    doc.parse(p, 0, end)
     st[].v438 = True
 
 
