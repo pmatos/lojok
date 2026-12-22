@@ -201,6 +201,17 @@ struct NRec(TrivialRegisterPassable):
 
 
 @fieldwise_init
+struct ProjFn(TrivialRegisterPassable):
+    """A definition fun x1 .. xk => xp.idx: k, p counted from 0, and the
+    structure of the projection."""
+
+    var k: UInt32
+    var pos: UInt32
+    var ind: UInt32
+    var idx: UInt32
+
+
+@fieldwise_init
 struct FieldRec(TrivialRegisterPassable):
     """A definition whose value is `fun x1 .. xk => C a1 .. an` with C a
     constructor of structure `ind` that has np parameters."""
@@ -653,6 +664,9 @@ struct FastChecker[V: Bool](Movable):
     var fldtab: Tab1
     """By definition: 0, or 1 + its index in flds."""
     var flds: List[FieldRec]
+    var pjtab: Tab1
+    """By definition: 0, or 1 + its index in pjs."""
+    var pjs: List[ProjFn]
     var mptab: Tab1
     """By recursor: whether its major premise is a proof (4.38 rules)."""
     var unittab: Tab1
@@ -820,6 +834,8 @@ struct FastChecker[V: Bool](Movable):
         self.str_bytes = tc[].str_bytes
         self.fldtab = Tab1(10)
         self.flds = List[FieldRec]()
+        self.pjtab = Tab1(10)
+        self.pjs = List[ProjFn]()
         self.mptab = Tab1(8)
         self.unittab = Tab1(8)
         self.x_pi_first = self.v438 or getenv("LOJOK_X_PIFIRST").byte_length() > 0
@@ -885,6 +901,8 @@ struct FastChecker[V: Bool](Movable):
         self.inftab.reset()
         self.fldtab.reset()
         self.flds.clear()
+        self.pjtab.reset()
+        self.pjs.clear()
         self.lvtab.reset()
         self.lltab.reset()
         self.eqtab.reset()
@@ -1872,6 +1890,11 @@ struct FastChecker[V: Bool](Movable):
             self._hot_count(i, ll)
         if self.trace:
             self._trace1("unf", v)
+        var pj = self.proj_fn(i, v)
+        if pj != 0:
+            var r = self._unfold_proj(v, pj)
+            self.vals.unsafe_get(Int(v)).unf = r
+            return r
         var body = self.deltab.get(UInt64(i), UInt64(ll))
         if body == NONE:
             if self.dbg:
@@ -1885,6 +1908,81 @@ struct FastChecker[V: Bool](Movable):
         self.give(l^)
         self.vals.unsafe_get(Int(v)).unf = r
         return r
+
+    @always_inline
+    def proj_fn(mut self, i: UInt32, v: UInt32) raises -> UInt32:
+        """1 + the index in pjs of definition i, if it is a projection
+        function and v gives it all its arguments, else 0."""
+        var r = self.pjtab.get(UInt64(i))
+        if r == NONE:
+            r = self._proj_fn_rec(i)
+        if r != 0 and Int(self.pjs.unsafe_get(Int(r - 1)).k) > self.nargs(v):
+            return 0
+        return r
+
+    @no_inline
+    def _proj_fn_rec(mut self, i: UInt32) raises -> UInt32:
+        var x = self.tc[].decl(i).value
+        var k: UInt32 = 0
+        while self.s[].kind(x) == E_LAM:
+            x = self.s[].b(x)
+            k += 1
+        var r: UInt32 = 0
+        if self.s[].kind(x) == E_PROJ:
+            var y = self.s[].a(x)
+            if self.s[].kind(y) == E_BVAR and self.s[].a(y) < k:
+                self.pjs.append(ProjFn(k, k - 1 - self.s[].a(y), self.s[].b(x), self.s[].c(x)))
+                r = UInt32(len(self.pjs))
+        self.pjtab.put(UInt64(i), r)
+        return r
+
+    def _unfold_proj(mut self, v: UInt32, pj: UInt32) raises -> UInt32:
+        """The unfolding of v, whose head is projection function pj."""
+        var g = self.pjs.unsafe_get(Int(pj - 1))
+        var sv = self.arg(v, Int(g.pos))
+        var k = Int(g.k)
+        var n = self.nargs(v) - k
+        var f = self.proj(g.ind, g.idx, sv) if n == 0 or self.kind(sv) == V_CONST else NONE
+        if n == 0:
+            return f
+        var base = self._reserve(n)
+        for j in range(n):
+            self.stack.unsafe_set(base + j, self.arg(v, k + j))
+        var r: UInt32
+        if f != NONE:
+            r = self.apply_st(f, base, n)
+        else:
+            var sp = self.intern_spine_st(base, n)
+            r = self.mk(V_PROJ, g.ind, g.idx, sv, sp, self._vopen(sv) or (self.sps.unsafe_get(Int(sp)).lo & 1) != 0)
+        self.top = base
+        return r
+
+    def unfold_step(mut self, v: UInt32) raises -> UInt32:
+        """unfold for whnf. A projection function applied to a structure that
+        reduces to a constructor gives the field at once."""
+        if not self.deriving and self.vals.unsafe_get(Int(v)).unf == NONE:
+            var i = self.is_delta(v)
+            var pj = self.proj_fn(i, v) if i != NONE else UInt32(0)
+            if pj != 0:
+                var g = self.pjs.unsafe_get(Int(pj - 1))
+                var f = self.reduce_proj(self.arg(v, Int(g.pos)), g.ind, g.idx)
+                if f == NONE:
+                    return self._unfold_proj(v, pj)
+                var k = Int(g.k)
+                var n = self.nargs(v) - k
+                if n > 0:
+                    var base = self._reserve(n)
+                    for j in range(n):
+                        self.stack.unsafe_set(base + j, self.arg(v, k + j))
+                    f = self.apply_st(f, base, n)
+                    self.top = base
+                comptime if Self.V:
+                    if self.fv_on and self._fv_pick():
+                        var w = self.unfold(v)
+                        if w == NONE or not self._fv_same(w, f):
+                            self._fv_mismatch("projection", v, f)
+                return f
+        return self.unfold_rule(v) if self.x_rules else self.unfold(v)
 
     # ------------------------------------------------------------------
     # reduction
@@ -1951,7 +2049,7 @@ struct FastChecker[V: Bool](Movable):
                 break
             if self.deriving and self._vopen(t1) and self.kind(t1) == V_CONST and self.is_nat_op(self._va(t1)):
                 return t1
-            var u = self.unfold_rule(t1) if self.x_rules else self.unfold(t1)
+            var u = self.unfold_step(t1)
             if u == NONE:
                 r = t1
                 break
@@ -2021,7 +2119,7 @@ struct FastChecker[V: Bool](Movable):
                         var f = self.field_of(c, i, sname, idx)
                         if f != NONE:
                             return f
-                        u = self.unfold_rule(c) if self.x_rules else self.unfold(c)
+                        u = self.unfold_step(c)
                         if u == NONE:
                             break
                     c = u
