@@ -1313,6 +1313,22 @@ struct FastChecker[V: Bool](Movable):
         self.etab.put(k1, id)
         return id
 
+    @always_inline
+    def _reads0(mut self, b: UInt32) raises -> Bool:
+        """Whether the binder body b reads its own variable."""
+        if self.s[].lbr(b) == 0:
+            return False
+        var m = self.sup(b)
+        return (m & 1) != 0 or (m >> 63) != 0
+
+    @always_inline
+    def _bind(mut self, env: UInt32, x: UInt32, b: UInt32) raises -> UInt32:
+        """env for the binder body b with x bound, or the dummy when b never
+        reads it, or nothing when b is closed."""
+        if self.s[].lbr(b) == 0:
+            return 0
+        return self.push(env, x if self._reads0(b) else self.dummy)
+
     def env_get(self, env: UInt32, i: UInt32) raises -> UInt32:
         """Slot i of env. Jump pointers make this logarithmic in i."""
         var n = self.e_size.unsafe_get(Int(env))
@@ -2312,7 +2328,7 @@ struct FastChecker[V: Bool](Movable):
             if mode == CHECK:
                 var d0 = self.depth
                 var x = self.enter(dom)
-                _ = self.infer(self.push(en, x), sub, self.s[].b(e), CHECK)
+                _ = self.infer(self._bind(en, x, self.s[].b(e)), sub, self.s[].b(e), CHECK)
                 self.depth = d0
             r = self.mk_pi(dom, self.clo(en, sub, self.s[].b(e), True))
         elif k == E_PI:
@@ -2320,7 +2336,7 @@ struct FastChecker[V: Bool](Movable):
             var dom = self.eval(en, sub, self.s[].a(e))
             var d0 = self.depth
             var x = self.enter(dom)
-            var s2 = self.ensure_sort(self.infer(self.push(en, x), sub, self.s[].b(e), mode))
+            var s2 = self.ensure_sort(self.infer(self._bind(en, x, self.s[].b(e)), sub, self.s[].b(e), mode))
             self.depth = d0
             r = self.mk_sort(mk_imax(self.s, s1, s2))
         elif k == E_LET:
@@ -2449,8 +2465,11 @@ struct FastChecker[V: Bool](Movable):
 
     def infer_app(mut self, env: UInt32, sub: UInt32, e: UInt32, mode: UInt64) raises -> UInt32:
         var args = self.take()
-        var f = e
-        while self.s[].kind(f) == E_APP:
+        args.append(self.s[].b(e))
+        var f = self.s[].a(e)
+        # a shared partial application is inferred on its own, so its other
+        # uses find the result
+        while self.s[].kind(f) == E_APP and self.s[].c(f) < 2:
             args.append(self.s[].b(f))
             f = self.s[].a(f)
         var i = len(args)
@@ -2546,8 +2565,8 @@ struct FastChecker[V: Bool](Movable):
             var x = self.enter(dom)
             var c = self._vb(ty)
             ty = self.inst(c, x if self.uses_arg(c) else self.dummy)
-            env = self.push(env, x)
             e = self.s[].b(e)
+            env = self._bind(env, x, e)
         var at = self.infer(env, sub, e, CHECK)
         if at != ty and not self.def_eq(at, ty):
             self.fail("application type mismatch")
