@@ -84,7 +84,60 @@ comptime DEP_MANY: UInt32 = 1 << 31
 """In a node's dependency summary: the node names several declarations."""
 
 
+struct Prelude(Copyable, Movable):
+    """What lojok.prelude found out about the export's own prelude: which
+    literals have a type and which operations are computed natively. By
+    default none."""
+
+    var nat_ok: Bool
+    var str_ok: Bool
+    var bytes_ok: Bool
+    var nat_at: UInt32
+    """The last declaration a literal of the kind needs, or NONE when that
+    is to be looked up at each use."""
+    var str_at: UInt32
+    var bytes_at: UInt32
+    var str_bytes: Bool
+    """`String.ofList` is Lean's, so a string's first field is its UTF-8
+    encoding, which the 4.38 rules use directly."""
+    var ops: List[Bool]
+    """For each of TypeChecker.nat_bin_ops."""
+    var bytes_size: Bool
+    var bytes_get: Bool
+
+    def __init__(out self):
+        self.nat_ok = False
+        self.str_ok = False
+        self.bytes_ok = False
+        self.nat_at = NONE
+        self.str_at = NONE
+        self.bytes_at = NONE
+        self.str_bytes = False
+        self.ops = List[Bool]()
+        self.bytes_size = False
+        self.bytes_get = False
+
+    def types_only(self) -> Self:
+        """For an environment built up in another order: only the types."""
+        var p = Self()
+        p.nat_ok = self.nat_ok
+        p.str_ok = self.str_ok
+        p.bytes_ok = self.bytes_ok
+        return p^
+
+    def summary(self) -> String:
+        var n = 0
+        for x in self.ops:
+            n += 1 if x else 0
+        return (
+            "nat " + String(Int(self.nat_ok)) + " string " + String(Int(self.str_ok))
+            + " bytes " + String(Int(self.bytes_ok)) + " string_bytes " + String(Int(self.str_bytes))
+            + " nat_ops " + String(n) + " bytes_ops " + String(Int(self.bytes_size) + Int(self.bytes_get))
+        )
+
+
 struct Env(Copyable, Movable):
+    var prelude: Prelude
     var decls: List[Decl]
     var ids: List[UInt32]
     """Shared pool for level parameters, `all` lists and constructor lists."""
@@ -118,6 +171,7 @@ struct Env(Copyable, Movable):
     """Those constants by name (see find_const)."""
 
     def __init__(out self):
+        self.prelude = Prelude()
         self.decls = List[Decl]()
         self.ids = List[UInt32]()
         self.rules = List[UInt32]()

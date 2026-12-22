@@ -65,7 +65,8 @@ These are not negotiable. A false accept is the worst possible outcome.
 - Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora. On the corpora use `--verify-fresh 1` (recomputation against empty caches) together with `--verify-shallow 1`, and on `tests/` also `--verify-caches` (recomputation without caches). Where a fresh run cannot finish (reachability, a few mathlib declarations), add `--verify-budget 10000` and report the abandoned count. With `-j N` the verify modes run on N checker threads; `LOJOK_SHARD=K/N` can still split a run across processes. Each mode misses a kind of bug that another finds; see [docs/m4-parity.md](docs/m4-parity.md) and [docs/m5-scale.md](docs/m5-scale.md).
 - Every soundness change runs the full reject suite. A false accept only shows up on input that must be rejected.
 - Treat the input as untrusted. Bounds-check every id, count and offset.
-- Do not add native reduction for anything the official kernel does not accelerate. The official kernel accelerates only Nat and String literals.
+- Do not add native reduction for anything the official kernel does not accelerate. The official kernel accelerates only Nat, String and ByteArray literals.
+- Never trust a constant by its name alone. lojok uses literals and native operations only when the file's own definitions justify them, and so deliberately rejects some files that `leanchecker` accepts. See "Trusted names" in [docs/m3-inductive.md](docs/m3-inductive.md).
 
 ## Parallelism rules
 
@@ -110,6 +111,9 @@ LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whos
 LOJOK_REORDER=0 build/lojok FILE   # check in file order instead of dependency order (-j 1)
 scripts/pgo.sh build [OUT]          # profile-guided build with pgo/lojok.profdata (arena-build.sh does this)
 scripts/pgo-train.sh                # retrain pgo/lojok.profdata with nixpkgs' LLVM 23 (D7), in Docker
+build/lojok --prelude-digests FILE  # digests of the file's native operations
+scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
+scripts/gen_prelude_tests.py        # rewrite tests/prelude
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker for the file's format (cached)
 scripts/gen_challenge.py [PROBLEM...]    # Lean Kernel Challenge examples -> tests/generated/challenge
 scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecker v4.37.0

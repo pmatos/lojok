@@ -8,8 +8,7 @@
 # 2026-12-02: number forms, string decoding and large numbers as the reference parses them, and a generated recursor the export lacks
 # Decoded JSON keys and duplicate checks inside ignored objects
 # Records replay reaches by name rather than by export line
-# Arena entries: the tarball and corner cases at arena commit 54aba96, without
-# bad-prelude/, which the arena entry declines.
+# Arena entries: the tarball and corner cases at arena commit 54aba96
 tests/arena/bad/bugs/closure-level-subst.ndjson
 tests/arena/bad/bugs/const-level-arity.ndjson
 tests/arena/bad/bugs/constlevels.ndjson
@@ -846,3 +845,86 @@ tests/v438/load_wide_rec_numParams.ndjson
 tests/v438/load_win_app_exp.ndjson
 tests/v438/load_win_app_extra_inner_key.ndjson
 tests/v438/load_win_lam_exp.ndjson
+# Files whose own prelude is not, or not quite, the one of Lean
+tests/arena/bad/bad-prelude/forged-bool-swapped-beq-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-beq-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-div-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-gcd-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-land-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-mod-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-mul-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-pow-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-shiftleft-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-sub-false.ndjson
+tests/arena/bad/bad-prelude/forged-nat-xor-false.ndjson
+tests/arena/bad/bad-prelude/forged-quot-def-prereq.ndjson
+tests/arena/bad/bad-prelude/forged-quot-mk-axiom-prereq.ndjson
+tests/arena/bad/bad-prelude/nat-add-native.ndjson
+tests/arena/bad/bad-prelude/nat-as-axiom-lit.ndjson
+tests/arena/bad/bad-prelude/nat-as-def-lit.ndjson
+tests/arena/bad/bad-prelude/nat-in-prop-lit.ndjson
+tests/arena/bad/bad-prelude/nat-one-ctor-lit.ndjson
+tests/arena/bad/bad-prelude/nat-swapped-ctor-order-lit.ndjson
+tests/arena/bad/bad-prelude/nat-univ-poly-lit.ndjson
+tests/arena/bad/bad-prelude/nat-wrong-ctor-names-lit.ndjson
+tests/arena/bad/bad-prelude/nat-zero-ctors-lit.ndjson
+tests/arena/bad/bad-prelude/str-empty-type-lit.ndjson
+tests/arena/bad/bad-prelude/str-wrong-ctor-lit.ndjson
+tests/arena/bad/bad-prelude/unsafe-nat-false.ndjson
+tests/arena/bad/bad-prelude/unsafe-string-false.ndjson
+tests/prelude/bytes_axiom_32.ndjson
+tests/prelude/forged_add_31.ndjson
+tests/prelude/forged_add_32.ndjson
+tests/prelude/forged_beq_31.ndjson
+tests/prelude/forged_beq_32.ndjson
+tests/prelude/forged_ble_31.ndjson
+tests/prelude/forged_ble_32.ndjson
+tests/prelude/forged_bytes_get_32.ndjson
+tests/prelude/forged_bytes_size_32.ndjson
+tests/prelude/forged_div_31.ndjson
+tests/prelude/forged_div_32.ndjson
+tests/prelude/forged_gcd_31.ndjson
+tests/prelude/forged_gcd_32.ndjson
+tests/prelude/forged_land_31.ndjson
+tests/prelude/forged_land_32.ndjson
+tests/prelude/forged_lor_31.ndjson
+tests/prelude/forged_lor_32.ndjson
+tests/prelude/forged_mod_31.ndjson
+tests/prelude/forged_mod_32.ndjson
+tests/prelude/forged_mul_31.ndjson
+tests/prelude/forged_mul_32.ndjson
+tests/prelude/forged_oflist_32.ndjson
+tests/prelude/forged_pow_31.ndjson
+tests/prelude/forged_pow_32.ndjson
+tests/prelude/forged_pred_31.ndjson
+tests/prelude/forged_pred_32.ndjson
+tests/prelude/forged_shiftLeft_31.ndjson
+tests/prelude/forged_shiftLeft_32.ndjson
+tests/prelude/forged_shiftRight_31.ndjson
+tests/prelude/forged_shiftRight_32.ndjson
+tests/prelude/forged_sub_31.ndjson
+tests/prelude/forged_sub_32.ndjson
+tests/prelude/forged_xor_31.ndjson
+tests/prelude/forged_xor_32.ndjson
+tests/prelude/nat_binary_succ_31.ndjson
+tests/prelude/nat_binary_succ_32.ndjson
+tests/prelude/nat_no_literal_31.ndjson
+tests/prelude/nat_no_literal_32.ndjson
+tests/prelude/nat_third_ctor_31.ndjson
+tests/prelude/nat_third_ctor_32.ndjson
+tests/prelude/native_ops_31.ndjson
+tests/prelude/native_ops_32.ndjson
+tests/prelude/optparam_not_id_31.ndjson
+tests/prelude/optparam_not_id_32.ndjson
+tests/prelude/own_add_31.ndjson
+tests/prelude/own_add_32.ndjson
+tests/prelude/own_add_wrong_31.ndjson
+tests/prelude/own_add_wrong_32.ndjson
+tests/prelude/str_const_oflist_31.ndjson
+tests/prelude/str_const_oflist_32.ndjson
+tests/prelude/str_no_oflist_31.ndjson
+tests/prelude/str_no_oflist_32.ndjson
+tests/prelude/str_oflist_type_31.ndjson
+tests/prelude/str_oflist_type_32.ndjson
+tests/prelude/str_opaque_31.ndjson
+tests/prelude/str_opaque_32.ndjson

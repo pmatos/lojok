@@ -1,0 +1,14 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.2.0"},"format":{"version":"3.2.0"},"lean":{"githash":"4b0b4e960f459d46bcc702df65fcda065cba602f","version":"4.38.0-rc1"}}}
+{"in":1,"str":{"pre":0,"str":"Nat"}}
+{"in":2,"str":{"pre":1,"str":"zero"}}
+{"in":3,"str":{"pre":1,"str":"succ"}}
+{"in":4,"str":{"pre":1,"str":"more"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":1}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"in":5,"str":{"pre":0,"str":"x"}}
+{"ie":2,"forallE":{"name":5,"type":1,"body":1,"binderInfo":"default"}}
+{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1],"ctors":[2,3,4],"numNested":0,"isRec":true,"isUnsafe":false,"isImpredicative":false,"isK":false,"hasProjections":false,"hasEta":false,"hasLargeElim":true}],"ctors":[{"name":2,"levelParams":[],"type":1,"induct":1,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false},{"name":3,"levelParams":[],"type":2,"induct":1,"cidx":1,"numParams":0,"numFields":1,"isUnsafe":false},{"name":4,"levelParams":[],"type":1,"induct":1,"cidx":2,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[]}}
+{"in":6,"str":{"pre":0,"str":"n"}}
+{"ie":3,"natVal":"1"}
+{"def":{"name":6,"levelParams":[],"type":1,"value":3,"hints":{"regular":1},"safety":"safe","all":[6]}}

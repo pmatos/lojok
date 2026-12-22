@@ -234,7 +234,7 @@ lojok's fast engine leaves out partial struct eta and the recursor eta rule. It 
 
 Where lojok declines although v4.38.0-rc1 decides: a reference to a later declaration, a generated constant the export lacks, JSON nested more than 64 levels, and a nested occurrence that matches an earlier one but may differ in binder names, which the loader drops.
 
-The `bad-prelude/` tests forge definitions such as `Nat.add`. `leanchecker` trusts the prelude and the arena's entry for it declines them. lojok makes the same assumption: it accepts 20 of the 26, so its entry declines the group too.
+The `bad-prelude/` tests forge definitions such as `Nat.add`. `leanchecker` trusts the prelude, and the arena's entry for it declines them. lojok checks the prelude and rejects all 26; see [Trusted names](m3-inductive.md#trusted-names).
 
 ## Ideas ranked for lojok
 

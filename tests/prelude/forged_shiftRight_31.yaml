@@ -1,0 +1,2 @@
+outcome: reject
+# False from a Nat.shiftRight that ignores its arguments

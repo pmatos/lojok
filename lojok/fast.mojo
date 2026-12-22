@@ -551,6 +551,8 @@ struct FastChecker[V: Bool](Movable):
     var infp: PCache
     var v438: Bool
     """TypeChecker.v438."""
+    var str_bytes: Bool
+    """TypeChecker.str_bytes."""
     var mptab: Tab1
     """By recursor: whether its major premise is a proof (4.38 rules)."""
     var unittab: Tab1
@@ -725,6 +727,7 @@ struct FastChecker[V: Bool](Movable):
         self.x_redex = getenv("LOJOK_X_NOREDEX").byte_length() == 0
         self.x_cheap_proj = getenv("LOJOK_X_CHEAPPROJ").byte_length() > 0
         self.v438 = tc[].v438
+        self.str_bytes = tc[].str_bytes
         self.mptab = Tab1(8)
         self.unittab = Tab1(8)
         self.x_pi_first = self.v438 or getenv("LOJOK_X_PIFIRST").byte_length() > 0
@@ -1857,7 +1860,7 @@ struct FastChecker[V: Bool](Movable):
         else:
             var c = self.whnf_core_cheap(self._vc(v))
             var f = NONE
-            if self.v438 and (self.kind(c) == V_STR or self.kind(c) == V_BYTES):
+            if self.kind(c) == V_BYTES or (self.kind(c) == V_STR and self.str_bytes):
                 f = self.lit_proj(c, self._va(v), self._vb(v))
             elif self.kind(c) == V_STR:
                 c = self.whnf_core_cheap(self.str_to_ctor(c))
@@ -1877,7 +1880,7 @@ struct FastChecker[V: Bool](Movable):
 
     def reduce_proj(mut self, st: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
         var c = self.whnf(st)
-        if self.v438 and (self.kind(c) == V_STR or self.kind(c) == V_BYTES):
+        if self.kind(c) == V_BYTES or (self.kind(c) == V_STR and self.str_bytes):
             return self.lit_proj(c, sname, idx)
         if self.kind(c) == V_STR:
             c = self.whnf(self.str_to_ctor(c))
@@ -2092,7 +2095,7 @@ struct FastChecker[V: Bool](Movable):
         var mk = self.kind(major)
         if mk == V_NAT:
             major = self.nat_to_ctor(major)
-        elif mk == V_STR and not self.v438:
+        elif mk == V_STR and not self.str_bytes:
             major = self.whnf(self.str_to_ctor(major))
         else:
             major = self.to_ctor_when_structure(d, major)
@@ -2216,7 +2219,7 @@ struct FastChecker[V: Bool](Movable):
         if self.kind(w) == V_NAT:
             return (True, self.nat_limbs(w))
         if (
-            self.kind(w) == V_CONST and self._va(w) == self.tc[].n_nat_zero
+            self.kind(w) == V_CONST and self._va(w) == self.tc[].match_zero
             and self._vb(w) == 0 and self.nargs(w) == 0
         ):
             return (True, List[UInt64]())
@@ -2237,7 +2240,7 @@ struct FastChecker[V: Bool](Movable):
                 if self.kind(ba) != V_BYTES:
                     return NONE
                 return self.nat_value(nat_small(UInt64(self.s[].str_len[Int(self._va(ba))])))
-            if name != self.tc[].n_nat_succ:
+            if name != self.tc[].match_succ:
                 return NONE
             var x = self.nat_val(self.arg(v, 0))
             if not x[0]:
@@ -2439,11 +2442,17 @@ struct FastChecker[V: Bool](Movable):
             var sv = self.eval(en, sub, self.s[].a(e))
             r = self.proj_type(self.s[].b(e), self.s[].c(e), sv)
         elif k == E_NAT:
+            if not self.tc[].cur > self.tc[].nat_at:
+                self.tc[].need_literal(E_NAT)
             self.tc[].check_nat_size(nat_size_bytes(lit_limbs(self.s, e)))
             r = self.mk_const(self.tc[].n_nat, 0)
         elif k == E_STR:
+            if not self.tc[].cur > self.tc[].str_at:
+                self.tc[].need_literal(E_STR)
             r = self.mk_const(self.tc[].n_string, 0)
         elif k == E_BYTES:
+            if not self.tc[].cur > self.tc[].bytes_at:
+                self.tc[].need_literal(E_BYTES)
             r = self.mk_const(self.tc[].n_bytes, 0)
         else:
             self.fail("unexpected expression kind")
@@ -3113,14 +3122,14 @@ struct FastChecker[V: Bool](Movable):
     def is_nat_zero(self, v: UInt32) -> Bool:
         if self.kind(v) == V_NAT:
             return self._va(v) == 0 and self._vb(v) == 0
-        return self.is_named(v, self.tc[].n_nat_zero) and self._vb(v) == 0 and self.nargs(v) == 0
+        return self.is_named(v, self.tc[].match_zero) and self._vb(v) == 0 and self.nargs(v) == 0
 
     def nat_pred(mut self, v: UInt32) raises -> UInt32:
         if self.kind(v) == V_NAT:
             if self._va(v) == 0 and self._vb(v) == 0:
                 return NONE
             return self.nat_value(nat_sub(self.nat_limbs(v), nat_small(1)))
-        if self.is_named(v, self.tc[].n_nat_succ) and self._vb(v) == 0 and self.nargs(v) == 1:
+        if self.is_named(v, self.tc[].match_succ) and self._vb(v) == 0 and self.nargs(v) == 1:
             return self.arg(v, 0)
         return NONE
 
@@ -3250,7 +3259,7 @@ struct FastChecker[V: Bool](Movable):
     def proj_core(mut self, c: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
         """reduce_proj_core: the field when c is a constructor application."""
         var x = c
-        if self.v438 and (self.kind(x) == V_STR or self.kind(x) == V_BYTES):
+        if self.kind(x) == V_BYTES or (self.kind(x) == V_STR and self.str_bytes):
             return self.lit_proj(x, sname, idx)
         if self.kind(x) == V_STR:
             x = self.whnf(self.str_to_ctor(x))
@@ -3887,7 +3896,7 @@ struct FastChecker[V: Bool](Movable):
 
     def guard_match(mut self, w0: UInt32, start: Int, n: Int) raises -> UInt32:
         var w = w0
-        if self.kind(w) == V_STR and not self.v438:
+        if self.kind(w) == V_STR and not self.str_bytes:
             w = self.whnf(self.str_to_ctor(w))
         if self.kind(w) == V_NAT:
             var zero = self._va(w) == 0 and self._vb(w) == 0
