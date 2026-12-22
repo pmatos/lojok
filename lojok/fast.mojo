@@ -20,7 +20,7 @@ from std.sys import size_of
 from std.time import perf_counter_ns
 
 from std.sys import exit
-from lojok.io import drop_pages, release, reserve
+from lojok.io import reserve, release
 from lojok.env import Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_CTOR, D_INDUCT, D_REC, HINT_REGULAR
 from lojok.expr import has_loose_bvar, level_list_items, has_lparam, show
 from lojok.kernel import TypeChecker, L_TRUE, L_FALSE, L_UNDEF, R_CONTINUE, R_UNKNOWN, R_EQUAL, R_DIFF
@@ -165,15 +165,16 @@ struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
         self.p[unsafe_offset=i] = v
 
     @no_inline
-    def zero(self):
-        """All records zero again. The pages of a large array go back to the
-        system, which hands out zeroed ones when they are next touched."""
+    def zero(mut self):
+        """All records zero again. A large array gets fresh memory, whose
+        pages the system zeroes when they are first touched."""
         var bytes = self.n * size_of[Self.T]()
-        var whole = bytes // 4096 * 4096 if bytes > (1 << 16) else 0
-        if whole > 0:
-            drop_pages(Int(self.p), whole)
+        if bytes > (1 << 16):
+            release(Int(self.p), bytes)
+            self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(bytes))
+            return
         var q = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=Int(self.p))
-        for i in range(whole, bytes):
+        for i in range(bytes):
             q[unsafe_offset=i] = 0
 
 
