@@ -47,7 +47,7 @@ from lojok.nat import (
 )
 from lojok.store import (
     Store, ScratchMark, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT,
-    E_STR, E_PROJ, E_FVAR,
+    E_STR, E_BYTES, E_PROJ, E_FVAR,
 )
 
 comptime EPtr = Pointer[Env, MutUntrackedOrigin]
@@ -135,6 +135,8 @@ struct TypeChecker(Movable):
     var whnf_cache: Dict[UInt32, UInt32]
     var unfold_cache: Dict[UInt32, UInt32]
     var rhs_cache: Dict[UInt64, UInt32]
+    var unit_cache: Dict[UInt32, Bool]
+    """is_unit_like by type (4.38 rules)."""
     var success: Set[UInt64]
     var failure: Set[UInt64]
     var eager: Bool
@@ -149,6 +151,7 @@ struct TypeChecker(Movable):
     var sv_whnf: Dict[UInt32, UInt32]
     var sv_unfold: Dict[UInt32, UInt32]
     var sv_rhs: Dict[UInt64, UInt32]
+    var sv_unit: Dict[UInt32, Bool]
     var sv_success: Set[UInt64]
     var sv_failure: Set[UInt64]
     var vdepth: Int
@@ -171,6 +174,8 @@ struct TypeChecker(Movable):
     """Nat literal operations computed, and how many had an operand or
     result of more than one 64-bit limb (the GMP path)."""
     var nat_big_ops: Int
+    var v438: Bool
+    """Store.v438: check by the rules of the 4.38 kernel."""
     # names the kernel treats specially
     var n_bool_true: UInt32
     var n_eager: UInt32
@@ -185,6 +190,12 @@ struct TypeChecker(Movable):
     var n_char_of_nat: UInt32
     var n_list_cons: UInt32
     var n_list_nil: UInt32
+    var n_array_mk: UInt32
+    var n_uint8: UInt32
+    var n_uint8_of_nat: UInt32
+    var n_bytes: UInt32
+    var n_bytes_size: UInt32
+    var n_bytes_get: UInt32
     var n_quot: UInt32
     var n_quot_mk: UInt32
     var n_quot_lift: UInt32
@@ -209,6 +220,9 @@ struct TypeChecker(Movable):
     """Whether a term mentions one of the occ_len type names of the block
     being checked (inductive._mentions_any)."""
     var occ_len: Int
+    var binder_match: Bool
+    """The block has a nested occurrence taken for an earlier one although
+    their binder names, which the loader drops, may differ (4.38 rules)."""
     var tmp_base: Int
     """Ids of generated constants never repeat (TMP_BIT + tmp_base + index),
     so the fast engine's caches, keyed by constant id, outlive a block."""
@@ -249,6 +263,7 @@ struct TypeChecker(Movable):
         self.whnf_cache = Dict[UInt32, UInt32]()
         self.unfold_cache = Dict[UInt32, UInt32]()
         self.rhs_cache = Dict[UInt64, UInt32]()
+        self.unit_cache = Dict[UInt32, Bool]()
         self.success = Set[UInt64]()
         self.failure = Set[UInt64]()
         self.eager = False
@@ -266,6 +281,7 @@ struct TypeChecker(Movable):
         self.sv_whnf = Dict[UInt32, UInt32]()
         self.sv_unfold = Dict[UInt32, UInt32]()
         self.sv_rhs = Dict[UInt64, UInt32]()
+        self.sv_unit = Dict[UInt32, Bool]()
         self.sv_success = Set[UInt64]()
         self.sv_failure = Set[UInt64]()
         self.vdepth = 0
@@ -283,6 +299,7 @@ struct TypeChecker(Movable):
         self.nat_max = nat_max_size()
         self.nat_ops = 0
         self.nat_big_ops = 0
+        self.v438 = s[].v438
         self.n_bool_true = intern_name(s, "Bool.true")
         self.n_eager = intern_name(s, "eagerReduce")
         self.n_nat_zero = intern_name(s, "Nat.zero")
@@ -301,6 +318,12 @@ struct TypeChecker(Movable):
         self.n_char_of_nat = intern_name(s, "Char.ofNat")
         self.n_list_cons = intern_name(s, "List.cons")
         self.n_list_nil = intern_name(s, "List.nil")
+        self.n_array_mk = intern_name(s, "Array.mk")
+        self.n_uint8 = intern_name(s, "UInt8")
+        self.n_uint8_of_nat = intern_name(s, "UInt8.ofNat")
+        self.n_bytes = intern_name(s, "ByteArray")
+        self.n_bytes_size = intern_name(s, "ByteArray.size")
+        self.n_bytes_get = intern_name(s, "ByteArray.getAsNat!")
         self.n_quot = intern_name(s, "Quot")
         self.n_quot_mk = intern_name(s, "Quot.mk")
         self.n_quot_lift = intern_name(s, "Quot.lift")
@@ -317,6 +340,7 @@ struct TypeChecker(Movable):
         self.n_dontcare = intern_name(s, "dontcare")
         self.engine = 0
         self.fast = 0
+        self.binder_match = False
         self.tmp_base = 0
         self.occ_memo = Dict[UInt32, Bool]()
         self.occ_len = -1
@@ -327,7 +351,14 @@ struct TypeChecker(Movable):
         self.ll_zero = s[].level_list(zero)
         # only a quotient record named `Quot` adds the quotient
         self.quot_index = env[].lookup(self.n_quot)
-        if self.quot_index != NONE:
+        if self.v438:
+            # any quotient record adds it
+            self.quot_index = NONE
+            for i in range(len(env[].decls)):
+                if env[].decls[i].kind == D_QUOT:
+                    self.quot_index = UInt32(i)
+                    break
+        elif self.quot_index != NONE:
             var q = env[].decls[Int(self.quot_index)]
             if q.kind != D_QUOT or q.quot_kind != QUOT_TYPE:
                 self.quot_index = NONE
@@ -394,6 +425,7 @@ struct TypeChecker(Movable):
         self.whnf_cache = Dict[UInt32, UInt32]()
         self.unfold_cache = Dict[UInt32, UInt32]()
         self.rhs_cache = Dict[UInt64, UInt32]()
+        self.unit_cache = Dict[UInt32, Bool]()
         self.success = Set[UInt64]()
         self.failure = Set[UInt64]()
 
@@ -471,7 +503,16 @@ struct TypeChecker(Movable):
             if t:
                 return TMP_BIT + UInt32(self.tmp_base + t.value())
         var i = self.env[].lookup(name)
-        if name == self.n_quot_mk or name == self.n_quot_lift or name == self.n_quot_ind:
+        if self.v438 and self.quot_index != NONE and self.is_quot_name(name):
+            # the first quotient record adds all four constants
+            if self.quot_init:
+                if i == NONE:
+                    self.unsupported("reference to a quotient constant the export lacks")
+                return i
+            if self.quot_index > self.cur:
+                self.forward_refs += 1
+            self.unsupported("quotient constant used before the quotient is checked")
+        elif not self.v438 and (name == self.n_quot_mk or name == self.n_quot_lift or name == self.n_quot_ind):
             # LeanChecker removes these three names, whatever their records
             # are; adding `Quot` adds them all and checks them against the
             # export (check_quot)
@@ -501,6 +542,9 @@ struct TypeChecker(Movable):
             self.forward_refs += 1
             self.unsupported("reference to a later declaration")
         return i
+
+    def is_quot_name(self, name: UInt32) -> Bool:
+        return name == self.n_quot or name == self.n_quot_mk or name == self.n_quot_lift or name == self.n_quot_ind
 
     def get_const(mut self, name: UInt32) raises -> Decl:
         var i = self.find_const(name)
@@ -576,6 +620,16 @@ struct TypeChecker(Movable):
         return instantiate_lparams(self.s, d.value, self.decl_lparams(d), self.levels(ll))
 
     def is_non_rec_structure(mut self, name: UInt32) raises -> Bool:
+        """Whether the type has structure eta."""
+        if self.v438:
+            var i = self.find_const(name)
+            if i == NONE:
+                return False
+            var ind = self.decl(i)
+            if ind.kind != D_INDUCT:
+                return False
+            self.note_metadata(ind)
+            return ind.has_eta
         var d = self.get_const(name)
         if d.kind != D_INDUCT or d.list_len != 1:
             return False
@@ -652,6 +706,9 @@ struct TypeChecker(Movable):
         var r = self.rhs_cache^
         self.rhs_cache = self.sv_rhs^
         self.sv_rhs = r^
+        var n = self.unit_cache^
+        self.unit_cache = self.sv_unit^
+        self.sv_unit = n^
         var p = self.success^
         self.success = self.sv_success^
         self.sv_success = p^
@@ -696,6 +753,7 @@ struct TypeChecker(Movable):
             self.sv_whnf = Dict[UInt32, UInt32]()
             self.sv_unfold = Dict[UInt32, UInt32]()
             self.sv_rhs = Dict[UInt64, UInt32]()
+            self.sv_unit = Dict[UInt32, Bool]()
             self.sv_success = Set[UInt64]()
             self.sv_failure = Set[UInt64]()
         else:
@@ -948,9 +1006,9 @@ struct TypeChecker(Movable):
         var I_info = self.get_const(I_name)
         if I_info.kind != D_INDUCT:
             raise Error("kernel: invalid projection")
-        if I_info.list_len != 1:
-            raise Error("kernel: invalid projection")
         self.note_metadata(I_info)
+        if I_info.list_len != 1 or (self.v438 and not I_info.has_proj):
+            raise Error("kernel: invalid projection")
         if len(args) != Int(I_info.n0 + I_info.n1):
             raise Error("kernel: invalid projection")
         var c_info = self.get_const(self.env[].ids[Int(I_info.list_off)])
@@ -960,7 +1018,8 @@ struct TypeChecker(Movable):
             if kind(self.s, r) != E_PI:
                 raise Error("kernel: invalid projection")
             r = instantiate1(self.s, self.s[].b(r), args[i])
-        var is_prop_type = self.is_prop(ty)
+        # the 4.38 rules leave this to the check of hasProjections
+        var is_prop_type = not self.v438 and self.is_prop(ty)
         for i in range(idx):
             r = self.whnf(r)
             if kind(self.s, r) != E_PI:
@@ -983,6 +1042,8 @@ struct TypeChecker(Movable):
         if kind(self.s, e) == E_NAT:
             self.check_nat_size(nat_size_bytes(lit_limbs(self.s, e)))
             return mk_const(self.s, self.n_nat, 0)
+        if kind(self.s, e) == E_BYTES:
+            return mk_const(self.s, self.n_bytes, 0)
         return mk_const(self.s, self.n_string, 0)
 
     def infer_type_core(mut self, e: UInt32, infer_only: Bool) raises -> UInt32:
@@ -1015,7 +1076,7 @@ struct TypeChecker(Movable):
 
     def _infer_uncached(mut self, e: UInt32, infer_only: Bool) raises -> UInt32:
         var k = kind(self.s, e)
-        if k == E_NAT or k == E_STR:
+        if k == E_NAT or k == E_STR or k == E_BYTES:
             return self.infer_lit(e)
         if k == E_PROJ:
             return self.infer_proj(e, infer_only)
@@ -1171,7 +1232,7 @@ struct TypeChecker(Movable):
         if not self.is_const_named(get_app_fn(self.s, e_type), induct):
             return e
         # v4.36.0: zero is tested up to normalization, `imax 1 0` is Prop
-        if self.is_prop(e_type):
+        if not self.v438 and self.is_prop(e_type):
             return e
         return self.expand_eta_struct(e_type, e)
 
@@ -1189,14 +1250,18 @@ struct TypeChecker(Movable):
         var nargs = get_app_num_args(self.s, e)
         if major_idx >= nargs:
             return NONE
+        # without large elimination there are no rules (4.38)
+        if self.v438 and d.list_len == 0:
+            return NONE
         var major = get_app_arg(self.s, e, nargs - 1 - major_idx)
         if d.k:
             major = self.to_cnstr_when_k(d, major, cheap_rec, cheap_proj)
-        major = self._rec_whnf(major, cheap_rec, cheap_proj)
+        if not self.v438 or not self.is_prop(self.infer(major)):
+            major = self._rec_whnf(major, cheap_rec, cheap_proj)
         var mk = kind(self.s, major)
         if mk == E_NAT:
             major = self.nat_lit_to_constructor(major)
-        elif mk == E_STR:
+        elif mk == E_STR and not self.v438:
             major = self._rec_whnf(self.string_lit_to_constructor(major), cheap_rec, cheap_proj)
         else:
             major = self.to_cnstr_when_structure(d, major, cheap_rec, cheap_proj)
@@ -1288,6 +1353,21 @@ struct TypeChecker(Movable):
             r = mk_app(self.s, mk_app(self.s, cons, ch), r)
         return mk_app(self.s, mk_const(self.s, self.n_string_of_list, 0), r)
 
+    def bytes_lit_data(mut self, e: UInt32) raises -> UInt32:
+        """`Array.mk [UInt8.ofNat b, ...]`, the data of a byte array literal."""
+        var x = self.s[].node(e)
+        var o = Int(self.s[].str_off[Int(x.a)])
+        var k = Int(self.s[].str_len[Int(x.a)])
+        var byte_t = mk_const(self.s, self.n_uint8, 0)
+        var cons = mk_app(self.s, mk_const(self.s, self.n_list_cons, self.ll_zero), byte_t)
+        var of_nat = mk_const(self.s, self.n_uint8_of_nat, 0)
+        var r = mk_app(self.s, mk_const(self.s, self.n_list_nil, self.ll_zero), byte_t)
+        while k > 0:
+            k -= 1
+            var b = mk_app(self.s, of_nat, mk_nat_lit(self.s, nat_small(UInt64(self.s[].str_bytes[o + k]))))
+            r = mk_app(self.s, mk_app(self.s, cons, b), r)
+        return mk_app(self.s, mk_app(self.s, mk_const(self.s, self.n_array_mk, self.ll_zero), byte_t), r)
+
     def whnf_fvar(mut self, e: UInt32, cheap_rec: Bool, cheap_proj: Bool) raises -> UInt32:
         var v = self.fvar_value(e)
         if v != NONE:
@@ -1296,7 +1376,18 @@ struct TypeChecker(Movable):
 
     def reduce_proj_core(mut self, c0: UInt32, sname: UInt32, idx: Int) raises -> UInt32:
         var c = c0
-        if kind(self.s, c) == E_STR:
+        var lk = kind(self.s, c)
+        if self.v438 and (lk == E_STR or lk == E_BYTES):
+            # `String` and `ByteArray` have eta, so a recursor on a literal
+            # needs only these projections
+            if idx != 0:
+                return NONE
+            if lk == E_STR and sname == self.n_string:
+                return self.s[].add_node(E_BYTES, self.s[].a(c), 0, 0)
+            if lk == E_BYTES and sname == self.n_bytes:
+                return self.bytes_lit_data(c)
+            return NONE
+        if lk == E_STR:
             c = self.whnf(self.string_lit_to_constructor(c))
         var args = List[UInt32]()
         var mk = get_app_args(self.s, c, args)
@@ -1452,6 +1543,11 @@ struct TypeChecker(Movable):
         var nargs = get_app_num_args(self.s, e)
         if nargs == 1:
             var f = self.s[].a(e)
+            if self.v438 and self.is_const_named(f, self.n_bytes_size) and self.num_levels(self.s[].b(f)) == 0:
+                var ba = self.whnf(self.s[].b(e))
+                if kind(self.s, ba) != E_BYTES:
+                    return NONE
+                return mk_nat_lit(self.s, nat_small(UInt64(self.s[].str_len[Int(self.s[].a(ba))])))
             if self.is_const_named(f, self.n_nat_succ) and self.num_levels(self.s[].b(f)) == 0:
                 var arg = self.whnf(self.s[].b(e))
                 if not self.is_nat_lit_ext(arg):
@@ -1464,6 +1560,21 @@ struct TypeChecker(Movable):
             if kind(self.s, f) != E_CONST or self.num_levels(self.s[].b(f)) != 0:
                 return NONE
             var n = self.s[].a(f)
+            if self.v438 and n == self.n_bytes_get:
+                var ba = self.whnf(self.s[].b(self.s[].a(e)))
+                if kind(self.s, ba) != E_BYTES:
+                    return NONE
+                var at = self.whnf(self.s[].b(e))
+                if not self.is_nat_lit_ext(at):
+                    return NONE
+                var i = self.nat_val(at)
+                var x = Int(self.s[].a(ba))
+                var b = UInt64(0)
+                if len(i) == 0:
+                    i.append(0)
+                if len(i) == 1 and i[0] < UInt64(self.s[].str_len[x]):
+                    b = UInt64(self.s[].str_bytes[Int(self.s[].str_off[x]) + Int(i[0])])
+                return mk_nat_lit(self.s, nat_small(b))
             var op = -1
             for i in range(len(self.nat_bin_ops)):
                 if self.nat_bin_ops[i] == n:
@@ -1527,7 +1638,7 @@ struct TypeChecker(Movable):
     def whnf(mut self, e: UInt32) raises -> UInt32:
         self._tick()
         var k = kind(self.s, e)
-        if k == E_BVAR or k == E_SORT or k == E_PI or k == E_NAT or k == E_STR:
+        if k == E_BVAR or k == E_SORT or k == E_PI or k == E_NAT or k == E_STR or k == E_BYTES:
             return e
         if k == E_FVAR and self.fvar_value(e) == NONE:
             return e
@@ -1612,7 +1723,7 @@ struct TypeChecker(Movable):
                 return L_TRUE if self.is_def_eq_binding(t, s) else L_FALSE
             if k == E_SORT:
                 return L_TRUE if is_equivalent(self.s, self.s[].a(t), self.s[].a(s)) else L_FALSE
-            if k == E_NAT or k == E_STR:
+            if k == E_NAT or k == E_STR or k == E_BYTES:
                 return L_TRUE if self.s[].lit_eq(t, s) else L_FALSE
         return L_UNDEF
 
@@ -1634,13 +1745,49 @@ struct TypeChecker(Movable):
             var body = mk_app(self.s, s, mk_bvar(self.s, 0))
             var new_s = mk_binder(self.s, E_LAM, self.s[].a(s_type), body)
             return self.is_def_eq(t, new_s)
+        if self.v438:
+            var new_s = self.eta_reduce_recursor(s)
+            if new_s != NONE:
+                return self.is_def_eq(t, new_s)
         return False
+
+    def eta_reduce_recursor(mut self, s: UInt32) raises -> UInt32:
+        """eta_expand_iota_reduce_recursor (4.38): a partial application of a
+        recursor that reduces on a neutral major premise, eta-expanded and
+        reduced, or NONE."""
+        var fn_ = get_app_fn(self.s, s)
+        if kind(self.s, fn_) != E_CONST:
+            return NONE
+        var d = self.get_const(self.s[].a(fn_))
+        if d.kind != D_REC:
+            return NONE
+        var major_idx = Int(d.n0 + d.n2 + d.n3 + d.n1)
+        var nargs = get_app_num_args(self.s, s)
+        if nargs > major_idx:
+            return NONE
+        if not d.k and not self.is_non_rec_structure(self.major_induct(d)):
+            return NONE
+        var ty = self.whnf(self.infer(s))
+        var fvars = List[UInt32]()
+        for _ in range(major_idx + 1 - nargs):
+            if kind(self.s, ty) != E_PI:
+                return NONE
+            var x = self.mk_local(self.s[].a(ty), NONE)
+            fvars.append(x)
+            ty = self.whnf(instantiate1(self.s, self.s[].b(ty), x))
+        var r = self.inductive_reduce_rec(mk_app_n(self.s, s, fvars, 0, len(fvars)), False, False)
+        if r == NONE:
+            return NONE
+        return self.mk_binding(fvars, r, True, False)
 
     def try_eta_expansion(mut self, t: UInt32, s: UInt32) raises -> Bool:
         return self.try_eta_expansion_core(t, s) or self.try_eta_expansion_core(s, t)
 
-    def try_eta_struct_core(mut self, t: UInt32, s: UInt32) raises -> Bool:
-        """v4.36.0: only a full constructor application, `mk t.1 ... t.n`."""
+    def try_eta_struct_core(mut self, t0: UInt32, s0: UInt32) raises -> Bool:
+        """v4.36.0: only a full constructor application, `mk t.1 ... t.n`.
+        v4.38.0 pads a partial one, and t with it, with fresh variables."""
+        var t = t0
+        var s = s0
         var sf = get_app_fn(self.s, s)
         if kind(self.s, sf) != E_CONST:
             return False
@@ -1648,11 +1795,23 @@ struct TypeChecker(Movable):
         if sf_info.kind != D_CTOR:
             return False
         var nparams = Int(sf_info.n2)
-        if get_app_num_args(self.s, s) != nparams + Int(sf_info.n3):
+        var full = nparams + Int(sf_info.n3)
+        if not self.v438 and get_app_num_args(self.s, s) != full:
             return False
         if not self.is_non_rec_structure(sf_info.n0):
             return False
-        if not self.is_def_eq(self.infer(t), self.infer(s)):
+        var s_type = self.infer(s)
+        if not self.is_def_eq(self.infer(t), s_type):
+            return False
+        if self.v438 and get_app_num_args(self.s, s) < full:
+            var fvars = List[UInt32]()
+            while kind(self.s, s_type) == E_PI:
+                var x = self.mk_local(self.s[].a(s_type), NONE)
+                fvars.append(x)
+                s_type = instantiate1(self.s, self.s[].b(s_type), x)
+            t = mk_app_n(self.s, t, fvars, 0, len(fvars))
+            s = mk_app_n(self.s, s, fvars, 0, len(fvars))
+        if get_app_num_args(self.s, s) != full:
             return False
         var s_args = List[UInt32]()
         _ = get_app_args(self.s, s, s_args)
@@ -1840,10 +1999,60 @@ struct TypeChecker(Movable):
             return r
         return self.try_string_lit_expansion_core(s, t)
 
+    def is_unit_like(mut self, t: UInt32) raises -> Bool:
+        """v4.38.0: `t` is `A1 -> ... -> An -> I As` for a type I with eta
+        whose fields are all propositions or unit-like."""
+        if self._caching():
+            var hit = self.unit_cache.get(t)
+            if hit:
+                self.hits += 1
+                if self._verify_hit():
+                    self._begin_verify()
+                    var want: Bool
+                    try:
+                        want = self._is_unit_like(t)
+                    except err:
+                        self._verify_error(err)
+                        return hit.value()
+                    self._end_verify()
+                    if want != hit.value():
+                        self.mismatches += 1
+                return hit.value()
+        var r = self._is_unit_like(t)
+        if self._caching():
+            self.unit_cache[t] = r
+        return r
+
+    def _is_unit_like(mut self, t: UInt32) raises -> Bool:
+        self._tick()
+        var ty = self.whnf(t)
+        while kind(self.s, ty) == E_PI:
+            var x = self.mk_local(self.s[].a(ty), NONE)
+            ty = self.whnf(instantiate1(self.s, self.s[].b(ty), x))
+        var args = List[UInt32]()
+        var I = get_app_args(self.s, ty, args)
+        if kind(self.s, I) != E_CONST or not self.is_non_rec_structure(self.s[].a(I)):
+            return False
+        var ctor = self.get_const(self.first_ctor(self.s[].a(I)))
+        var ct = self.inst_type_lparams(ctor, self.s[].b(I))
+        for i in range(len(args)):
+            if kind(self.s, ct) != E_PI:
+                self.unsupported("a structure applied to too many arguments")
+            ct = instantiate1(self.s, self.s[].b(ct), args[i])
+        while kind(self.s, ct) == E_PI:
+            var hd = self.s[].a(ct)
+            if not self.is_prop(hd) and not self.is_unit_like(hd):
+                return False
+            var x = self.mk_local(hd, NONE)
+            ct = self.whnf(instantiate1(self.s, self.s[].b(ct), x))
+        return True
+
     def is_def_eq_unit_like(mut self, t: UInt32, s: UInt32) raises -> Bool:
         """v4.36.0: the type is a non-recursive structure whose constructor has
         no fields."""
         var t_type = self.whnf(self.infer(t))
+        if self.v438:
+            return self.is_unit_like(t_type) and self.is_def_eq_core(t_type, self.infer(s))
         var I = get_app_fn(self.s, t_type)
         if kind(self.s, I) != E_CONST or not self.is_non_rec_structure(self.s[].a(I)):
             return False
@@ -1861,15 +2070,20 @@ struct TypeChecker(Movable):
         if (not has_fvar(self.s, t) or self.eager) and self.is_const_named(s, self.n_bool_true):
             if self.is_const_named(self.whnf(t), self.n_bool_true):
                 return True
+        if self.v438:
+            r = self.is_def_eq_proof_irrel(t, s)
+            if r != L_UNDEF:
+                return r == L_TRUE
         var t_n = self.whnf_core(t, False, True)
         var s_n = self.whnf_core(s, False, True)
         if t_n != t or s_n != s:
             r = self.quick_is_def_eq(t_n, s_n)
             if r != L_UNDEF:
                 return r == L_TRUE
-        r = self.is_def_eq_proof_irrel(t_n, s_n)
-        if r != L_UNDEF:
-            return r == L_TRUE
+        if not self.v438:
+            r = self.is_def_eq_proof_irrel(t_n, s_n)
+            if r != L_UNDEF:
+                return r == L_TRUE
         r = self.lazy_delta_reduction(t_n, s_n)
         if r != L_UNDEF:
             return r == L_TRUE
@@ -1899,9 +2113,10 @@ struct TypeChecker(Movable):
             return True
         if self.try_eta_struct(t_n, s_n):
             return True
-        r = self.try_string_lit_expansion(t_n, s_n)
-        if r != L_UNDEF:
-            return r == L_TRUE
+        if not self.v438:
+            r = self.try_string_lit_expansion(t_n, s_n)
+            if r != L_UNDEF:
+                return r == L_TRUE
         if self.is_def_eq_unit_like(t_n, s_n):
             return True
         return False

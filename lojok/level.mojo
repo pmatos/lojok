@@ -8,6 +8,9 @@ simplifying constructors `mk_max` and `mk_imax`.
 The normalisation order compares parameters by name id instead of by name.
 Normal forms are only ever compared with each other, so any fixed total
 order gives the same equivalences.
+
+The 4.38 kernel (Store.v438) also decides what normalisation leaves open,
+with a complete procedure ported from `Level.lean` (Canonical below).
 """
 
 from lojok.store import Store, NONE, L_ZERO, L_SUCC, L_MAX, L_IMAX, L_PARAM
@@ -246,31 +249,230 @@ def _normalize[memo: Bool](s: SPtr, l: UInt32) -> UInt32:
 
 
 def is_equivalent(s: SPtr, a: UInt32, b: UInt32) -> Bool:
-    return a == b or normalize(s, a) == normalize(s, b)
+    if a == b or normalize(s, a) == normalize(s, b):
+        return True
+    return s[].v438 and _complete_equiv(s, a, b)
 
 
 def _is_geq_core(s: SPtr, l1: UInt32, l2: UInt32) -> Bool:
     if l1 == l2 or l2 == 0:
         return True
     if lkind(s, l2) == L_MAX:
-        return is_geq(s, l1, la(s, l2)) and is_geq(s, l1, lb(s, l2))
-    if lkind(s, l1) == L_MAX and (is_geq(s, la(s, l1), l2) or is_geq(s, lb(s, l1), l2)):
+        return _is_geq_norm(s, l1, la(s, l2)) and _is_geq_norm(s, l1, lb(s, l2))
+    if lkind(s, l1) == L_MAX and (_is_geq_norm(s, la(s, l1), l2) or _is_geq_norm(s, lb(s, l1), l2)):
         return True
     if lkind(s, l2) == L_IMAX:
-        return is_geq(s, l1, la(s, l2)) and is_geq(s, l1, lb(s, l2))
+        return _is_geq_norm(s, l1, la(s, l2)) and _is_geq_norm(s, l1, lb(s, l2))
     if lkind(s, l1) == L_IMAX:
-        return is_geq(s, lb(s, l1), l2)
+        return _is_geq_norm(s, lb(s, l1), l2)
     var p1 = to_offset(s, l1)
     var p2 = to_offset(s, l2)
     if p1.base == p2.base or p2.base == 0:
         return p1.k >= p2.k
     if p1.k == p2.k and p1.k > 0:
-        return is_geq(s, p1.base, p2.base)
+        return _is_geq_norm(s, p1.base, p2.base)
     return False
 
 
-def is_geq(s: SPtr, l1: UInt32, l2: UInt32) -> Bool:
+def _is_geq_norm(s: SPtr, l1: UInt32, l2: UInt32) -> Bool:
     return _is_geq_core(s, normalize(s, l1), normalize(s, l2))
+
+
+def is_geq(s: SPtr, l1: UInt32, l2: UInt32) -> Bool:
+    if _is_geq_norm(s, l1, l2):
+        return True
+    if not s[].v438 or not (has_param(s, l1) or has_param(s, l2)):
+        return False
+    for salt in range(_PROBES):
+        if _eval(s, l1, salt) < _eval(s, l2, salt):
+            return False
+    return Canonical(s, l2).le(Canonical(s, l1))
+
+
+# ----------------------------------------------------------------------
+# the complete comparison of the 4.38 kernel
+
+comptime _PROBES = 4
+
+
+def _eval(s: SPtr, l: UInt32, salt: Int) -> Int:
+    """The value of `l` when each parameter has a small value that depends
+    on its name and `salt`, and is 0 for salt 0. Two levels with different
+    values are not equivalent, which settles most failing comparisons."""
+    var k = lkind(s, l)
+    if k == L_ZERO:
+        return 0
+    if k == L_PARAM:
+        if salt == 0:
+            return 0
+        return ((Int(la(s, l)) * 0x9E3779B1) >> (7 + 5 * salt)) & 3
+    if k == L_SUCC:
+        return _eval(s, la(s, l), salt) + 1
+    var b = _eval(s, lb(s, l), salt)
+    if k == L_IMAX and b == 0:
+        return 0
+    return max(_eval(s, la(s, l), salt), b)
+
+
+def _complete_equiv(s: SPtr, a: UInt32, b: UInt32) -> Bool:
+    if not (has_param(s, a) or has_param(s, b)):
+        return False
+    for salt in range(_PROBES):
+        if _eval(s, a, salt) != _eval(s, b, salt):
+            return False
+    var ca = Canonical(s, a)
+    var cb = Canonical(s, b)
+    return ca.le(cb) and cb.le(ca)
+
+
+@fieldwise_init
+struct _VarNode(TrivialRegisterPassable):
+    var name: UInt32
+    var k: Int
+
+
+struct _Sublevels(Copyable, Movable):
+    """The sublevels under one condition set `path`, the parameters that
+    must be nonzero: the constant `k` (0 for none) and each `name + k`."""
+
+    var path: List[UInt32]
+    var k: Int
+    var vars: List[_VarNode]
+
+    def __init__(out self, path: List[UInt32]):
+        self.path = path.copy()
+        self.k = 0
+        self.vars = List[_VarNode]()
+
+    def add_var(mut self, name: UInt32, k: Int):
+        for i in range(len(self.vars)):
+            if self.vars[i].name == name:
+                self.vars[i].k = max(self.vars[i].k, k)
+                return
+        self.vars.append(_VarNode(name, k))
+
+
+def _subset(a: List[UInt32], b: List[UInt32]) -> Bool:
+    """Whether the sorted list a is a subset of the sorted list b."""
+    var j = 0
+    for x in a:
+        while j < len(b) and b[j] < x:
+            j += 1
+        if j == len(b) or b[j] != x:
+            return False
+        j += 1
+    return True
+
+
+struct Canonical(Movable):
+    """A level as the maximum of sublevels, after Yoan Géran, "A Canonical
+    Form for Universe Levels in Impredicative Type Theory"
+    (`Lean.Level.Canonical`). Dominated sublevels stay in: `le` holds with or
+    without them, and equivalence is `le` both ways."""
+
+    var nodes: List[_Sublevels]
+
+    def __init__(out self, s: SPtr, l: UInt32):
+        self.nodes = List[_Sublevels]()
+        self._add(s, l, List[UInt32](), 0)
+
+    def _node(mut self, path: List[UInt32]) -> Int:
+        for i in range(len(self.nodes)):
+            if self.nodes[i].path == path:
+                return i
+        self.nodes.append(_Sublevels(path))
+        return len(self.nodes) - 1
+
+    def _add_const(mut self, k: Int, path: List[UInt32]):
+        if k == 0 or (k == 1 and len(path) > 0):
+            return
+        var i = self._node(path)
+        self.nodes[i].k = max(self.nodes[i].k, k)
+
+    def _add_param(mut self, name: UInt32, path: List[UInt32], k: Int) -> List[UInt32]:
+        """Add `name + k` under `path`, and return `path` with `name`."""
+        var at = 0
+        while at < len(path) and path[at] < name:
+            at += 1
+        if at < len(path) and path[at] == name:
+            if k != 0:
+                var i = self._node(path)
+                self.nodes[i].add_var(name, k)
+            return path.copy()
+        self._add_const(k, path)
+        var wider = List[UInt32](capacity=len(path) + 1)
+        for i in range(at):
+            wider.append(path[i])
+        wider.append(name)
+        for i in range(at, len(path)):
+            wider.append(path[i])
+        var i = self._node(wider)
+        self.nodes[i].add_var(name, k)
+        return wider^
+
+    def _add(mut self, s: SPtr, l: UInt32, path: List[UInt32], k: Int):
+        """Add `l + k` under `path`."""
+        var kd = lkind(s, l)
+        if kd == L_ZERO:
+            self._add_const(k, path)
+        elif kd == L_SUCC:
+            self._add(s, la(s, l), path, k + 1)
+        elif kd == L_MAX:
+            self._add(s, la(s, l), path, k)
+            self._add(s, lb(s, l), path, k)
+        elif kd == L_PARAM:
+            _ = self._add_param(la(s, l), path, k)
+        else:
+            self._add_imax(s, la(s, l), lb(s, l), path, k)
+
+    def _add_imax(mut self, s: SPtr, u: UInt32, v: UInt32, path: List[UInt32], k: Int):
+        """Add `imax u v + k` under `path`."""
+        var kd = lkind(s, v)
+        if kd == L_ZERO:
+            self._add_const(k, path)
+        elif kd == L_SUCC:
+            self._add(s, u, path, k)
+            self._add(s, la(s, v), path, k + 1)
+        elif kd == L_MAX:
+            self._add_imax(s, u, la(s, v), path, k)
+            self._add_imax(s, u, lb(s, v), path, k)
+        elif kd == L_IMAX:
+            self._add_imax(s, u, lb(s, v), path, k)
+            self._add_imax(s, la(s, v), lb(s, v), path, k)
+        else:
+            var wider = self._add_param(la(s, v), path, k)
+            self._add(s, u, wider, k)
+
+    def le(self, o: Self) -> Bool:
+        """Whether every sublevel here is dominated by some sublevel of
+        `o` with a weaker condition set."""
+        for i in range(len(self.nodes)):
+            ref n = self.nodes[i]
+            var k = n.k
+            var left = n.vars.copy()
+            for j in range(len(o.nodes)):
+                if k == 0 and len(left) == 0:
+                    break
+                ref m = o.nodes[j]
+                if not _subset(m.path, n.path):
+                    continue
+                if k <= m.k:
+                    k = 0
+                var keep = List[_VarNode]()
+                for x in left:
+                    var dominated = False
+                    for y in m.vars:
+                        dominated = dominated or (x.name == y.name and x.k <= y.k)
+                    if not dominated:
+                        keep.append(x)
+                for y in m.vars:
+                    # a parameter of the condition set is at least 1
+                    if k <= y.k + 1:
+                        k = 0
+                left = keep^
+            if k != 0 or len(left) > 0:
+                return False
+        return True
 
 
 def instantiate(s: SPtr, l: UInt32, ps: List[UInt32], ls: List[UInt32]) -> UInt32:

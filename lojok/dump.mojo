@@ -82,7 +82,12 @@ def dump_decls(store: Store, env: Env):
             line += " qkind=" + String(d.quot_kind)
         elif k == D_INDUCT:
             line += " params=" + String(d.n0) + " indices=" + String(d.n1) + " nested=" + String(d.n2)
-            line += " rec=" + _b(d.is_rec) + " refl=" + _b(d.is_reflexive)
+            line += " rec=" + _b(d.is_rec)
+            if store.v438:
+                line += " impred=" + _b(d.impredicative) + " k=" + _b(d.k) + " proj=" + _b(d.has_proj)
+                line += " eta=" + _b(d.has_eta) + " large=" + _b(d.large_elim)
+            else:
+                line += " refl=" + _b(d.is_reflexive)
             line += " ctors=" + _names(store, env, d.list_off, d.list_len)
         elif k == D_CTOR:
             line += " induct=" + store.name_to_string(d.n0) + " cidx=" + String(d.n1)

@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'levelBasPairLe': (kernel) universe level of type_of(arg #1) of 'levelBasPairLe.mk' is too big for the corresponding inductive datatype

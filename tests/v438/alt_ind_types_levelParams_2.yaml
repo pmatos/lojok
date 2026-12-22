@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'LTrueEta': (kernel) invalid occurrence of datatype 'LTrueEta' being declared: it must be applied to the parameters and universe levels of t

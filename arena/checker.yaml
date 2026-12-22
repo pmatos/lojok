@@ -1,8 +1,16 @@
-# Draft arena entry for lojok. NOT submitted: registering lojok needs an
-# arena PR (adding `mojo` to the language list) that the user must approve.
-# Validate against the arena's schemas/checker.json before submitting.
+# The arena entry, to be added as checkers/lojok.yaml in
+# github.com/leanprover/lean-kernel-arena. Set `rev` to a commit on lojok's
+# main branch first, and leave these comments out.
 description: |
   **lojok** (Lean + mOJO + Kernel) is a Lean 4 kernel written in Mojo.
+
+  A normalisation-by-evaluation engine checks most declarations. It may only
+  accept: whatever it cannot settle is checked again by a second engine that
+  follows the official kernel's algorithm. Exports of format 3.2 are checked by
+  the rules of Lean 4.38, older ones by those of Lean 4.36.
+
+  It declines the tests in `bad-prelude/`: like the official kernel, it assumes
+  a benign prelude.
 version: "0.0.1"
 language: mojo
 url: https://github.com/pmatos/lojok
@@ -11,3 +19,5 @@ rev: TBD
 threads: 1
 build: bash scripts/arena-build.sh
 run: MODULAR_THREAD_BUSY_WAIT_US=0 build/lojok -j 1 "$IN"
+declines:
+  - "bad-prelude/*"

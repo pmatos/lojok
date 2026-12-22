@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'ImpMutB': 'ImpMutA', listed in the `all` field of 'ImpMutB', is not a stored inductive type

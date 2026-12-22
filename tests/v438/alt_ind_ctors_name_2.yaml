@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'MaybePropBox': 'MaybePropBox.mk', listed as a constructor of 'MaybePropBox', is not a stored constructor

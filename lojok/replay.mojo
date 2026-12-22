@@ -11,7 +11,7 @@ environment as it exists at each step.
 
 from lojok.env import D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE
 from lojok.expr import mk_const
-from lojok.inductive import IndDecl
+from lojok.inductive import IndDecl, IndFlags
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
 from lojok.names import name_is_prefix_of
@@ -85,6 +85,10 @@ struct _Replay:
     var n_quot_lift: UInt32
     var n_quot_ind: UInt32
     var n_eq: UInt32
+    var n_quot: UInt32
+    var first: List[UInt32]
+    """The constants 4.38 replays before all others."""
+    var v438: Bool
     var n_dummy: UInt32
     var dummy_type: UInt32
 
@@ -105,6 +109,9 @@ struct _Replay:
         self.n_quot_lift = tc.n_quot_lift
         self.n_quot_ind = tc.n_quot_ind
         self.n_eq = tc.n_eq
+        self.n_quot = tc.n_quot
+        self.first = [tc.n_string, tc.n_bytes, tc.n_uint8_of_nat]
+        self.v438 = tc.v438
 
     def hash(mut self, n: UInt32) -> UInt64:
         """Name.hash."""
@@ -223,7 +230,11 @@ struct _Replay:
 
     def lookup(self, n: UInt32) -> UInt32:
         """The record replay's constant map holds for n: LeanChecker drops
-        the three quotient names."""
+        the three quotient names, and since 4.38 replay drops the unsafe and
+        partial constants instead."""
+        if self.v438:
+            var i = self.env[].lookup(n)
+            return i if i != NONE and self.env[].decls[Int(i)].safety == SAFE else NONE
         if n == self.n_quot_mk or n == self.n_quot_lift or n == self.n_quot_ind:
             return NONE
         return self.env[].lookup(n)
@@ -289,7 +300,7 @@ struct _Replay:
             return
         var d = self.env[].decls[Int(i)]
         if d.kind == D_INDUCT:
-            var block = self._induct(d.all_off, d.all_len, plan)
+            var block = self._induct(d.all_off, d.all_len, plan, n)
             plan.actions.append(ReplayAction(i, block^))
         elif d.kind == D_CTOR:
             plan.constructors.append(n)
@@ -297,12 +308,21 @@ struct _Replay:
             plan.recursors.append(n)
         else:
             if d.kind == D_QUOT:
+                if self.v438:
+                    var names = [self.n_quot, self.n_quot_mk, self.n_quot_lift, self.n_quot_ind]
+                    if n not in names:
+                        raise Error("kernel: '" + self.s[].name_to_string(n) + "' is not a quotient constant")
+                    for q in names:
+                        self.remaining[Int(q)] = False
+                        self.pending[Int(q)] = False
                 self.replay(self.n_eq, plan)
             plan.actions.append(ReplayAction(i, None))
         self.pending[Int(n)] = False
 
-    def _induct(mut self, off: UInt32, count: UInt32, mut plan: ReplayPlan) raises -> IndDecl:
+    def _induct(mut self, off: UInt32, count: UInt32, mut plan: ReplayPlan, reached: UInt32) raises -> IndDecl:
         var env = self.env
+        if self.v438:
+            self._check_lists(off, count, reached)
         var types = List[UInt32](capacity=Int(count))
         for k in range(Int(count)):
             var j = self.lookup(env[].ids[Int(off) + k])
@@ -318,12 +338,15 @@ struct _Replay:
             var names = List[UInt32]()
             var exprs = List[UInt32]()
             if j == NONE:
-                block.add(0, self.dummy_type, names^, exprs^)
+                block.add(0, self.dummy_type, names^, exprs^, IndFlags())
                 continue
             var d = env[].decls[Int(j)]
             # Its name and type come from ConstantInfo. Lean's
             # inductiveVal! supplies an empty constructor list on other kinds.
             if d.kind == D_INDUCT:
+                if self.v438:
+                    for u in self.used(j):
+                        self.replay(u, plan)
                 for c in range(Int(d.list_len)):
                     var ctor = self.lookup(env[].ids[Int(d.list_off) + c])
                     if ctor == NONE:
@@ -336,8 +359,28 @@ struct _Replay:
                         var cd = env[].decls[Int(ctor)]
                         names.append(cd.name)
                         exprs.append(cd.type)
-            block.add(d.name, d.type, names^, exprs^)
+            block.add(d.name, d.type, names^, exprs^, IndFlags(d) if self.v438 else IndFlags())
         return block^
+
+    def _check_lists(self, off: UInt32, count: UInt32, reached: UInt32) raises:
+        """v4.38.0: an inductive type is in its own `all`, whose members are
+        stored inductive types, whose constructors are stored constructors."""
+        ref env = self.env[]
+        var found = False
+        for k in range(Int(count)):
+            var n = env.ids[Int(off) + k]
+            found = found or n == reached
+            var j = self.lookup(n)
+            if j == NONE or env.decls[Int(j)].kind != D_INDUCT:
+                raise Error("kernel: '" + self.s[].name_to_string(n) + "', listed in an `all` field, is not a stored inductive type")
+            var d = env.decls[Int(j)]
+            for c in range(Int(d.list_len)):
+                var cn = env.ids[Int(d.list_off) + c]
+                var i = self.lookup(cn)
+                if i == NONE or env.decls[Int(i)].kind != D_CTOR:
+                    raise Error("kernel: '" + self.s[].name_to_string(cn) + "', listed as a constructor, is not a stored constructor")
+        if not found:
+            raise Error("kernel: inductive type '" + self.s[].name_to_string(reached) + "' is not listed in its own `all` field")
 
 
 def needs_replay(s: SPtr, env: EPtr, tc: TypeChecker) -> Bool:
@@ -371,7 +414,7 @@ def needs_replay(s: SPtr, env: EPtr, tc: TypeChecker) -> Bool:
                 var c = env[].decls[Int(j)]
                 if c.kind != D_CTOR or c.safety != SAFE or c.block != d.block:
                     return True
-            elif env[].lookup(tc.n_inhabited_dummy) != NONE:
+            elif not tc.v438 and env[].lookup(tc.n_inhabited_dummy) != NONE:
                 return True
     return False
 
@@ -387,6 +430,9 @@ def replay_plan(s: SPtr, env: EPtr, tc: TypeChecker) raises -> ReplayPlan:
         r.remaining[Int(d.name)] = True
         names.append(d.name)
     r.sort(names)
+    if r.v438:
+        for n in r.first.copy():
+            r.replay(n, plan)
     for n in names:
         r.replay(n, plan)
     r.sort(plan.constructors)

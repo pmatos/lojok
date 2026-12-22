@@ -5,7 +5,7 @@ post-check in LeanChecker, which compares the exported `Quot`, `Quot.mk`,
 from lojok.env import Decl, D_INDUCT, D_QUOT, SAFE, QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND
 from lojok.expr import kind, mk_app, mk_binder, mk_sort, mk_const, expr_eq
 from lojok.kernel import TypeChecker, intern_name
-from lojok.level import mk_param
+from lojok.level import mk_max, mk_param, mk_succ
 from lojok.store import NONE, E_PI
 
 
@@ -61,10 +61,16 @@ def _check_eq_type(mut tc: TypeChecker) raises:
 def _compare(mut tc: TypeChecker, g: Decl) raises:
     """LeanChecker's quotient post-check for one constant."""
     var i = tc.env[].lookup(g.name)
+    if i == NONE and tc.v438:
+        # replay compares only the exported ones; find_const answers a use
+        return
     if i == NONE:
         # the kernel's constant exists but the export never names it
         tc.unsupported("the export lacks the quotient constant '" + tc.s[].name_to_string(g.name) + "'")
     var d = tc.env[].decls[Int(i)]
+    if tc.v438 and d.safety != SAFE:
+        # replay drops the record, and the kernel's constant takes the name
+        tc.unsupported("an unsafe declaration has the name of a quotient constant")
     var same = d.kind == D_QUOT and d.quot_kind == g.quot_kind and tc.decl_lparams(d) == tc.decl_lparams(g)
     if same and expr_eq(tc.s, d.type, g.type):
         tc.env[].verified[Int(i)] = True
@@ -101,7 +107,9 @@ def add_quot(mut tc: TypeChecker) raises -> List[Decl]:
     var fv = List[UInt32]()
     fv.append(alpha)
     fv.append(r)
-    var quot_ty = _pi(tc, fv, sort_u)
+    # v4.38.0: Quot lives in Sort (max 1 u)
+    var quot_sort = mk_sort(s, mk_max(s, mk_succ(s, 0), u)) if tc.v438 else sort_u
+    var quot_ty = _pi(tc, fv, quot_sort)
     var quot_r = mk_app(s, mk_app(s, mk_const(s, tc.n_quot, _ll(tc, u)), alpha), r)
     var a = tc.mk_local(alpha, NONE)
     fv.append(a)
