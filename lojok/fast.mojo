@@ -1616,6 +1616,11 @@ struct FastChecker[V: Bool](Movable):
         var m = self._sup_slow(b)
         return (m & 1) != 0 or (m >> 63) != 0
 
+    def _has_bvar0(mut self, b: UInt32) raises Fault -> Bool:
+        """_reads0, but exact for bodies with wide masks too."""
+        var m = self.sup(b)
+        return (m & 1) != 0 if (m >> 63) == 0 else has_loose_bvar(self.s, b, 0)
+
     @always_inline
     def _bind(mut self, env: UInt32, x: UInt32, b: UInt32) raises Fault -> UInt32:
         """env for the binder body b with x bound, or the dummy when b never
@@ -3095,8 +3100,12 @@ struct FastChecker[V: Bool](Movable):
             raise self.fault("application type mismatch")
         self.depth = d0
 
+    @always_inline
     def is_eager_reduce(self, e: UInt32) -> Bool:
-        return self.tc[].is_eager_reduce(e)
+        if self.ek(e) != E_APP or self.ek(self.ea(e)) != E_APP:
+            return False
+        var f = self.ea(self.ea(e))
+        return self.ek(f) == E_CONST and self.ea(f) == self.tc[].n_eager
 
     def type_of(mut self, v: UInt32) raises Fault -> UInt32:
         var m = self.vals.unsafe_get(Int(v)).ty
@@ -3197,7 +3206,7 @@ struct FastChecker[V: Bool](Movable):
         for i in range(idx):
             var p = self.ensure_pi(r)
             var c = self._vb(p)
-            if has_loose_bvar(self.s, self._c_body(c), 0):
+            if self._has_bvar0(self._c_body(c)):
                 if is_prop and not self.is_prop_type(self._va(p)):
                     raise self.fault("invalid projection")
                 r = self.inst(c, self.proj(I_name, UInt32(i), sv))
