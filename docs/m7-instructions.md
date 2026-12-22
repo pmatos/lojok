@@ -682,16 +682,19 @@ its snapshot of 2026-12-21, so the comparison is only indicative.
 | Test | lojok (callgrind) | hyperlean | lean-jl | aitp | slean | nano-lean |
 |---|---:|---:|---:|---:|---:|---:|
 | init | 17.5 G | 11.7 G | 15.2 G | 19.5 G | 21.1 G | 22.0 G |
-| std | 28.4 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
+| std | 31.2 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
 | mathlib | 322.3 G | 262.0 G | 250.0 G | 281.8 G | 325.8 G | 332.5 G |
 
 The lojok column is the code after the profiling round of the same day.
-Before it, two builds of the port gave 20.8 to 21.0 G on init, 33.3 to
-33.6 G on std and 378.1 G on mathlib, so the round saved 16% to 17%, 15%
-and 14.8%.
+Before it, two builds of the port gave 20.8 and 21.0 G on init, and 36.4
+and 36.8 G on std. One gave 378.1 G on mathlib. So the round saved about
+16% on init and 15% on std and mathlib. std is the arena's file
+(699,427,631 bytes), exported from `tests/std_module.lean`. A plain
+`leanexport Std` gives a smaller one (655,560,418 bytes), which took
+33.6 G before the round and 28.4 G after it.
 
-The counts are from before the prelude checks were merged. With them and a
-retrained profile, init takes 17.56 G instead of 17.54 G.
+The init and mathlib counts are from before the prelude checks were merged.
+With them and a retrained profile, init takes 17.56 G instead of 17.54 G.
 
 Verification of the merged code: all 559 fixtures, and the arena's
 bad-prelude, bugs, other, renovation, tutorial and `perf/` tests, give the
