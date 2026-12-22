@@ -118,16 +118,14 @@ After this round the profile is flat again. On i3, loading is 14%,
 Tried and rejected: looking open applications up only in `evp`
 (m1 1.5% worse), and a separate function for far environment lookups.
 
-Verification of the final code: all 496 tests in export format 3.1 give
-the expected verdict. On the 450 outside `perf/`, `LOJOK_ENGINE=both`
-agrees and `--verify-caches` finds no mismatch, except that the two
-`corner-cases/*-no-whnf` files ran past its 60 s limit. Shallow and fresh
-verification of init and std recomputed over 99.9% of the cache hits
-without a mismatch. `compare_jobs.py` finds none on 448
-files, again without those two. About 3,600
-randomly corrupted exports get the same exit code from the old and new
-checkers. Mathlib is accepted with no fallbacks, at 9.7 GB peak RSS.
-Shallow and fresh verification have not been run on mathlib.
+Verification before the merge with the Lean 4.38 port, on exports from
+Lean 4.36: all 496 tests in format 3.1 give the expected verdict, with
+`LOJOK_ENGINE=both` agreeing and `--verify-caches` clean on the 450
+outside `perf/`, except that the two `corner-cases/*-no-whnf` files ran
+past its 60 s limit. About 3,600 randomly corrupted exports get the same
+exit code from the old and new checkers. Mathlib is accepted with no
+fallbacks, at 9.7 GB peak RSS. The numbers and the verification for 4.38
+are in [Lean 4.38 exports](#lean-438-exports-2026-12-22).
 
 ### Status on 2026-12-02
 
@@ -683,10 +681,20 @@ its snapshot of 2026-12-21, so the comparison is only indicative.
 
 | Test | lojok (callgrind) | hyperlean | lean-jl | aitp | slean | nano-lean |
 |---|---:|---:|---:|---:|---:|---:|
-| init | 20.8 G | 11.7 G | 15.2 G | 19.5 G | 21.1 G | 22.0 G |
-| std | 33.3 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
-| mathlib | 378.1 G | 262.0 G | 250.0 G | 281.8 G | 325.8 G | 332.5 G |
+| init | 17.5 G | 11.7 G | 15.2 G | 19.5 G | 21.1 G | 22.0 G |
+| std | 28.4 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
+| mathlib | 322.3 G | 262.0 G | 250.0 G | 281.8 G | 325.8 G | 332.5 G |
 
-Cache verification with `--verify-shallow 1` and `--verify-fresh 1` found no
-mismatch on init (26 M hits), std (38 M) and mathlib (406 M). On mathlib the
-fresh run had a budget of 10,000 steps, and no recomputation was abandoned.
+The lojok column is the code after the profiling round of the same day.
+Before it, two builds of the port gave 20.8 to 21.0 G on init, 33.3 to
+33.6 G on std and 378.1 G on mathlib, so the round saved 16% to 17%, 15%
+and 14.8%.
+
+Verification of the merged code: all 503 fixtures, and the arena's bugs,
+other, renovation, tutorial and `perf/` tests, give the expected verdict.
+`LOJOK_ENGINE=both` agrees outside `perf/`, `--verify-caches` finds no
+mismatch, and `compare_jobs.py` finds none on the fixtures. 3,000 randomly
+corrupted exports get the same exit code as from the port. On init
+(29 M hits), std (43 M) and mathlib (505 M), `--verify-shallow 1` and
+`--verify-fresh 1` found no mismatch.
+The fresh run on mathlib had a budget of 10,000 steps and abandoned none.
