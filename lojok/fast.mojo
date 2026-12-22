@@ -32,7 +32,7 @@ from lojok.nat import (
 )
 from lojok.store import (
     Node,
-    L_PARAM, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ,
+    L_PARAM, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, APP_ARG, APP_USES,
 )
 
 comptime TPtr = Pointer[TypeChecker, MutUntrackedOrigin]
@@ -1841,11 +1841,7 @@ struct FastChecker[V: Bool](Movable):
         elif k == E_CONST:
             r = self.mk_const(self.ea(e), self.inst_ll(sub, self.eb(e)))
         elif k == E_APP:
-            var n = 1
-            var f = self.ea(e)
-            while self.ek(f) == E_APP:
-                n += 1
-                f = self.ea(f)
+            var n = Int(self.ec(e) // APP_ARG)
             var base = self._reserve(n)
             var i = base + n
             var x = e
@@ -1857,6 +1853,10 @@ struct FastChecker[V: Bool](Movable):
                 var v = self._env_at(en, self.ea(b)) if self.ek(b) == E_BVAR else self.eval(en, sub, b)
                 self.stack.unsafe_set(i, v)
                 x = self.ea(x)
+            var f = x
+            comptime if Self.V:
+                if self.ek(f) == E_APP:
+                    raise self.fault("argument count")
             if self.ek(f) == E_CONST:
                 var sp = self.intern_spine_st(base, n)
                 r = self.mk_capp(self.ea(f), self.inst_ll(sub, self.eb(f)) if (sub != 0 and self.elp(f)) else self.eb(f), sp)
@@ -2957,17 +2957,16 @@ struct FastChecker[V: Bool](Movable):
     def infer_app(mut self, env: UInt32, sub: UInt32, e: UInt32, mode: UInt64) raises Fault -> UInt32:
         # a shared partial application is inferred on its own, so its other
         # uses find the result
+        var base = self._reserve(Int(self.ec(e) // APP_ARG))
+        # the arguments, last one first
+        self.stack.unsafe_set(base, self.eb(e))
         var i = 1
         var f = self.ea(e)
-        while self.ek(f) == E_APP and self.ec(f) < 2:
+        while self.ek(f) == E_APP and (self.ec(f) & APP_USES) < 2:
+            self.stack.unsafe_set(base + i, self.eb(f))
             i += 1
             f = self.ea(f)
-        # the arguments, last one first
-        var base = self._reserve(i)
-        var g = e
-        for j in range(base, base + i):
-            self.stack.unsafe_set(j, self.eb(g))
-            g = self.ea(g)
+        self.top = base + i
         var ft: UInt32
         if mode == CHECK and self.ek(f) == E_LAM:
             i -= 1

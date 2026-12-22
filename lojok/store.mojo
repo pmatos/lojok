@@ -61,6 +61,10 @@ finish() replaces it with a copy of node `a`."""
 # A byte array literal; `a` indexes the pool that string literals use.
 comptime E_BYTES: UInt32 = 12
 
+# the parts of an application's c (Store.finish)
+comptime APP_USES: UInt32 = 3
+comptime APP_ARG: UInt32 = 4
+
 comptime F_LPARAM: UInt32 = 1
 comptime F_FVAR: UInt32 = 2
 comptime F_NONDEP: UInt32 = 4
@@ -206,11 +210,14 @@ def put_loaded[kind: UInt32](
     var ib = nodes[unsafe_offset=Int(b)].info
     var flags = (ia | ib) & (F_INHERITED << _FLAG_SHIFT)
     var mb = masks[unsafe_offset=Int(b)]
+    var c = UInt64(0)
     comptime if kind == E_APP:
+        c = UInt64(APP_ARG)
         if (ia & 0xF) == E_APP:
-            var uses = nodes[unsafe_offset=Int(a)].c
-            if uses < 2:
-                nodes[unsafe_offset=Int(a)].c = uses + 1
+            var ca = nodes[unsafe_offset=Int(a)].c
+            c += UInt64(ca & ~APP_USES)
+            if (ca & APP_USES) < 2:
+                nodes[unsafe_offset=Int(a)].c = ca + 1
     else:
         ib = ib - (1 << _LBR_SHIFT) if ib >= (1 << _LBR_SHIFT) else UInt32(0)
         mb = (mb >> 1) | (mb & MASK_WIDE)
@@ -222,7 +229,10 @@ def put_loaded[kind: UInt32](
     masks[unsafe_offset=e] = m
     var w = nodes.unsafe_offset(e).unsafe_bitcast[UInt64]()
     w[unsafe_offset=0] = UInt64(kind | flags | lbr) | a << 32
-    w[unsafe_offset=1] = b
+    comptime if kind == E_APP:
+        w[unsafe_offset=1] = b | c << 32
+    else:
+        w[unsafe_offset=1] = b
 
 
 struct Store(Movable):
@@ -722,9 +732,10 @@ struct Store(Movable):
     @always_inline
     def finish[loading: Bool = True](self, e: Int) raises:
         """Compute the flags, loose bound-variable range and hash of node e
-        from its operands, which must already be finished. While loading, an
-        application's c counts its uses as a function, up to 2; nodes made
-        while checking leave it alone, because threads share the store."""
+        from its operands, which must already be finished. The c of a loaded
+        application is APP_ARG times its number of arguments plus its number
+        of uses as a function, up to 2. Nodes made while checking have 0
+        there and count no uses, because threads share the store."""
         var n = self.nodes[unsafe_offset=e]
         var k = n.info & 0xF
         if k == E_APP or k == E_LAM or k == E_PI:
@@ -735,17 +746,24 @@ struct Store(Movable):
             var xb = self.nodes[unsafe_offset=Int(n.b)]
             var la = xa.info & HI
             var lb = xb.info & HI
+            var c = n.c
             if k != E_APP:
                 lb = lb - (1 << _LBR_SHIFT) if lb != 0 else UInt32(0)
-            elif loading and (xa.info & 0xF) == E_APP and xa.c < 2:
-                self.nodes[unsafe_offset=Int(n.a)].c = xa.c + 1
+            elif loading:
+                c = APP_ARG + (c & APP_USES)
+                if (xa.info & 0xF) == E_APP:
+                    c += xa.c & ~APP_USES
+                    if (xa.c & APP_USES) < 2:
+                        self.nodes[unsafe_offset=Int(n.a)].c = xa.c + 1
+            else:
+                c = 0
             var info = k | ((xa.info | xb.info) & (F_INHERITED << _FLAG_SHIFT)) | max(la, lb)
             comptime H_APP = mix(0xB0, UInt64(E_APP))
             comptime H_LAM = mix(0xB0, UInt64(E_LAM))
             comptime H_PI = mix(0xB0, UInt64(E_PI))
             # the hash waits until hash() asks for it: the fast engine
             # never does
-            self.nodes[unsafe_offset=e] = Node(info, n.a, n.b, n.c)
+            self.nodes[unsafe_offset=e] = Node(info, n.a, n.b, c)
             self.hashes[unsafe_offset=e] = 0
             if self.track_masks:
                 var m: UInt32 = 0
