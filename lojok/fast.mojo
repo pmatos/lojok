@@ -493,11 +493,13 @@ struct SpRec(TrivialRegisterPassable):
 
 @fieldwise_init
 struct CRec(TrivialRegisterPassable):
-    """A closure: body, environment, substitution << 1 | typed."""
+    """A closure: body, environment, substitution << 1 | typed, and the first
+    Pi or lambda made with it (or NONE)."""
 
     var body: UInt32
     var env: UInt32
     var st: UInt32
+    var first: UInt32
 
 
 @fieldwise_init
@@ -1121,10 +1123,7 @@ struct FastChecker[V: Bool](Movable):
         var open = (rec.lo & 1) != 0
         var v = rec.first
         if v == NONE:
-            v = UInt32(len(self.vals))
-            if Int(v) >= self.vlimit:
-                self.fail("value limit")
-            self.vals.append(VRec(V_CONST, open, name, ll, sp, 0, NONE, NONE, NONE, NONE))
+            v = self._new_val(V_CONST, name, ll, sp, 0, open)
             rec.first = v
             return v
         if self.vals.unsafe_get(Int(v)).a == name and self.vals.unsafe_get(Int(v)).b == ll:
@@ -1133,11 +1132,16 @@ struct FastChecker[V: Bool](Movable):
 
     @no_inline
     def _mk_new(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool, k1: UInt64, k2: UInt64) raises -> UInt32:
+        var v = self._new_val(k, a, b, c, d, open)
+        self.vtab.put(k1, k2, v)
+        return v
+
+    @always_inline
+    def _new_val(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool) raises -> UInt32:
         var id = len(self.vals)
         if id >= self.vlimit:
             self.fail("value limit")
         self.vals.append(VRec(k, open, a, b, c, d, NONE, NONE, NONE, NONE))
-        self.vtab.put(k1, k2, UInt32(id))
         return UInt32(id)
 
     @always_inline
@@ -1385,11 +1389,25 @@ struct FastChecker[V: Bool](Movable):
 
     def mk_pi(mut self, dom: UInt32, clo: UInt32) raises -> UInt32:
         var open = self.vals.unsafe_get(Int(dom)).open or ((self.envs.unsafe_get(Int(self.clos.unsafe_get(Int(clo)).env)).so & 1) != 0)
-        return self.mk(V_PI, dom, clo, 0, 0, open)
+        return self._mk_binder(V_PI, dom, clo, open)
 
     def mk_lam(mut self, lz: UInt32, clo: UInt32) raises -> UInt32:
         var open = ((self.envs.unsafe_get(Int(self.clos.unsafe_get(Int(clo)).env)).so & 1) != 0)
-        return self.mk(V_LAM, lz, clo, 0, 0, open)
+        return self._mk_binder(V_LAM, lz, clo, open)
+
+    @always_inline
+    def _mk_binder(mut self, k: UInt8, dom: UInt32, clo: UInt32, open: Bool) raises -> UInt32:
+        """The first binder made with a closure is found through the closure
+        and is not in vtab."""
+        ref rec = self.clos.unsafe_get(Int(clo))
+        var v = rec.first
+        if v == NONE:
+            v = self._new_val(k, dom, clo, 0, 0, open)
+            rec.first = v
+            return v
+        if self.vals.unsafe_get(Int(v)).k == k and self.vals.unsafe_get(Int(v)).a == dom:
+            return v
+        return self.mk(k, dom, clo, 0, 0, open)
 
     def local(mut self, ty: UInt32) raises -> UInt32:
         var id = UInt32(len(self.l_type))
@@ -1426,7 +1444,7 @@ struct FastChecker[V: Bool](Movable):
         var id = UInt32(len(self.clos))
         if id >= MAX_RECS:
             self.fail("closure limit")
-        self.clos.append(CRec(body, env, UInt32(k2)))
+        self.clos.append(CRec(body, env, UInt32(k2), NONE))
         self.ctab.put(k1, k2, id)
         return id
 
@@ -1494,6 +1512,11 @@ struct FastChecker[V: Bool](Movable):
         """Slot i of env: four steps at a time, then one at a time."""
         if i >= self._e_size(env):
             self.fail("loose bound variable")
+        return self._env_at(env, i)
+
+    @always_inline
+    def _env_at(self, env: UInt32, i: UInt32) -> UInt32:
+        """env_get for a slot that env is known to have."""
         var x = env
         var n = i
         while n >= 4:
@@ -1719,9 +1742,12 @@ struct FastChecker[V: Bool](Movable):
             var base = self._reserve(n)
             var i = base + n
             var x = e
+            if self.elbr(e) > self._e_size(en):
+                self.fail("loose bound variable")
             while i > base:
                 i -= 1
-                var v = self.ev(en, sub, self.eb(x))
+                var b = self.eb(x)
+                var v = self._env_at(en, self.ea(b)) if self.ek(b) == E_BVAR else self.eval(en, sub, b)
                 self.stack.unsafe_set(i, v)
                 x = self.ea(x)
             if self.ek(f) == E_CONST:
