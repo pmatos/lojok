@@ -1531,7 +1531,17 @@ struct Parser[PAR: Bool](Movable):
         return self.doc.boolean(self._req(obj, key))
 
     def _str_is(self, tok: Int, s: StaticString) -> Bool:
-        return self.doc.is_string(tok) and self.doc.key_is(tok, s)
+        if not self.doc.is_string(tok):
+            return False
+        if not self.doc.escaped[tok]:
+            return self.doc.key_is(tok, s)
+        var sp = self.doc.string_span(tok)
+        var text = List[UInt8]()
+        try:
+            unescape(self.p, sp[0], sp[1], text, self.v32)
+        except:
+            return False
+        return Span(text) == s.as_bytes()
 
     def _id_array(mut self, tok: Int, is_level: Bool) raises -> List[UInt32]:
         """An array of name ids (or level ids), resolved."""

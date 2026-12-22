@@ -134,7 +134,7 @@ pruned environment.
 
 ## The official kernel at v4.36.0
 
-This is the behaviour lojok must match. Sources are in `src/kernel/` at tag `v4.36.0` of `leanprover/lean4` (commit `611c117`). It is the kernel of the Lean release that produced the arena exports. Until 2026-11-26 the reference was `nightly-2026-11-14`; the table below lists how the two differ.
+This is the behaviour lojok must match on exports of format 3.1. The next section lists what changes for format 3.2. Sources are in `src/kernel/` at tag `v4.36.0` of `leanprover/lean4` (commit `611c117`). It is the kernel of the Lean release that produced the arena exports. Until 2026-11-26 the reference was `nightly-2026-11-14`; the table below lists how the two differ.
 
 **Conversion order** (`type_checker.cpp:1128-1203`):
 1. Quick check: pointer or structural equality, or a recorded success.
@@ -210,6 +210,31 @@ Most arena exports, mathlib included, come from Lean 4.36.0. Its exported recurs
 7. Find nested-inductive occurrences syntactically, without normalising.
 8. Keep large elimination for recursive inductive predicates.
 9. Include the level substitution, the context and the pruned environment in every closure and cache key.
+
+## The official kernel at v4.38.0-rc1
+
+Lean 4.38 writes export format 3.2. At arena commit `54aba96` (2026-12-21) init, std, mathlib, cslib and nearly all small tests use it. lojok checks such a file by the v4.38.0-rc1 rules (`Store.v438`). The older corpora stay on format 3.1 and the v4.36.0 rules.
+
+| Subject | v4.38.0-rc1, compared with v4.36.0 |
+|---|---|
+| Inductive flags | The export states `isImpredicative`, `hasProjections`, `hasEta`, `hasLargeElim` and `isK`. The kernel checks each against the type instead of deriving it when it needs it. |
+| Projections and struct eta | Allowed by `hasProjections` and `hasEta`, not by a Prop test on the term. |
+| Recursors without large elimination | Have no reduction rules. |
+| Struct eta | A partial constructor application is padded with fresh variables. |
+| Unit-like eta | Also for Pi types that end in one, and for structures whose fields are all propositions or unit-like. |
+| Partial recursor applications | Eta-expanded and reduced when the major premise is a structure or K-like. |
+| Proof irrelevance | Before cheap `whnf_core`. |
+| Prop recursor majors | Not reduced to whnf first. |
+| Universe levels | A complete comparison runs when normalisation leaves the question open. |
+| String literals | `String` and `ByteArray` literals have projections; a literal is no longer expanded into `String.mk` during conversion. `ByteArray.size` and `ByteArray.getAsNat!` compute on literals. |
+| Quotient | `Quot.lift` lives in `Sort (max 1 u)`, and any quotient record adds all four constants. |
+| Export reader | Ids in order, integers only, valid UTF-8, no unknown keys. The header's value and `mdata` data are skipped, so repeated keys inside them are accepted. |
+
+lojok's fast engine leaves out partial struct eta and the recursor eta rule. It may only accept, so there it falls back to the reference engine.
+
+Where lojok declines although v4.38.0-rc1 decides: a reference to a later declaration, a generated constant the export lacks, JSON nested more than 64 levels, and a nested occurrence that matches an earlier one but may differ in binder names, which the loader drops.
+
+The `bad-prelude/` tests forge definitions such as `Nat.add`. `leanchecker` trusts the prelude and the arena's entry for it declines them. lojok makes the same assumption: it accepts 20 of the 26, so its entry declines the group too.
 
 ## Ideas ranked for lojok
 

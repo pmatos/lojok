@@ -8,7 +8,7 @@
 # Needs docker. Retrain after changing the source or the Mojo nightly.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-arena_rev="${1:-fdc02de}"
+arena_rev="${1:-54aba96}"
 nixpkgs_rev="$(sed -n 's/^NIXPKGS_REV=//p' "$root/scripts/arena-build.sh")"
 shift || true
 inputs=("$@")
