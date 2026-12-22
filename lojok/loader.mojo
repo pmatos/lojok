@@ -23,6 +23,7 @@ what lojok can faithfully read; any other message is a rejection.
 from std.bit import count_trailing_zeros
 from std.os import getenv
 from std.memory import pack_bits, bitcast
+from std.sys import CompilationTarget, llvm_intrinsic
 
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR,
@@ -36,7 +37,7 @@ from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.store import (
     BIG_NUM,
     Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
-    put_loaded, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
+    put_loaded, put_app, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
 )
 
 comptime _NL = UInt8(10)
@@ -342,6 +343,62 @@ def _short_nums(p: BytePtr, pa: Int, na: Int, pb: Int, nb: Int, mut a: UInt64, m
 
 
 @always_inline
+def _nondigits32(p: BytePtr, pos: Int) -> UInt64:
+    """Bit i is set when byte pos + i is no ASCII digit (32 bytes)."""
+    var v = p.unsafe_offset(pos).unsafe_load[width=32]()
+    var x = bitcast[DType.int8, 32](v + SIMD[DType.uint8, 32](256 - 48 - 128))
+    return UInt64(pack_bits[.uint32](x.gt(SIMD[DType.int8, 32](-128 + 9))))
+
+
+@inline(.never)
+def _long_nums(p: BytePtr, pa: Int, na: Int, pb: Int, nb: Int, mut a: UInt64, mut b: UInt64) -> Bool:
+    """_short_nums for what _two_nums does not read."""
+    return _short_nums(p, pa, na, pb, nb, a, b)
+
+
+comptime _MASKS = 72
+"""Where the digit masks start in _digit_table, in words."""
+
+
+def _digit_table() -> List[UInt64]:
+    """Word n, up to 64, is the least number of n digits, or 2^64 - 1 for n
+    without a _two_nums result. The 8 bytes at byte 8 * _MASKS + n are 15
+    where the last n of 8 bytes are, for n up to 8, and 0 before."""
+    var t = List[UInt64](length=_MASKS + 10, fill=0xFFFF_FFFF_FFFF_FFFF)
+    var v = UInt64(1)
+    for n in range(1, 9):
+        t[n] = v
+        v *= 10
+    t[_MASKS] = 0
+    t[_MASKS + 1] = 0x0F0F_0F0F_0F0F_0F0F
+    return t^
+
+
+@always_inline
+def _two_nums(p: BytePtr, tab: Pointer[UInt64, MutUntrackedOrigin], ea: Int, na: Int, eb: Int, nb: Int, mut a: UInt64, mut b: UInt64) -> Bool:
+    """The numbers of na and nb digits that end before ea and eb. False when
+    one has no digits, more than 8 or a leading zero, or is 0."""
+    comptime if not CompilationTarget.has_avx2():
+        return False
+    var m = tab.unsafe_offset(_MASKS).unsafe_bitcast[UInt8]()
+    var w = SIMD[DType.uint64, 2](_load_u64(p, ea - 8), _load_u64(p, eb - 8))
+    w &= SIMD[DType.uint64, 2](
+        _pack8(m.unsafe_offset(na).unsafe_load[width=8]()), _pack8(m.unsafe_offset(nb).unsafe_load[width=8]())
+    )
+    var x2 = llvm_intrinsic["llvm.x86.ssse3.pmadd.ub.sw.128", SIMD[DType.int16, 8]](
+        bitcast[DType.int8, 16](w), bitcast[DType.int8, 16](SIMD[DType.uint16, 8](10 | 1 << 8)))
+    var x4 = llvm_intrinsic["llvm.x86.sse2.pmadd.wd", SIMD[DType.int32, 4]](
+        x2, bitcast[DType.int16, 8](SIMD[DType.uint32, 4](100 | 1 << 16)))
+    var x5 = llvm_intrinsic["llvm.x86.sse41.packusdw", SIMD[DType.int16, 8]](x4, x4)
+    var x8 = llvm_intrinsic["llvm.x86.sse2.pmadd.wd", SIMD[DType.int32, 4]](
+        x5, bitcast[DType.int16, 8](SIMD[DType.uint32, 4](10000 | 1 << 16)))
+    var v = bitcast[DType.uint64, 2](x8)[0]
+    a = v & 0xFFFF_FFFF
+    b = v >> 32
+    return a >= tab[unsafe_offset=na] and b >= tab[unsafe_offset=nb]
+
+
+@always_inline
 def _run(nd: UInt64, at: Int) -> Int:
     """Length of the digit run starting at window offset `at`, given the
     inverted digit mask; 0 when there is none or it may not end inside the
@@ -499,6 +556,7 @@ struct Parser[PAR: Bool](Movable):
     var id_open: UInt64
     var id_tail: UInt64
     var id_len: Int
+    var digit_tab: List[UInt64]
     var lv_buf: List[UInt32]
     var fd_all: List[UInt64]
     var fd_lps: List[UInt64]
@@ -577,6 +635,7 @@ struct Parser[PAR: Bool](Movable):
         self.id_open = 0
         self.id_tail = 0
         self.id_len = 0
+        self.digit_tab = _digit_table()
         self.lv_buf = List[UInt32](capacity=16)
         self.fd_all = List[UInt64](capacity=16)
         self.fd_lps = List[UInt64](capacity=16)
@@ -1084,14 +1143,20 @@ struct Parser[PAR: Bool](Movable):
         else:
             self._spell_id(self.next_e)
 
-    @inline(.never)
+    @always_inline
     def _carry_id(mut self, v: UInt64, tail: UInt64) -> UInt64:
         """The id_tail of v, given that of v - 1 with 1 added to its last
         digit, a 9."""
-        var t = tail - (10 << 56) + (1 << 48)
-        if ((t >> 48) & 0xFF) == 58:
-            self._spell_id(v)
-            return self.id_tail
+        var t = tail
+        var at = 56
+        var first = 64 - 8 * min(self.id_len, 9)
+        while ((t >> UInt64(at)) & 0xFF) == 58:
+            t -= 10 << UInt64(at)
+            at -= 8
+            if at <= first or at < 0:
+                self._spell_id(v)
+                return self.id_tail
+            t += 1 << UInt64(at)
         return t
 
     @inline(.never)
@@ -1143,6 +1208,10 @@ struct Parser[PAR: Bool](Movable):
         var tail = self.id_tail
         var nodes = st.nodes
         var masks = st.masks
+        var tab = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=Int(self.digit_tab.unsafe_ptr()))
+        var dsum = self.dsum
+        var dlo = self.dlo
+        var own = DEP_MANY | (self.dhere + 1)
         comptime APP = _pat64['{"app":{']()
         comptime PI = _pat64['{"forall']()
         while pos <= stop:
@@ -1154,11 +1223,13 @@ struct Parser[PAR: Bool](Movable):
                 if not _sep[':{"arg":'](p, pos + 6):
                     break
                 q = pos + 14
-                var nd = ~UInt64(_digits32(p, q))
+                var nd = _nondigits32(p, q)
                 var n = Int(count_trailing_zeros(nd))
-                var m = Int(count_trailing_zeros((nd >> UInt64(n)) >> 6))
                 var r = q + n + 6
-                if not _sep[',"fn":'](p, q + n) or not _short_nums(p, r, m, q, n, a, b):
+                var m = Int(count_trailing_zeros(nd >> UInt64((n + 6) & 63)))
+                if not _sep[',"fn":'](p, q + n):
+                    break
+                if not _two_nums(p, tab, r + m, m, q + n, n, a, b) and not _long_nums(p, r, m, q, n, a, b):
                     break
                 q = r + m
                 if _load_u64(p, q) != head:
@@ -1167,9 +1238,9 @@ struct Parser[PAR: Bool](Movable):
                 if _load_u64(p, q - 8) != tail or not _sep['}\n'](p, q):
                     break
                 q += 2
-                if max(a, b) >= next:
+                if a >= next or b >= next:
                     break
-                put_loaded[E_APP](nodes, masks, Int(next), a, b)
+                put_app(nodes, masks, Int(next), a, b)
             else:
                 var kind: UInt32
                 q = pos + 26
@@ -1213,7 +1284,7 @@ struct Parser[PAR: Bool](Movable):
                     break
                 q += 8
                 n = Int(count_trailing_zeros(nd >> UInt64(n + 8)))
-                if not _short_nums(p, q, n, body, ln, a, b):
+                if not _two_nums(p, tab, q + n, n, body + ln, ln, a, b) and not _long_nums(p, q, n, body, ln, a, b):
                     break
                 q += n
                 if kind == E_LAM:
@@ -1234,7 +1305,13 @@ struct Parser[PAR: Bool](Movable):
                 else:
                     put_loaded[E_PI](nodes, masks, Int(next), a, b)
             pos = q
-            self._dep_two(Int(next), UInt32(a), UInt32(b))
+            # the summary for the dependency order: what older operands stand
+            # for is used here, and the node stands for this declaration
+            if Int(a) < dlo:
+                self._dep_old(a)
+            if Int(b) < dlo:
+                self._dep_old(b)
+            dsum[unsafe_offset=Int(next)] = own
             next += 1
             tail += 1 << 56
             if tail >= (58 << 56):
@@ -1252,18 +1329,11 @@ struct Parser[PAR: Bool](Movable):
         return pos
 
     @always_inline
-    def _dep_two(mut self, idx: Int, a: UInt32, b: UInt32):
-        """_dep_node for a node with the two operands a and b."""
-        var here = self.dhere
-        var acc = self.dsum[unsafe_offset=Int(a)]
-        var sb = self.dsum[unsafe_offset=Int(b)]
-        if acc != 0 and Int(a) < self.dlo:
-            self._dep_mark((acc & ~DEP_MANY) - 1, here)
-        if sb != 0:
-            if Int(b) < self.dlo:
-                self._dep_mark((sb & ~DEP_MANY) - 1, here)
-            acc = sb if (acc == 0 or acc == sb) else DEP_MANY
-        self.dsum[unsafe_offset=idx] = (DEP_MANY | (here + 1)) if (acc & DEP_MANY) != 0 else acc
+    def _dep_old(mut self, a: UInt64):
+        """Mark what the operand a, older than this declaration, stands for."""
+        var sm = self.dsum[unsafe_offset=Int(a)]
+        if sm != 0:
+            self._dep_mark((sm & ~DEP_MANY) - 1, self.dhere)
 
     @always_inline
     def _not_eol(mut self, q: Int) -> Bool:
