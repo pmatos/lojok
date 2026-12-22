@@ -13,6 +13,7 @@ that made it.
 """
 
 from std.bit import count_leading_zeros
+from std.memory import bitcast
 from std.os import getenv
 from std.ffi import external_call
 from std.sys import size_of
@@ -126,7 +127,7 @@ def _hi(a: UInt64, b: UInt64) -> UInt64:
 @always_inline
 def _pair(p: Pointer[UInt32, MutUntrackedOrigin], i: Int) -> UInt64:
     """Words i and i + 1 of p."""
-    return p.unsafe_offset(i).unsafe_bitcast[UInt64]()[]
+    return bitcast[DType.uint64, 1](p.unsafe_offset(i).unsafe_load[width=2]())
 
 
 def _zmap(bytes: Int) -> Int:
@@ -1419,7 +1420,7 @@ struct FastChecker[V: Bool](Movable):
         var to = self.sp_items.p.unsafe_offset(o)
         i = 0
         while i < n:
-            to.unsafe_offset(i).unsafe_bitcast[UInt64]()[] = _pair(args, i)
+            to.unsafe_offset(i).unsafe_store(args.unsafe_offset(i).unsafe_load[width=2]())
             i += 2
         self.sp_items.n = o + n
         self.sp_slots.unsafe_set(slot, (h >> 32 << 32) | UInt64(id))
@@ -1525,10 +1526,16 @@ struct FastChecker[V: Bool](Movable):
         var d = self.depth
         var n = UInt64(d) | (1 << 32)
         if d < SCOPE:
-            n = 0
-            for i in range(d):
-                if self.scope.unsafe_get(i) == ty:
-                    n += 1
+            var seen = SIMD[DType.uint32, 8](0)
+            var i = 0
+            while i + 8 <= d:
+                var tys = self.scope.p.unsafe_offset(i).unsafe_load[width=8]()
+                seen += tys.eq(ty).cast[DType.uint32]()
+                i += 8
+            n = UInt64(seen.reduce_add())
+            while i < d:
+                n += UInt64(1) if self.scope.unsafe_get(i) == ty else UInt64(0)
+                i += 1
             self.scope.unsafe_set(d, ty)
         var x = self.cltab.get(n, UInt64(ty))
         if x == NONE:
