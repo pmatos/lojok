@@ -58,6 +58,7 @@ comptime NOV: UInt32 = 0xFFFF_FFFE
 
 # NRec.cls: a definition or theorem to unfold; anything whnf_core reduces
 comptime NC_DELTA: UInt32 = 1
+comptime SCOPE = 256
 comptime NC_CORE: UInt32 = 2
 
 comptime ONLY: UInt64 = 0
@@ -559,6 +560,8 @@ struct FastChecker[V: Bool](Movable):
     var names_gen: UInt32
     var rel_masks: List[UInt64]
     var cltab: Cache
+    var scope: ZArr[UInt32]
+    """The binder types of the first SCOPE enclosing scopes."""
     var depth: Int
     var in_probe: Bool
     var probe_end: Int
@@ -764,6 +767,7 @@ struct FastChecker[V: Bool](Movable):
         self.names_gen = 0
         self.rel_masks = List[UInt64]()
         self.cltab = Cache(18 + xs)
+        self.scope = ZArr[UInt32](SCOPE)
         self.depth = 0
         self.loaded = tc[].s[].count
         self.sup_p = Cache(4 + xs)
@@ -1316,13 +1320,23 @@ struct FastChecker[V: Bool](Movable):
         return self.mk(V_LOCAL, id, 0, 0, 0, True)
 
     def enter(mut self, ty: UInt32) raises -> UInt32:
-        """The local for a binder of type ty at the current depth, then one
-        level deeper. Sibling scopes share it; nested scopes never do."""
-        var x = self.cltab.get(UInt64(self.depth), UInt64(ty))
+        """The local for a binder of type ty, then one level deeper. It is
+        named by ty and the number of enclosing binders of type ty, so
+        scopes at any depth share it, but nested scopes never do. Past
+        SCOPE binders the depth names it instead."""
+        var d = self.depth
+        var n = UInt64(d) | (1 << 32)
+        if d < SCOPE:
+            n = 0
+            for i in range(d):
+                if self.scope.unsafe_get(i) == ty:
+                    n += 1
+            self.scope.unsafe_set(d, ty)
+        var x = self.cltab.get(n, UInt64(ty))
         if x == NONE:
             x = self.local(ty)
-            self.cltab.put(UInt64(self.depth), UInt64(ty), x)
-        self.depth += 1
+            self.cltab.put(n, UInt64(ty), x)
+        self.depth = d + 1
         return x
 
     def clo(mut self, env: UInt32, sub0: UInt32, body: UInt32, typed: Bool) raises -> UInt32:
