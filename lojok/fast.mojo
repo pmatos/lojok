@@ -54,6 +54,10 @@ comptime V_STR: UInt8 = 7
 # a memo entry meaning "computed, no result" (no unfolding)
 comptime NOV: UInt32 = 0xFFFF_FFFE
 
+# NRec.cls: a definition or theorem to unfold; anything whnf_core reduces
+comptime NC_DELTA: UInt32 = 1
+comptime NC_CORE: UInt32 = 2
+
 comptime ONLY: UInt64 = 0
 comptime CHECK: UInt64 = 1
 
@@ -141,6 +145,17 @@ struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
     @always_inline
     def unsafe_set(self, i: Int, v: Self.T):
         self.p[unsafe_offset=i] = v
+
+
+@fieldwise_init
+struct NRec(TrivialRegisterPassable):
+    """What a session knows about a constant's name: its declaration and
+    how applications of it reduce. Valid while gen is the session's."""
+
+    var idx: UInt32
+    var gen: UInt32
+    var cls: UInt32
+    var nlps: UInt32
 
 
 @fieldwise_init
@@ -472,7 +487,8 @@ struct FastChecker[V: Bool](Movable):
     var steps: Int
     var eager: Bool
     var reltab: Tab
-    var fctab: Cache
+    var names: ZArr[NRec]
+    var names_gen: UInt32
     var rel_masks: List[UInt64]
     var cltab: Cache
     var depth: Int
@@ -680,7 +696,8 @@ struct FastChecker[V: Bool](Movable):
         self.steps = 0
         self.eager = False
         self.reltab = Tab(8)
-        self.fctab = Cache(18 + xs)
+        self.names = ZArr[NRec](tc[].s[].num_names() + 1)
+        self.names_gen = 0
         self.rel_masks = List[UInt64]()
         self.cltab = Cache(18 + xs)
         self.depth = 0
@@ -814,7 +831,7 @@ struct FastChecker[V: Bool](Movable):
         self.lpstab.reset()
         self.lpstab2.reset()
         self.reltab.reset()
-        self.fctab.reset()
+        self.names_gen += 1
         self.rel_masks.clear()
         self.nl_off.clear()
         self.nl_len.clear()
@@ -1680,17 +1697,37 @@ struct FastChecker[V: Bool](Movable):
         self.insttab.put(UInt64(p), UInt64(a), r)
         return r
 
+    @always_inline
     def find(mut self, name: UInt32) raises -> UInt32:
         """TypeChecker.find_const, remembering found constants for the
         session: a constant visible to one declaration is visible to every
         later one."""
-        var hit = self.fctab.get(UInt64(name), 0)
-        if hit != NONE:
-            return hit
+        return self.name_info(name).idx
+
+    @always_inline
+    def name_info(mut self, name: UInt32) raises -> NRec:
+        if Int(name) < len(self.names):
+            var r = self.names.unsafe_get(Int(name))
+            if r.gen == self.names_gen:
+                return r
+        return self._name_miss(name)
+
+    @no_inline
+    def _name_miss(mut self, name: UInt32) raises -> NRec:
         var i = self.tc[].find_const(name)
-        if i != NONE and i < self.tc[].cur:
-            self.fctab.put(UInt64(name), 0, i)
-        return i
+        if i == NONE:
+            # reduce_quot goes by name alone
+            return NRec(NONE, 0, NC_CORE, 0)
+        var d = self.tc[].decl(i)
+        var cls = NC_CORE
+        if d.kind == D_DEF or d.kind == D_THM:
+            cls = NC_DELTA
+        elif d.kind == D_CTOR or d.kind == D_INDUCT or d.kind == D_AXIOM or d.kind == D_OPAQUE:
+            cls = 0
+        var r = NRec(i, self.names_gen, cls, d.lparams_len)
+        if i < self.tc[].cur and Int(name) < len(self.names):
+            self.names.unsafe_set(Int(name), r)
+        return r
 
     def ctor_info(mut self, v: UInt32) raises -> Decl:
         """The constructor at the head of v, or a declaration of another kind."""
@@ -1723,12 +1760,9 @@ struct FastChecker[V: Bool](Movable):
     def is_delta(mut self, v: UInt32) raises -> UInt32:
         if self.kind(v) != V_CONST:
             return NONE
-        var i = self.find(self._va(v))
-        if i == NONE:
-            return NONE
-        var d = self.tc[].decl(i)
-        if (d.kind == D_DEF or d.kind == D_THM) and self.tc[].num_levels(self._vb(v)) == Int(d.lparams_len):
-            return i
+        var r = self.name_info(self._va(v))
+        if (r.cls & NC_DELTA) != 0 and self.tc[].num_levels(self._vb(v)) == Int(r.nlps):
+            return r.idx
         return NONE
 
     def unfold(mut self, v: UInt32) raises -> UInt32:
@@ -1770,6 +1804,8 @@ struct FastChecker[V: Bool](Movable):
     def whnf_core(mut self, v: UInt32) raises -> UInt32:
         var k = self.kind(v)
         if k != V_CONST and k != V_PROJ:
+            return v
+        if k == V_CONST and (self.name_info(self._va(v)).cls & NC_CORE) == 0:
             return v
         var m = self.vals.unsafe_get(Int(v)).wc
         if m != NONE:
@@ -1842,6 +1878,8 @@ struct FastChecker[V: Bool](Movable):
             return self.whnf_core(v)
         var k = self.kind(v)
         if k != V_CONST and k != V_PROJ:
+            return v
+        if k == V_CONST and (self.name_info(self._va(v)).cls & NC_CORE) == 0:
             return v
         var m = self.vals.unsafe_get(Int(v)).wc
         if m != NONE:
