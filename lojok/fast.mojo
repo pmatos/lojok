@@ -3143,12 +3143,31 @@ struct FastChecker[V: Bool](Movable):
                 t = self.const_type(i, self._vb(v))
             else:
                 t = self.proj_type(self._va(v), self._vb(v), self._vc(v))
-            for j in range(self.nargs(v)):
-                var p = self.ensure_pi(t)
-                t = self.inst_pi(p, self.arg(v, j))
-            r = t
+            r = self.pi_result(t, v)
         self.vals.unsafe_get(Int(v)).ty = r
         return r
+
+    def pi_result(mut self, t0: UInt32, v: UInt32) raises Fault -> UInt32:
+        """The type of v, whose head has type t0. The binders that follow one
+        another in a codomain are entered together, without building the Pi
+        values between."""
+        var t = t0
+        var n = self.nargs(v)
+        var j = 0
+        while j < n:
+            var c = self._vb(self.ensure_pi(t))
+            var env = self.push(self._c_env(c), self.arg(v, j) if self.uses_arg(c) else self.dummy)
+            var b = self._c_body(c)
+            j += 1
+            if self._c_typed(c):
+                t = self.infer(env, self._c_sub(c), b, ONLY)
+                continue
+            while j < n and self.ek(b) == E_PI:
+                b = self.eb(b)
+                env = self.push(env, self.arg(v, j) if self._reads0(b) else self.dummy)
+                j += 1
+            t = self.ev(env, self._c_sub(c), b)
+        return t
 
     def proj_type(mut self, sname: UInt32, idx32: UInt32, sv: UInt32) raises Fault -> UInt32:
         var idx = Int(idx32)
@@ -3372,33 +3391,63 @@ struct FastChecker[V: Bool](Movable):
             ty = self.eb(ty)
         return ty
 
-    def sort_after(mut self, name: UInt32, nargs: Int) raises Fault -> Int:
-        """For a constant applied to nargs arguments: 1 when the result is a
-        sort, 2 when the result's type is an inductive in a sort that is
-        never Prop, 0 when the declared types do not show either."""
-        var i = self.find(name)
-        if i == NONE:
+    def const_proof(mut self, i: UInt32, nargs: Int) raises Fault -> UInt32:
+        """What declaration i's type alone says about applications to nargs
+        arguments: 1 when they are never proofs, 2 plus the level of the sort
+        their type lives in, in i's parameters, or 0 when it does not show."""
+        var key2 = UInt64(nargs) | (UInt64(2) << 40)
+        var hit = self.reltab.get(UInt64(i), key2)
+        if hit != NONE:
+            return hit
+        var doms = self.take()
+        var ty = self.tc[].decl(i).type
+        while len(doms) < nargs and self.ek(ty) == E_PI:
+            doms.append(self.ea(ty))
+            ty = self.eb(ty)
+        var r: UInt32 = 0
+        if len(doms) == nargs:
+            r = self._level_code(self.sort_level(ty, doms, True))
+        self.give(doms^)
+        self.reltab.put(UInt64(i), key2, r)
+        return r
+
+    def field_proof(mut self, sname: UInt32, idx: UInt32, nargs: Int) raises Fault -> UInt32:
+        """const_proof for projection idx of structure sname applied to nargs
+        arguments, with the level in the structure's parameters."""
+        var k1 = (UInt64(idx) << 32) | UInt64(sname)
+        var key2 = UInt64(nargs) | (UInt64(3) << 40)
+        var hit = self.reltab.get(k1, key2)
+        if hit != NONE:
+            return hit
+        var r: UInt32 = 0
+        var i = self.find(sname)
+        if i != NONE:
+            var d = self.tc[].decl(i)
+            var c = NONE
+            if d.kind == D_INDUCT and d.list_len == 1:
+                c = self.find(self.tc[].env[].ids[Int(d.list_off)])
+            if c != NONE:
+                var n = Int(d.n0) + Int(idx)
+                var doms = self.take()
+                var ty = self.tc[].decl(c).type
+                while len(doms) < n and self.ek(ty) == E_PI:
+                    doms.append(self.ea(ty))
+                    ty = self.eb(ty)
+                if len(doms) == n and self.ek(ty) == E_PI:
+                    ty = self.ea(ty)
+                    while len(doms) < n + nargs and self.ek(ty) == E_PI:
+                        doms.append(self.ea(ty))
+                        ty = self.eb(ty)
+                    if len(doms) == n + nargs:
+                        r = self._level_code(self.sort_level(ty, doms, True))
+                self.give(doms^)
+        self.reltab.put(k1, key2, r)
+        return r
+
+    def _level_code(self, l: UInt32) -> UInt32:
+        if l == NONE:
             return 0
-        var ty = self.strip_pis(self.tc[].decl(i).type, nargs)
-        if ty == NONE:
-            return 0
-        var k = self.ek(ty)
-        if k == E_SORT:
-            return 1
-        var h = ty
-        var hn = 0
-        while self.ek(h) == E_APP:
-            h = self.ea(h)
-            hn += 1
-        if self.ek(h) != E_CONST:
-            return 0
-        var j = self.find(self.ea(h))
-        if j == NONE:
-            return 0
-        var r = self.strip_pis(self.tc[].decl(j).type, hn)
-        if r != NONE and self.ek(r) == E_SORT and is_not_zero(self.s, self.ea(r)):
-            return 2
-        return 0
+        return UInt32(1) if is_not_zero(self.s, l) else l + 2
 
     def not_proof(mut self, v: UInt32) raises Fault -> Bool:
         """Whether v is certainly not a proof, judged from declared types
@@ -3407,7 +3456,17 @@ struct FastChecker[V: Bool](Movable):
         if k == V_SORT or k == V_PI or k == V_NAT or k == V_STR or k == V_BYTES:
             return True
         if k == V_CONST:
-            return self.sort_after(self._va(v), self.nargs(v)) != 0
+            var i = self.find(self._va(v))
+            if i == NONE:
+                return False
+            var c = self.const_proof(i, self.nargs(v))
+            if c < 2:
+                return c == 1
+            if self.vals.unsafe_get(Int(v)).ty != NONE:
+                return False
+            return is_not_zero(self.s, self.inst_level(self.sub(self.tc[].decl(i), self._vb(v)), c - 2))
+        if k == V_PROJ:
+            return self.field_proof(self._va(v), self._vb(v), self.nargs(v)) == 1
         if k == V_LOCAL and self.nargs(v) == 0:
             var t = self.l_type.unsafe_get(Int(self._va(v)))
             var tk = self.kind(t)
@@ -3539,9 +3598,16 @@ struct FastChecker[V: Bool](Movable):
 
     def prop_dom(mut self, e: UInt32, doms: List[UInt32]) raises Fault -> Bool:
         """Whether the binder domain e, under binders whose domains are doms
-        (innermost last), is a proposition by declared types alone: its head,
-        a constant or a bound variable, has a type that ends in Sort 0 after
-        its arguments."""
+        (innermost last), is a proposition by declared types alone."""
+        var l = self.sort_level(e, doms, False)
+        return l != NONE and normalizes_to_zero(self.s, l)
+
+    def sort_level(mut self, e: UInt32, doms: List[UInt32], inst: Bool) raises Fault -> UInt32:
+        """A level that is zero exactly when the type e, under binders whose
+        domains are doms (innermost last), is a proposition, or NONE: e's
+        head, a constant or a bound variable, has a type that ends in a sort
+        after its arguments. With inst the level is in the parameters of the
+        declaration that e is from, otherwise possibly in its head's."""
         var loc = self.take()
         var x = e
         while self.ek(x) == E_PI:
@@ -3552,14 +3618,13 @@ struct FastChecker[V: Bool](Movable):
         while self.ek(h) == E_APP:
             h = self.ea(h)
             k += 1
-        var ty: UInt32
+        var ty = NONE
         var hk = self.ek(h)
+        var j = NONE
         if hk == E_CONST:
-            var j = self.find(self.ea(h))
-            if j == NONE:
-                self.give(loc^)
-                return False
-            ty = self.tc[].decl(j).type
+            j = self.find(self.ea(h))
+            if j != NONE:
+                ty = self.tc[].decl(j).type
         elif hk == E_BVAR:
             var idx = Int(self.ea(h))
             var nl = len(loc)
@@ -3567,15 +3632,22 @@ struct FastChecker[V: Bool](Movable):
                 ty = loc[nl - 1 - idx]
             elif idx - nl < len(doms):
                 ty = doms[len(doms) - 1 - (idx - nl)]
-            else:
-                self.give(loc^)
-                return False
-        else:
+        elif hk == E_SORT and k == 0:
             self.give(loc^)
-            return False
+            return mk_succ(self.s, self.ea(h))
         self.give(loc^)
+        if ty == NONE:
+            return NONE
         var r = self.strip_pis(ty, k)
-        return r != NONE and self.ek(r) == E_SORT and normalizes_to_zero(self.s, self.ea(r))
+        if r == NONE or self.ek(r) != E_SORT:
+            return NONE
+        var l = self.ea(r)
+        if inst and j != NONE:
+            var d = self.tc[].decl(j)
+            if Int(d.lparams_len) != self.tc[].num_levels(self.eb(h)):
+                return NONE
+            l = level_instantiate_at(self.s, l, self.tc[].env[].ids, Int(d.lparams_off), Int(d.lparams_len), Int(self.s[].ll_off.unsafe_get(Int(self.eb(h)))))
+        return l
 
     def cmp_mask(mut self, i: UInt32, n: Int) raises Fault -> UInt64:
         """Bit j set when argument j (of n) of constant i must be compared
@@ -3901,6 +3973,9 @@ struct FastChecker[V: Bool](Movable):
             return False
         var np = Int(c.n2)
         if self.nargs(s) != np + Int(c.n3):
+            return False
+        # two applications of one constructor were compared field by field
+        if self.kind(t) == V_CONST and self._va(t) == self._va(s) and self.nargs(t) == self.nargs(s):
             return False
         if not self._tc_is_non_rec_structure(c.n0):
             return False
