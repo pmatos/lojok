@@ -63,6 +63,24 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Page faults on 2026-12-22
+
+The arena counts user-space instructions, so page faults do not affect the
+ranking, but they take time. With 4 KB pages, mathlib took 29.9 M of them.
+`reserve` now asks for 2 MB pages with `madvise`. The memory works the same
+when the system has none.
+
+| Run | Wall before | Wall after | Faults before | Faults after | Peak RSS |
+|---|---|---|---|---|---|
+| init, `-j 1` | 14.7 s | 8.4 s | 1.95 M | 0.14 M | +4.2% |
+| std, `-j 4` | 23.5 s | 7.6 s | 3.54 M | 0.61 M | +1.6% |
+| mathlib, `-j 1` | 241 s | 188 s | 29.9 M | 2.3 M | +0.8% |
+
+These are single runs on a 4-core virtual machine, so the walls are rough;
+an earlier pair of init runs gave 12.7 s and 7.8 s. User-space instructions
+on the mathlib slice rise by 0.13% (11.013 to 11.027 G), with a profile
+that was not retrained for this change.
+
 ### Status on 2026-12-22, second round
 
 A second round on the 4.38 exports, measured as in the first: callgrind

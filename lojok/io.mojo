@@ -71,16 +71,20 @@ def thread_cpu_ns() -> Int:
 comptime _PROT_RW = 3
 comptime _MAP_ANON_NORESERVE = 0x02 | 0x20 | 0x4000
 comptime _MADV_DONTNEED = 4
+comptime _MADV_HUGEPAGE = 14
 
 
 def reserve(bytes: Int) raises -> Int:
     """Reserve `bytes` of zeroed address space. Pages cost memory only once
-    they are touched."""
+    they are touched. Asks for 2 MB pages, which take one page fault instead
+    of 512; without them the memory works the same."""
     var addr = external_call["mmap", Int](
         Int(0), bytes, c_int(_PROT_RW), c_int(_MAP_ANON_NORESERVE), c_int(-1), Int(0)
     )
     if addr == -1:
         raise Error("resource: cannot reserve memory")
+    if bytes >= (1 << 21):
+        _ = external_call["madvise", c_int](addr, bytes, c_int(_MADV_HUGEPAGE))
     return addr
 
 
