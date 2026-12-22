@@ -601,7 +601,7 @@ Tried and rejected:
 ## Lean 4.38 exports (2026-12-22)
 
 The arena's exports moved to Lean 4.38.0-rc1, and the profile was retrained on
-its init and std. These counts come from `valgrind --tool=callgrind` on a
+init and std exports from that release. These counts come from `valgrind --tool=callgrind` on a
 build for `x86-64-v3`, because the machine had no hardware counter. They are
 not hardware counts, and the other checkers' numbers are the arena's own, from
 its snapshot of 2026-12-21, so the comparison is only indicative.
@@ -609,7 +609,7 @@ its snapshot of 2026-12-21, so the comparison is only indicative.
 | Test | lojok (callgrind) | hyperlean | lean-jl | aitp | slean | nano-lean |
 |---|---:|---:|---:|---:|---:|---:|
 | init | 20.8 G | 11.7 G | 15.2 G | 19.5 G | 21.1 G | 22.0 G |
-| std | 33.3 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
+| std | 36.4 G | 21.8 G | 26.6 G | 33.3 G | 36.1 G | 38.9 G |
 | mathlib | 378.1 G | 262.0 G | 250.0 G | 281.8 G | 325.8 G | 332.5 G |
 
 Cache verification with `--verify-shallow 1` and `--verify-fresh 1` found no
