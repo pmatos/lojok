@@ -161,8 +161,8 @@ A Lean release that changes one of these definitions needs new digests from
 prints a `prelude` line with what the file qualified for.
 
 `tests/prelude` (written by `scripts/gen_prelude_tests.py`) holds a proof of
-`False` for each native operation and literal kind that the official kernel
-accepts, and valid files with their own definitions. Two other names are
+`False`, which the official kernel accepts, for each native operation and for
+string literals. It also has other unusual preludes, valid ones included. Two other names are
 trusted without harm: `optParam` and its relatives, dropped from the types of
 constructor fields, because the type of the recursor is then checked in full
 (`optparam_not_id`), and `dontcare`, which only fills unused variables.
