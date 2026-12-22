@@ -45,6 +45,7 @@ work, and we set out to achieve what looks impossible. In practice:
 | [docs/m5-scale.md](docs/m5-scale.md) | Speed tiers 1 and 2 on every corpus, allocation work, fresh cache verification |
 | [docs/m6-parallel.md](docs/m6-parallel.md) | Parallel checking: the block frontier, cancellation, worker stores, D4 |
 | [docs/m7-instructions.md](docs/m7-instructions.md) | The fast engine, mathlib instruction counts against nano-lean, PGO, open decisions |
+| [docs/lean-kernel-challenge.md](docs/lean-kernel-challenge.md) | The Lean Kernel Challenge problems as benchmarks, and how the 4.37.0 kernel differs from 4.36.0 |
 | `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
 
 ## How the arena scores us
@@ -114,6 +115,8 @@ build/lojok --prelude-digests FILE  # digests of the file's native operations
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
 scripts/gen_prelude_tests.py        # rewrite tests/prelude
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker for the file's format (cached)
+scripts/gen_challenge.py [PROBLEM...]    # Lean Kernel Challenge examples -> tests/generated/challenge
+scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecker v4.37.0
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`
 scripts/cleanroom.sh [ARENA_REV]    # build HEAD in Ubuntu 22.04 + the arena's nix shell
