@@ -2504,6 +2504,9 @@ struct FastChecker[V: Bool](Movable):
     @always_inline
     def _check_arg(mut self, env: UInt32, sub: UInt32, a: UInt32, dom: UInt32) raises:
         """The argument a must have type dom."""
+        if self.s[].kind(a) == E_LAM and self.kind(dom) == V_PI:
+            self.check_lam(env, sub, a, dom)
+            return
         var at = self.infer(env, sub, a, CHECK)
         if at == dom:
             return
@@ -2517,6 +2520,39 @@ struct FastChecker[V: Bool](Movable):
             ok = self.def_eq(at, dom)
         if not ok:
             self.fail("application type mismatch")
+
+    def check_lam(mut self, env0: UInt32, sub0: UInt32, e0: UInt32, ty0: UInt32) raises:
+        """The lambda e0 must have the Pi type ty0. Its body is checked under
+        the binder and its type compared with the codomain there, so the
+        lambda's own type is never built."""
+        var e = e0
+        var ty = ty0
+        var env = self.trim(env0, e) if self.s[].lbr(e) > 0 else UInt32(0)
+        var hl = has_lparam(self.s, e)
+        var sub = sub0 if hl else UInt32(0)
+        var k1 = (UInt64(e) << 32) | UInt64(env)
+        var kc = ((self.lps_id if hl else UInt64(0)) << 32) | (UInt64(sub) << 1) | CHECK
+        var kl = kc | (UInt64(1) << 63)
+        if self.inftab.get(k1, kl) == ty:
+            return
+        var d0 = self.depth
+        while self.s[].kind(e) == E_LAM and self.kind(ty) == V_PI:
+            self.tick()
+            var de = self.s[].a(e)
+            _ = self.ensure_sort(self.infer(env, sub, de, CHECK))
+            var dom = self.ev(env, sub, de)
+            if dom != self._va(ty) and not self.def_eq(dom, self._va(ty)):
+                self.fail("application type mismatch")
+            var x = self.enter(dom)
+            var c = self._vb(ty)
+            ty = self.inst(c, x if self.uses_arg(c) else self.dummy)
+            env = self.push(env, x)
+            e = self.s[].b(e)
+        var at = self.infer(env, sub, e, CHECK)
+        if at != ty and not self.def_eq(at, ty):
+            self.fail("application type mismatch")
+        self.depth = d0
+        self.inftab.put(k1, kl, ty0)
 
     def is_eager_reduce(self, e: UInt32) -> Bool:
         return self.tc[].is_eager_reduce(e)
@@ -3913,7 +3949,10 @@ struct FastChecker[V: Bool](Movable):
             return
         if d.kind == D_THM and not normalizes_to_zero(self.s, srt):
             self.fail("theorem type is not Prop")
-        var vt = self.infer(0, 0, d.value, CHECK)
         var tv = self.eval(0, 0, d.type)
+        if self.s[].kind(d.value) == E_LAM and self.kind(tv) == V_PI:
+            self.check_lam(0, 0, d.value, tv)
+            return
+        var vt = self.infer(0, 0, d.value, CHECK)
         if not self.def_eq(vt, tv):
             self.fail("declaration type mismatch")
