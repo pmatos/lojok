@@ -7,7 +7,8 @@ Use `pmatos/lojok` for GitHub operations.
 
 Goal: the expected verdict on every
 [Lean Kernel Arena](https://arena.lean-lang.org) test, and the verdict of
-`leanchecker` v4.36.0 on its `either` tests, at a lower instruction
+`leanchecker` on its `either` tests (v4.38.0-rc1 for export format 3.2,
+v4.36.0 for format 3.1), at a lower instruction
 count on mathlib than any other checker. See [Roadmap.md](Roadmap.md) for
 milestones and the definition of parity.
 
@@ -58,9 +59,9 @@ work, and we set out to achieve what looks impossible. In practice:
 
 These are not negotiable. A false accept is the worst possible outcome.
 
-- The behavioural reference is the kernel source (`src/kernel/`) at tag `v4.36.0` of `leanprover/lean4`, the release that produced the arena exports. It differs from both the nightlies and master. Follow the "Rules for matching the reference's verdicts" in [docs/prior-art.md](docs/prior-art.md).
+- The behavioural reference is the kernel source (`src/kernel/`) of `leanprover/lean4`, at a tag chosen by the export's `meta.format.version`: `v4.38.0-rc1` for 3.2 (`Store.v438`), `v4.36.0` for 3.1 or a file without a version. A newer format is declined. The two kernels differ in many places, so a change to a shared path needs the verdict of both. Follow the "Rules for matching the reference's verdicts" in [docs/prior-art.md](docs/prior-art.md).
 - When in doubt, decline (exit 2). Never reject a declaration that you merely failed to check.
-- Before changing whnf, def-eq, inductive or cache code, get the official verdict with `leanchecker --from-export FILE` from the pinned toolchain (`elan toolchain install leanprover/lean4:v4.36.0`). `nightly-2026-11-14`, the arena's official checker, gives different verdicts on 9 corner cases.
+- Before changing whnf, def-eq, inductive or cache code, get the official verdict with `leanchecker --from-export FILE` from the pinned toolchain (`elan toolchain install leanprover/lean4:v4.38.0-rc1`, and `v4.36.0` for format 3.1). `scripts/diff_oracle.py` picks the right one for each file.
 - Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora. On the corpora use `--verify-fresh 1` (recomputation against empty caches) together with `--verify-shallow 1`, and on `tests/` also `--verify-caches` (recomputation without caches). Where a fresh run cannot finish (reachability, a few mathlib declarations), add `--verify-budget 10000` and report the abandoned count. With `-j N` the verify modes run on N checker threads; `LOJOK_SHARD=K/N` can still split a run across processes. Each mode misses a kind of bug that another finds; see [docs/m4-parity.md](docs/m4-parity.md) and [docs/m5-scale.md](docs/m5-scale.md).
 - Every soundness change runs the full reject suite. A false accept only shows up on input that must be rejected.
 - Treat the input as untrusted. Bounds-check every id, count and offset.
@@ -109,7 +110,7 @@ LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whos
 LOJOK_REORDER=0 build/lojok FILE   # check in file order instead of dependency order (-j 1)
 scripts/pgo.sh build [OUT]          # profile-guided build with pgo/lojok.profdata (arena-build.sh does this)
 scripts/pgo-train.sh                # retrain pgo/lojok.profdata with nixpkgs' LLVM 23 (D7), in Docker
-scripts/diff_oracle.py PATH...      # verdicts vs leanchecker v4.36.0 (cached)
+scripts/diff_oracle.py PATH...      # verdicts vs leanchecker for the file's format (cached)
 scripts/gen_challenge.py [PROBLEM...]    # Lean Kernel Challenge examples -> tests/generated/challenge
 scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecker v4.37.0
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included

@@ -37,9 +37,9 @@ which brings `build/challenge/` to about 13 GB.
 ## Results on 2026-12-22
 
 lojok at commit `6980e82`, plain build (no PGO), `-j 1`, against
-`leanchecker` v4.37.0. lojok and `leanchecker` accept all 37 exports. When the
-expected answer of a case is off by one, both reject it (tried on the first
-case of each computation problem). `--verify-shallow 1` and
+`leanchecker` v4.37.0. lojok and `leanchecker` accept all 37 exports. After the Lean 4.38 port (commit `e7141fd`) lojok still accepts
+all 37. When the expected answer of a case is off by one, both reject it
+(tried on the first case of each computation problem). `--verify-shallow 1` and
 `--verify-fresh 1` find no mismatch on any export and abandon no hit.
 
 The machine was a 4-vCPU cloud container without hardware counters, so this
@@ -85,8 +85,9 @@ The profiles suggest two different causes:
 ## Lean 4.37.0 against 4.36.0
 
 Lean 4.37.0 writes the same export format as 4.36.0 (3.1.0), and lojok
-reads it unchanged. Its kernel has different rules, though. In
-`src/kernel/`, between the tags `v4.36.0` and `v4.37.0`:
+checks every file in that format by the 4.36.0 rules. The 4.37.0 kernel has
+different rules, though. In `src/kernel/`, between the tags `v4.36.0` and
+`v4.37.0`:
 
 1. `is_def_eq_core` tries proof irrelevance before the cheap `whnf_core`,
    not after it.

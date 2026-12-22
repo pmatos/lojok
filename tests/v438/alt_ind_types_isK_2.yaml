@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'Eq': (kernel) type is incorrectly marked as having large elimination: It can live in Prop and has one constructor, but is neither a K-like

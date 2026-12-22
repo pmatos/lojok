@@ -24,6 +24,11 @@ def mix(h, v):
     return x ^ (x >> 29)
 
 
+def sat(n):
+    """Counts and indices are kept in 32 bits, saturated."""
+    return min(n, 0xFFFFFFFF)
+
+
 def fold(h):
     x = h ^ (h >> 32)
     x = (x * 0xD6E8FEB86659FD93) & M64
@@ -154,7 +159,7 @@ def main():
                 elif "proj" in o:
                     p = o["proj"]
                     h = mix(mix(0xB0, 9), nh[p["typeName"]])
-                    eh.set(i, fold(mix(mix(h, p["idx"]), eh[p["struct"]])))
+                    eh.set(i, fold(mix(mix(h, sat(p["idx"])), eh[p["struct"]])))
                     info(i, lb[p["struct"]], fl[p["struct"]] & 3, p["struct"])
                 elif "natVal" in o:
                     limbs = nat_limbs(o["natVal"])
@@ -223,19 +228,19 @@ def main():
                 ind = o["inductive"]
                 for t in ind["types"]:
                     emit(5, t, unsafe(t), True,
-                         f" params={t['numParams']} indices={t['numIndices']} nested={t['numNested']}"
+                         f" params={sat(t['numParams'])} indices={sat(t['numIndices'])} nested={sat(t['numNested'])}"
                          f" rec={b01(t['isRec'])} refl={b01(t['isReflexive'])} ctors={names_of(t['ctors'])}")
                 for c in ind["ctors"]:
                     emit(6, c, unsafe(c), False,
-                         f" induct={name_str(c['induct'])} cidx={c['cidx']}"
-                         f" params={c['numParams']} fields={c['numFields']}")
+                         f" induct={name_str(c['induct'])} cidx={sat(c['cidx'])}"
+                         f" params={sat(c['numParams'])} fields={sat(c['numFields'])}")
                 for r in ind["recs"]:
                     rules = ",".join(
-                        f"{name_str(x['ctor'])}/{x['nfields']}/{hex(eh[x['rhs']])}/{hex(ih[x['rhs']])}" for x in r["rules"]
+                        f"{name_str(x['ctor'])}/{sat(x['nfields'])}/{hex(eh[x['rhs']])}/{hex(ih[x['rhs']])}" for x in r["rules"]
                     )
                     emit(7, r, unsafe(r), True,
-                         f" params={r['numParams']} indices={r['numIndices']} motives={r['numMotives']}"
-                         f" minors={r['numMinors']} k={b01(r['k'])} rules=[{rules}]")
+                         f" params={sat(r['numParams'])} indices={sat(r['numIndices'])} motives={sat(r['numMotives'])}"
+                         f" minors={sat(r['numMinors'])} k={b01(r['k'])} rules=[{rules}]")
 
 if __name__ == "__main__":
     main()

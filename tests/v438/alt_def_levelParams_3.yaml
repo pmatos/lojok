@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'levelComp5': (kernel) failed to add declaration to environment, duplicate universe level parameter: 'u'

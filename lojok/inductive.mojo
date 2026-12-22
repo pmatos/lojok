@@ -1,6 +1,9 @@
 """Inductive declarations: a port of the official `inductive.cpp`
 (`environment::add_inductive`, `add_inductive_fn` and the nested-inductive
-elimination) at v4.36.0, in the same order.
+elimination) at v4.36.0, in the same order. With `TypeChecker.v438` it
+follows v4.38.0 instead, where a declaration states whether each type is
+impredicative, K-like, has projections, eta and large elimination, and the
+kernel checks these flags.
 
 Replay sends each inductive block to the kernel and then compares the
 constructors and recursors the kernel generates with the exported ones
@@ -31,6 +34,23 @@ def _kerr(msg: String) -> Error:
     return Error("kernel: " + msg)
 
 
+@fieldwise_init
+struct IndFlags(ImplicitlyCopyable, Movable):
+    """What a declaration states about one type (4.38 rules)."""
+
+    var impredicative: Bool
+    var k: Bool
+    var has_proj: Bool
+    var has_eta: Bool
+    var large_elim: Bool
+
+    def __init__(out self):
+        self = Self(False, False, False, False, False)
+
+    def __init__(out self, d: Decl):
+        self = Self(d.impredicative, d.k, d.has_proj, d.has_eta, d.large_elim)
+
+
 struct IndDecl(Copyable, Movable):
     """A (mutual) inductive declaration: types and their constructors."""
 
@@ -38,18 +58,21 @@ struct IndDecl(Copyable, Movable):
     var types: List[UInt32]
     var c_names: List[List[UInt32]]
     var c_types: List[List[UInt32]]
+    var flags: List[IndFlags]
 
     def __init__(out self):
         self.names = List[UInt32]()
         self.types = List[UInt32]()
         self.c_names = List[List[UInt32]]()
         self.c_types = List[List[UInt32]]()
+        self.flags = List[IndFlags]()
 
-    def add(mut self, name: UInt32, ty: UInt32, var cn: List[UInt32], var ct: List[UInt32]):
+    def add(mut self, name: UInt32, ty: UInt32, var cn: List[UInt32], var ct: List[UInt32], flags: IndFlags):
         self.names.append(name)
         self.types.append(ty)
         self.c_names.append(cn^)
         self.c_types.append(ct^)
+        self.flags.append(flags)
 
 
 # ----------------------------------------------------------------------
@@ -88,6 +111,26 @@ def _visit_consts(s: SPtr, e: UInt32, names: List[UInt32], prefix: UInt32) raise
                 return s[].b(t)
             stack.append(s[].a(t))
     return NONE
+
+
+def _has_binder(s: SPtr, e: UInt32) -> Bool:
+    var seen = Set[UInt32]()
+    var stack = List[UInt32]()
+    stack.append(e)
+    while len(stack) > 0:
+        var t = stack.pop()
+        if t in seen:
+            continue
+        seen.add(t)
+        var k = kind(s, t)
+        if k == E_LAM or k == E_PI or k == E_LET:
+            return True
+        if k == E_APP:
+            stack.append(s[].b(t))
+            stack.append(s[].a(t))
+        elif k == E_PROJ:
+            stack.append(s[].a(t))
+    return False
 
 
 def has_let(s: SPtr, e: UInt32) -> Bool:
@@ -428,8 +471,14 @@ def check_inductive_types(mut tc: TypeChecker, mut st: AddInd) raises:
         if first:
             st.result_level = lvl
             st.is_not_zero = is_not_zero(s, lvl)
+            if st.d.flags[0].impredicative and not normalizes_to_zero(s, lvl):
+                raise _kerr("inductive datatype marked as impredicative must always live in Prop")
         elif not is_equivalent(s, lvl, st.result_level):
             raise _kerr("mutually inductive types must live in the same universe")
+        elif st.d.flags[idx].impredicative != st.d.flags[0].impredicative:
+            raise _kerr("mutually defined inductive types must all have the same impredicativity tag")
+        elif st.d.flags[idx].large_elim != st.d.flags[0].large_elim:
+            raise _kerr("mutually defined inductive types must all have the same large elimination tag")
         st.ind_consts.append(mk_const(s, name, st.ll))
         first = False
 
@@ -462,7 +511,8 @@ def _compute_is_reflexive(mut tc: TypeChecker, st: AddInd) raises -> Bool:
 
 def declare_inductive_types(mut tc: TypeChecker, mut st: AddInd) raises:
     st.is_rec = _compute_is_rec(tc, st)
-    st.is_reflexive = _compute_is_reflexive(tc, st)
+    if not tc.v438:
+        st.is_reflexive = _compute_is_reflexive(tc, st)
     for idx in range(st.ntypes()):
         var n = st.d.names[idx]
         check_name(tc, n)
@@ -478,6 +528,12 @@ def declare_inductive_types(mut tc: TypeChecker, mut st: AddInd) raises:
         d.list_len = c[1]
         d.is_rec = st.is_rec
         d.is_reflexive = st.is_reflexive
+        if tc.v438:
+            d.impredicative = st.d.flags[idx].impredicative
+            d.k = st.k_target
+            d.has_proj = st.d.flags[idx].has_proj
+            d.has_eta = st.d.flags[idx].has_eta
+            d.large_elim = st.d.flags[idx].large_elim
         tc.add_tmp(d)
     tc.clear_caches()
 
@@ -579,8 +635,26 @@ def _fast_ctor_type(mut tc: TypeChecker, st: AddInd, n: UInt32, t: UInt32) raise
     return False
 
 
+def _drop_tmp(mut tc: TypeChecker):
+    """Leave the environment that holds the generated constants."""
+    tc.tmp_base += len(tc.tmp)
+    tc.tmp.clear()
+    tc.tmp_by_name = Dict[UInt32, Int]()
+    tc.clear_caches()
+
+
+def _declare_as_axioms(mut tc: TypeChecker, st: AddInd) raises:
+    """v4.38.0 checks the constructors where the types are not known to be
+    inductive."""
+    for idx in range(st.ntypes()):
+        check_name(tc, st.d.names[idx])
+        tc.add_tmp(_mk_decl(D_AXIOM, st.d.names[idx], tc, st.lparams, st.d.types[idx]))
+    tc.clear_caches()
+
+
 def check_constructors(mut tc: TypeChecker, mut st: AddInd) raises:
     var s = tc.s
+    var any_level = st.d.flags[0].impredicative if tc.v438 else normalizes_to_zero(s, st.result_level)
     for idx in range(st.ntypes()):
         var found = Set[UInt32]()
         for j in range(len(st.d.c_names[idx])):
@@ -602,7 +676,7 @@ def check_constructors(mut tc: TypeChecker, mut st: AddInd) raises:
                     xs.append(st.params[i])
                 else:
                     var srt = tc.ensure_sort_core(tc.infer(dom))
-                    if not (is_geq(s, st.result_level, s[].a(srt)) or normalizes_to_zero(s, st.result_level)):
+                    if not (any_level or is_geq(s, st.result_level, s[].a(srt))):
                         raise _kerr(
                             "universe level of type_of(arg #" + String(i + 1) + ") of '" + s[].name_to_string(n)
                             + "' is too big for the corresponding inductive datatype"
@@ -672,9 +746,61 @@ def _elim_only_at_universe_zero(mut tc: TypeChecker, st: AddInd) raises -> Bool:
     return False
 
 
+def check_large_elim(st: AddInd) raises:
+    """v4.38.0: whether the declared large elimination is allowed."""
+    if not st.d.flags[0].large_elim:
+        return
+    var what = "type is incorrectly marked as having large elimination: "
+    if st.d.flags[0].impredicative:
+        raise _kerr(what + "impredicative types only eliminate to Prop")
+    if st.is_not_zero:
+        return
+    if st.ntypes() > 1:
+        raise _kerr(what + "mutually recursive inductive predicates only eliminate to Prop")
+    var num_intros = len(st.d.c_names[0])
+    if num_intros == 0:
+        return
+    if num_intros > 1:
+        raise _kerr(what + "it can live in Prop but has more than one constructor")
+    if not (st.d.flags[0].has_eta or st.k_target):
+        raise _kerr(what + "it can live in Prop, and is neither K-like nor eta-expandable")
+
+
+def check_projs_eta(mut tc: TypeChecker, st: AddInd) raises:
+    """v4.38.0's init_projs_eta."""
+    for idx in range(st.ntypes()):
+        var f = st.d.flags[idx]
+        if not f.has_proj:
+            if f.has_eta:
+                raise _kerr("type cannot have eta with no projections")
+            continue
+        if len(st.d.c_names[idx]) != 1:
+            raise _kerr("type cannot have projections: it doesn't have exactly one constructor")
+        if st.nindices[idx] != 0:
+            raise _kerr("type cannot have projections: it has indices")
+        if f.impredicative:
+            raise _kerr("impredicative types cannot have projections")
+        if f.has_eta and _compute_is_rec(tc, st):
+            raise _kerr("recursive types cannot be eta-expandable")
+
+
+def check_k_target(tc: TypeChecker, mut st: AddInd) raises:
+    """v4.38.0's init_K_target: the declared flag must be allowed."""
+    if not st.d.flags[0].k:
+        for idx in range(1, st.ntypes()):
+            if st.d.flags[idx].k:
+                raise _kerr("type is incorrectly marked as K-like: the types of the mutual block differ")
+        st.k_target = False
+        return
+    init_k_target(tc, st)
+    if not st.k_target:
+        raise _kerr("type is incorrectly marked as K-like")
+
+
 def init_elim_level(mut tc: TypeChecker, mut st: AddInd) raises:
     var s = tc.s
-    if _elim_only_at_universe_zero(tc, st):
+    var only_zero = not st.d.flags[0].large_elim if tc.v438 else _elim_only_at_universe_zero(tc, st)
+    if only_zero:
         st.elim_level = 0
         st.elim_param = NONE
     else:
@@ -825,6 +951,8 @@ def _mk_rec_rules(mut tc: TypeChecker, st: AddInd, d_idx: Int, minors: List[UInt
     var s = tc.s
     var lvls = _rec_levels(tc, st)
     var rules = List[UInt32]()
+    if tc.v438 and not st.d.flags[0].large_elim:
+        return rules^
     for j in range(len(st.d.c_names[d_idx])):
         var b_u = List[UInt32]()
         var u = List[UInt32]()
@@ -932,11 +1060,22 @@ def add_inductive_fn(mut tc: TypeChecker, mut st: AddInd) raises:
             if st.lparams[i] == st.lparams[j]:
                 raise _kerr("failed to add declaration to environment, duplicate universe level parameter")
     check_inductive_types(tc, st)
-    declare_inductive_types(tc, st)
-    check_constructors(tc, st)
-    declare_constructors(tc, st)
-    init_elim_level(tc, st)
-    init_k_target(tc, st)
+    if tc.v438:
+        check_projs_eta(tc, st)
+        check_k_target(tc, st)
+        check_large_elim(st)
+        init_elim_level(tc, st)
+        _declare_as_axioms(tc, st)
+        check_constructors(tc, st)
+        _drop_tmp(tc)
+        declare_inductive_types(tc, st)
+        declare_constructors(tc, st)
+    else:
+        declare_inductive_types(tc, st)
+        check_constructors(tc, st)
+        declare_constructors(tc, st)
+        init_elim_level(tc, st)
+        init_k_target(tc, st)
     mk_rec_infos(tc, st)
     declare_recursors(tc, st)
     check_recursors(tc, st)
@@ -1053,6 +1192,10 @@ def _replace_if_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: U
     var Iparams = _replace_params(tc, el, IAs, As)
     for j in range(len(el.nested_exprs)):
         if expr_eq(s, el.nested_exprs[j], Iparams):
+            if tc.v438 and _has_binder(s, Iparams):
+                # v4.38.0 also compares binder names and binder info, which
+                # the loader drops
+                tc.binder_match = True
             var auxI = _apps(s, mk_const(s, el.nested_names[j], el.lvls), As)
             return mk_app_n(s, auxI, args, I_nparams, len(args) - I_nparams)
     var result = NONE
@@ -1081,7 +1224,8 @@ def _replace_if_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: U
             var t = instantiate_lparams(s, J_cnstr_info.type, tc.decl_lparams(J_cnstr_info), I_lvl_items)
             t = _instantiate_pi_params(tc, t, I_nparams, args)
             ct.append(_pi(tc, As, t))
-        el.new.add(auxJ_name, auxJ_type, cn^, ct^)
+        var fl = IndFlags(el.new.flags[0].impredicative, J_info.k, J_info.has_proj, False, el.new.flags[0].large_elim)
+        el.new.add(auxJ_name, auxJ_type, cn^, ct^, fl)
     if result == NONE:
         tc.unsupported("nested inductive is not in its own `all` list")
     return result
@@ -1288,11 +1432,38 @@ def _process_rec(mut tc: TypeChecker, rs: Restore, el: Elim, rec_name: UInt32, a
     out.append(d)
 
 
+def _add_restored_type(mut tc: TypeChecker, rs: Restore, d: IndDecl, i: Int, mut out: List[Decl]) raises:
+    var nd = rs.get(d.names[i])
+    check_name(tc, nd.name)
+    var r = _push_ids(tc, d.names)
+    nd.all_off = r[0]
+    nd.all_len = r[1]
+    tc.add_tmp(nd)
+    out.append(nd)
+
+
+def _check_nested_args(mut tc: TypeChecker, el: Elim) raises:
+    """The parametric arguments of the nested occurrences escape the
+    auxiliary declaration, so check them here."""
+    tc.clear_caches()
+    for j in range(len(el.nested_exprs)):
+        _ = tc.check(el.nested_exprs[j])
+    tc.clear_caches()
+
+
 def add_inductive(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparams: Int) raises -> List[Decl]:
     """environment::add_inductive. Returns the constants it adds, in order:
     the types, then each type's constructors and recursor, then the
     auxiliary recursors."""
     var s = tc.s
+    tc.binder_match = False
+    if tc.v438:
+        for i in range(len(d.names)):
+            var loose = has_loose_bvars(s, d.types[i])
+            for t in d.c_types[i]:
+                loose = loose or has_loose_bvars(s, t)
+            if loose:
+                raise _kerr("declaration '" + s[].name_to_string(d.names[i]) + "' has loose bound variables")
     for i in range(len(d.names)):
         if not tc.nested_in_export:
             break
@@ -1331,20 +1502,16 @@ def add_inductive(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparam
             rs.rec_old.append(mk_name_str(s, ind_name, "rec"))
             rs.rec_new.append(name_append_after(s, mk_name_str(s, main_name, "rec"), next_idx))
             next_idx += 1
-    tc.tmp_base += len(tc.tmp)
-    tc.tmp.clear()
-    tc.tmp_by_name = Dict[UInt32, Int]()
-    tc.clear_caches()
+    _drop_tmp(tc)
     var new_recs = List[UInt32]()
+    if tc.v438:
+        for i in range(ntypes):
+            _add_restored_type(tc, rs, d, i, out)
+        _check_nested_args(tc, el)
     for i in range(ntypes):
         var ind = rs.get(d.names[i])
-        check_name(tc, ind.name)
-        var nd = ind
-        var r = _push_ids(tc, d.names)
-        nd.all_off = r[0]
-        nd.all_len = r[1]
-        tc.add_tmp(nd)
-        out.append(nd)
+        if not tc.v438:
+            _add_restored_type(tc, rs, d, i, out)
         for c in range(Int(ind.list_len)):
             var cn = tc.env[].ids[Int(ind.list_off) + c]
             var ci = rs.get(cn)
@@ -1359,11 +1526,8 @@ def add_inductive(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparam
     for i in range(len(rs.rec_old)):
         _process_rec(tc, rs, el, rs.rec_old[i], d.names, out)
         new_recs.append(out[len(out) - 1].name)
-    tc.clear_caches()
-    # the parametric arguments of the nested occurrences escape the
-    # auxiliary declaration, so check them here
-    for j in range(len(el.nested_exprs)):
-        _ = tc.check(el.nested_exprs[j])
+    if not tc.v438:
+        _check_nested_args(tc, el)
     tc.clear_caches()
     for i in range(ntypes):
         for c in range(len(d.c_names[i])):

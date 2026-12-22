@@ -13,7 +13,7 @@ from lojok.memo import Memo, MISS
 from lojok.level import SPtr
 from lojok.level import instantiate as level_instantiate
 from lojok.store import (
-    NONE, NONDEP_INFO, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR,
+    NONE, NONDEP_INFO, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES,
     E_PROJ, E_FVAR, F_LPARAM, F_FVAR,
 )
 
@@ -521,7 +521,7 @@ def _eq(s: SPtr, a: UInt32, b: UInt32, mut memo: Memo) raises -> Bool:
         return xa.a == xb.a
     if k == E_CONST:
         return xa.a == xb.a and xa.b == xb.b
-    if k == E_NAT or k == E_STR:
+    if k == E_NAT or k == E_STR or k == E_BYTES:
         return s[].lit_eq(a, b)
     var key = (UInt64(min(a, b)) << 32) | UInt64(max(a, b))
     if memo.get(key) != MISS:
@@ -583,6 +583,8 @@ def show(s: SPtr, e: UInt32, depth: Int = 8) -> String:
         return "<bignat>"
     if k == E_STR:
         return "<str>"
+    if k == E_BYTES:
+        return "<bytes>"
     if k == E_PROJ:
         return show(s, s[].a(e), depth - 1) + "." + String(s[].c(e))
     return "?"
