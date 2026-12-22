@@ -63,6 +63,84 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Status on 2026-12-22, second round
+
+A second round on the 4.38 exports, measured as in the first: callgrind
+at `-j 1` on `x86-64-v3` builds with the committed profile, retrained at
+the end on init and std. "m2" is a mathlib slice: the dependencies of
+three theorems, 330 MB.
+
+| Corpus (Lean 4.38.0-rc1) | Before | After | Change |
+|---|---:|---:|---:|
+| init | 17.56 G | @INIT@ | @INITC@ |
+| std | 31.2 G | @STD@ | @STDC@ |
+| m2 | 15.09 G | 11.01 G | −27.0% |
+| mathlib | 322.3 G | @ML@ | @MLC@ |
+
+The changes, in order, with the total on m2 of a build without a profile:
+
+| Change | m2 |
+|---|---:|
+| Before | 17.88 G |
+| Binder locals named by type and nesting; one field of an instance | 16.61 G |
+| Runs of expression lines | 15.51 G |
+| Projection functions | 15.23 G |
+| One load less per node; lets before an instance; experiment switches | 14.77 G |
+| First application of a spine, first binder of a closure | 14.41 G |
+| Tables without generations | 14.10 G |
+| One-word faults | 13.73 G |
+| Openness on demand | 13.48 G |
+| Argument lists two at a time | 13.36 G |
+| Argument counts in the nodes | 13.16 G |
+| Loaded check at the entry only | 12.87 G |
+| Argument comparison, `enter` | 12.81 G |
+
+- **Binder locals.** A binder's local is identified by its type and by how
+  many enclosing binders have the same type. Before, the depth named it,
+  so equal terms under different numbers of binders shared nothing. The
+  locals of nested scopes still always differ. Past 256 binders the depth
+  names the local again.
+- **One field of an instance.** A projection whose structure unfolds to
+  `fun xs => C a1 .. an`, also with lets before `C`, evaluates only the
+  field it takes.
+- **Projection functions.** An application of `fun xs => xi.idx` goes
+  straight to the field, or to the stuck projection, without evaluating
+  the body. The verify modes compare with plain unfolding.
+- **Runs of expression lines.** See [m1-loader.md](m1-loader.md).
+- **Tables without generations.** A slot holds its value plus one, so a
+  zeroed slot is empty and needs no generation. Starting a session gives
+  the pages back to the system. Exact tables are probed once for a lookup
+  and the insertion that follows it.
+- **One-word faults.** Mojo returns an `Error` through memory, and every
+  method that can raise copied its words at each return. The engine's
+  methods now raise `Fault`, which fits a register. `FastChecker.why`
+  keeps the reason.
+- **Openness on demand.** Few values are ever asked whether they contain a
+  local, so the answer is found by a walk when needed and then kept.
+- **Argument counts in the nodes.** The `c` word of a loaded application
+  holds its number of arguments besides its uses as a function, so
+  evaluation no longer walks to the head to count them.
+- **Loaded check at the entry.** The engine only reads the loader's nodes.
+  An expression is checked for that once, where it enters evaluation or
+  inference, because everything below a loaded node is loaded. The verify
+  modes still check every step.
+
+Tried and rejected, with the change on m2:
+
+- Looking open applications up only in a two-way `evp`: 0.5 G worse. It
+  avoids no evaluation that the two caches together did not.
+- Comparing an argument's type with its domain piece by piece, without
+  building the domain: 0.15 to 1.3 G worse. The domain is mostly in the
+  cache already, or needed later.
+- Storing the first environment made from another in its record, and
+  instantiating Pi types without `insttab`: both slightly worse.
+- Training the profile on init and m2: 0.4% worse on m2 than on init and
+  std.
+
+Most of what is left is real work: a repeated evaluation is rare (about
+5% of the misses), but 55% of the evaluated applications give a value
+that another expression already gave.
+
 ### Status on 2026-12-22
 
 A profiling round on init, std and a slice of mathlib. The counts are
@@ -569,13 +647,12 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   exact.
 - **Two projections.** When both sides are the same projection, the
   structures are compared with `def_eq`. Equal structures have equal
-  projections. Toggle: `LOJOK_X_PROJLD=1` restores lazy delta on the
-  structures.
+  projections.
 - **Level substitutions.** An expression without universe parameters is
   evaluated and inferred under the empty substitution. Substitutions are
   keyed by parameter names, exactly for up to four names, and a
   substitution that maps each parameter to itself is empty. Each of these
-  leaves the instantiation unchanged. Toggle: `LOJOK_X_NOSUBNORM=1`.
+  leaves the instantiation unchanged.
   A first version also dropped the substitution of a foreign expression
   inside a declaration without parameters. It produced wrong types, and
   82 mathlib declarations fell back with a type mismatch. That bug is
