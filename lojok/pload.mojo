@@ -16,7 +16,7 @@ from std.atomic import Atomic
 
 from lojok.env import Env, Decl, D_INDUCT, D_CTOR, D_REC
 from lojok.io import BytePtr, drop_pages, monotonic_ns, thread_cpu_ns
-from lojok.loader import Parser, Track, find_line_end
+from lojok.loader import Parser, Track, find_line_end, read_format
 from lojok.store import Store, NONE, N_STR, L_PARAM, L_SUCC
 from lojok.threads import Pool, nap_us
 
@@ -232,6 +232,7 @@ def load_parallel(
 ) raises:
     """Parse chunks on `threads` workers while the calling thread commits
     them in file order."""
+    read_format(p, size, st)
     var first = find_line_end(p, 0, size)
     if first >= size:
         return

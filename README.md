@@ -1,7 +1,8 @@
 # lojok
 
 lojok is a Lean 4 kernel written in Mojo. It checks declarations in
-`lean4export` NDJSON and targets the verdicts of `leanchecker` v4.36.0.
+`lean4export` NDJSON and targets the verdicts of `leanchecker`: v4.38.0-rc1
+for export format 3.2, and v4.36.0 for format 3.1.
 It uses an evaluating checker for common declarations and a substitution
 checker for the full range of rules it implements.
 
@@ -31,8 +32,8 @@ for a checker error.
 
 Start with a Lean theorem and its proof. Lean compiles the source to an
 `.olean` module, and the bundled `leanexport` tool writes the theorem and
-its dependencies to NDJSON for lojok to check. Use Lean v4.36.0 for both
-steps.
+its dependencies to NDJSON for lojok to check. Use the same Lean version,
+v4.36.0 or v4.38.0-rc1, for both steps. The example uses v4.38.0-rc1.
 
 With [Elan](https://github.com/leanprover/elan) installed, save this example
 as `Proof.lean` in a scratch directory.
@@ -47,16 +48,16 @@ theorem swapAnd (p q : Prop) : p ∧ q → q ∧ p :=
 From that directory, in the same shell where you set `LOJOK`, run
 
 ```sh
-elan toolchain install leanprover/lean4:v4.36.0 &&
-elan run leanprover/lean4:v4.36.0 lean -o Proof.olean Proof.lean &&
-LEAN_PATH="$PWD" elan run leanprover/lean4:v4.36.0 leanexport Proof -- swapAnd > proof.ndjson &&
+elan toolchain install leanprover/lean4:v4.38.0-rc1 &&
+elan run leanprover/lean4:v4.38.0-rc1 lean -o Proof.olean Proof.lean &&
+LEAN_PATH="$PWD" elan run leanprover/lean4:v4.38.0-rc1 leanexport Proof -- swapAnd > proof.ndjson &&
 MODULAR_THREAD_BUSY_WAIT_US=0 "$LOJOK" -j 1 proof.ndjson
 ```
 
 Lean reports that `swapAnd` uses no axioms, and lojok prints `accepted`.
 
-For a proof in an existing Lake project pinned to Lean v4.36.0, run from
-the project's root. Replace `MyProject.Proof` with the module containing
+For a proof in an existing Lake project pinned to one of these versions, run
+from the project's root. Replace `MyProject.Proof` with the module containing
 your theorem and `MyNamespace.theoremName` with its fully qualified name.
 
 ```sh
@@ -78,7 +79,7 @@ explains how to interpret the axiom list.
 uv tool install pre-commit
 pre-commit install --install-hooks
 pre-commit run --all-files
-python3 scripts/run_tests.py --jobs 2 tests/inductive tests/loader tests/parallel
+python3 scripts/run_tests.py --jobs 2 tests/inductive tests/loader tests/parallel tests/v438
 ```
 
 Use Conventional Commit messages and PR titles. Changes to `main` go
@@ -88,10 +89,12 @@ changes.
 
 ## Lean Kernel Arena
 
-[The Arena configuration](arena/checker.yaml) is a draft. The local
-LLVM 23 profile-guided build accepted mathlib in 365.37 billion user-space
-instructions at one thread on the development machine.
-[Profiling notes](docs/m7-instructions.md) describe the measurement and
+[The Arena configuration](arena/checker.yaml) is ready to copy into the arena
+as `checkers/lojok.yaml`, once `rev` names a commit on `main`. The LLVM 23
+profile-guided build accepts the arena's mathlib export (Lean 4.38.0-rc1) at
+one thread with a peak of 10.1 GB of memory. The older mathlib export (Lean
+4.36.0) took 365.37 billion user-space instructions on the development machine.
+[Profiling notes](docs/m7-instructions.md) describe the measurements and
 [Roadmap.md](Roadmap.md) tracks Arena submission.
 
 ## License

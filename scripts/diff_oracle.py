@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compare lojok's verdicts with the pinned reference kernel (v4.36.0).
+"""Compare lojok's verdicts with the pinned reference kernels.
 
     scripts/diff_oracle.py [--checker PATH] [--jobs N] [--timeout S] PATH ...
 
 Each PATH is an .ndjson file or a directory searched for them. The oracle is
-`leanchecker --from-export` from the elan toolchain named in ORACLE. It exits
-0 to accept and 1 to reject. A lojok decline (exit 2) is reported but not
+`leanchecker --from-export` from an elan toolchain: v4.38.0-rc1 for export
+format 3.2, v4.36.0 for any other file, or the one given by --toolchain. It
+exits 0 to accept and 1 to reject. A lojok decline (exit 2) is reported but not
 counted as a disagreement. Oracle verdicts are cached by file hash in
 tests/.oracle-cache.json. Exits 1 if any verdict disagrees.
 """
@@ -16,21 +17,27 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-ORACLE = "leanprover--lean4---v4.36.0"
-LEANCHECKER = pathlib.Path.home() / ".elan" / "toolchains" / ORACLE / "bin" / "leanchecker"
+TOOLCHAINS = pathlib.Path.home() / ".elan" / "toolchains"
+ORACLE_31 = "leanprover--lean4---v4.36.0"
+ORACLE_32 = "leanprover--lean4---v4.38.0-rc1"
+FORMAT_32 = re.compile(rb'"format"\s*:\s*\{\s*"version"\s*:\s*"3\.2\.')
 
 
-def use_toolchain(name):
-    """Point ORACLE and LEANCHECKER at an elan toolchain directory name such
-    as leanprover--lean4---v4.36.0."""
-    global ORACLE, LEANCHECKER
-    ORACLE = name
-    LEANCHECKER = pathlib.Path.home() / ".elan" / "toolchains" / name / "bin" / "leanchecker"
+def oracle_for(path):
+    with path.open("rb") as f:
+        return ORACLE_32 if FORMAT_32.search(f.readline(4096)) else ORACLE_31
+
+
+def leanchecker(oracle):
+    return TOOLCHAINS / oracle / "bin" / "leanchecker"
+
+
 STATUS = {0: "accepted", 1: "rejected", 2: "declined"}
 CACHE = ROOT / "tests" / ".oracle-cache.json"
 _lock = threading.Lock()
@@ -46,20 +53,20 @@ def run(cmd, timeout):
     return STATUS.get(p.returncode, f"error({p.returncode})")
 
 
-def oracle_verdict(cache, path, timeout):
-    key = ORACLE + ":" + hashlib.sha256(path.read_bytes()).hexdigest()
+def oracle_verdict(cache, oracle, path, timeout):
+    key = oracle + ":" + hashlib.sha256(path.read_bytes()).hexdigest()
     with _lock:
         if key in cache:
             return cache[key]
-    verdict = run([str(LEANCHECKER), "--from-export", str(path)], timeout)
+    verdict = run([str(leanchecker(oracle)), "--from-export", str(path)], timeout)
     if verdict in ("accepted", "rejected"):
         with _lock:
             cache[key] = verdict
     return verdict
 
 
-def check(checker, cache, path, timeout):
-    oracle = oracle_verdict(cache, path, timeout)
+def check(checker, cache, toolchain, path, timeout):
+    oracle = oracle_verdict(cache, toolchain or oracle_for(path), path, timeout)
     ours = run([str(checker), str(path)], timeout)
     if ours == "declined":
         kind = "declined"
@@ -75,22 +82,22 @@ def main():
     ap.add_argument("--checker", default=ROOT / "build" / "lojok")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=600)
-    ap.add_argument("--toolchain", help="elan toolchain directory name (default: %(default)s)", default=ORACLE)
+    ap.add_argument("--toolchain", help="elan toolchain directory name, for every file")
     ap.add_argument("paths", nargs="+")
     a = ap.parse_args()
-    use_toolchain(a.toolchain)
-    if not LEANCHECKER.exists():
-        sys.exit(f"missing oracle; run: elan toolchain install "
-                 f"leanprover/lean4:v4.36.0")
 
     files = []
     for p in map(pathlib.Path, a.paths):
         files += sorted(p.rglob("*.ndjson")) if p.is_dir() else [p]
+    for name in {a.toolchain or oracle_for(f) for f in files}:
+        if not leanchecker(name).exists():
+            sys.exit("missing oracle; run: elan toolchain install " +
+                     name.replace("---", ":").replace("--", "/"))
     cache = json.loads(CACHE.read_text()) if CACHE.exists() else {}
     counts = {}
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         results = list(pool.map(
-            lambda f: check(a.checker, cache, f, a.timeout), files))
+            lambda f: check(a.checker, cache, a.toolchain, f, a.timeout), files))
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     CACHE.write_text(json.dumps(cache, indent=0, sort_keys=True))
     for path, oracle, ours, kind in results:

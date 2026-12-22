@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'ImpExists': (kernel) universe level of type_of(arg #3) of 'ImpExists.intro' is too big for the corresponding inductive datatype

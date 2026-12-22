@@ -7,7 +7,7 @@
 The expected outcome of FILE.ndjson comes from a sibling FILE.yaml
 (`outcome: accept|reject|either`) if present, otherwise from a `good/` or
 `bad/` path component. For `either` tests listed in tests/reference_either.txt
-the reference verdict (leanchecker v4.36.0) is expected instead. A reference
+the reference verdict (leanchecker, see scripts/diff_oracle.py) is expected instead. A reference
 verdict of `timeout` means the reference does not terminate: a timeout or a
 decline is then correct and any verdict is WRONG. Exit codes follow the arena: 0 accept, 1 reject,
 2 decline, anything else error. A decline is never counted as wrong,

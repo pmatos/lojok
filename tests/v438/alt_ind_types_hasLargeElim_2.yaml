@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'ImpTrue': (kernel) type is incorrectly marked as having large elimination: impredicative types only eliminate to Prop

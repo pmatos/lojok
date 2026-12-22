@@ -58,7 +58,15 @@ struct Decl(ImplicitlyCopyable, Movable):
     var list_len: UInt32
     var is_rec: Bool
     var is_reflexive: Bool
+    """Read from format 3.1 only: format 3.2 has no such field."""
     var k: Bool
+    """K-like reduction. For an inductive type, `isK` of format 3.2."""
+    # inductive types of format 3.2, which the kernel checks and the
+    # 4.38 rules read
+    var impredicative: Bool
+    var has_proj: Bool
+    var has_eta: Bool
+    var large_elim: Bool
 
     @staticmethod
     def blank(kind: UInt8, name: UInt32) -> Decl:
@@ -67,6 +75,7 @@ struct Decl(ImplicitlyCopyable, Movable):
             value=NONE, block=NONE, hint=HINT_OPAQUE, height=0, safety=SAFE,
             quot_kind=0, all_off=0, all_len=0, n0=0, n1=0, n2=0, n3=0,
             list_off=0, list_len=0, is_rec=False, is_reflexive=False, k=False,
+            impredicative=False, has_proj=False, has_eta=False, large_elim=False,
         )
 
 

@@ -5,7 +5,8 @@
 Build a Lean 4 kernel in Mojo that:
 
 1. gives the expected verdict on every accept/reject arena test, and the verdict of
-   `leanchecker` v4.36.0 on every `outcome: either` test, and
+   `leanchecker` on every `outcome: either` test (v4.38.0-rc1 for export format
+   3.2, v4.36.0 for 3.1), and
 2. checks mathlib with fewer instructions than any other arena checker, using
    threads to keep wall time low.
 
@@ -46,14 +47,26 @@ regressions, 10 other and 9 real-world corpora. `official-nightly` gets all
 235 accept/reject tests right, with no declines, timeouts or errors. The 30
 `outcome: either` tests are listed by `scripts/arena_baseline.py`.
 
+### Update of 2026-12-21
+
+At arena commit `54aba96` the exports of init, std, mathlib, cslib and nearly
+all small tests come from Lean 4.38.0-rc1 in export format 3.2. The corpora
+cedar, con-leche, navier-stokes-euler and reachability stay on format 3.1. On
+the new mathlib export the leaders that accept no bad test are lean-jl (250 G), hyperlean (262 G),
+diesis (324 G), slean (326 G), nano-lean (333 G) and rpylean (371 G).
+lojok's 365 G was measured on the Lean 4.36 export, so it does not compare
+with these.
+
 ## Definition of done
 
 **Required:** every accept/reject test is correct, with no decline, timeout or
 error, and no verdict changes with the thread count.
 
 **Parity (required, per D1):** on every `either` test we give the verdict of
-`leanchecker` v4.36.0, the kernel of the Lean release that produced the
-exports. Where v4.36.0 does not terminate, lojok must not give a verdict
+the `leanchecker` of the Lean release that defines the export's format:
+v4.38.0-rc1 for format 3.2 and v4.36.0 for 3.1 (only v4.36.0 until 2026-12-22,
+when the arena had moved to 3.2). Where the reference does not terminate,
+lojok must not give a verdict
 either. Until 2026-11-26 the target was `official-nightly`. On the 30
 `either` tests, the number that disagree with nightly is:
 
@@ -210,8 +223,8 @@ This milestone builds engine-agnostic infrastructure. The NbE engine in M7 plugs
 
 ### M8: Arena submission
 
-- A `checkers/lojok.yaml` that builds in the arena's environment, plus an arena PR that adds `mojo` to the language list and a logo.
-- Both PRs need the user's explicit go-ahead.
+- [x] An entry that builds in the arena's environment: [arena/checker.yaml](arena/checker.yaml). The arena already lists `mojo` as a language.
+- [ ] The arena PR that adds it as `checkers/lojok.yaml`. The user opens it by hand (decided 2026-12-22).
 
 ## GPU research track
 
@@ -234,7 +247,7 @@ D3, D4 and D5 are settled by measurement, not by preference (decided 2026-11-21)
 | # | Question | Recommendation |
 |---|---|---|
 | D0 | What does "fastest" mean: arena rank (mathlib instructions, where threads cannot help), wall time (where threads help), or both? | **Decided 2026-11-21: both.** Instructions decide the rank. Wall time is what users feel and where threads and Mojo help. Report both for every measurement. |
-| D1 | Must `either` tests match a reference kernel, or is any verdict fine? | **Decided 2026-11-21: match nightly**, pinned to `nightly-2026-11-14`. **Changed 2026-11-26: match `leanchecker` v4.36.0**, the kernel of the release that produced the exports. It differs from the nightly on 9 corner cases; on 2 of them v4.36.0 does not terminate, so lojok must time out or decline there. |
+| D1 | Must `either` tests match a reference kernel, or is any verdict fine? | **Decided 2026-11-21: match nightly**, pinned to `nightly-2026-11-14`. **Changed 2026-11-26: match `leanchecker` v4.36.0**, the kernel of the release that produced the exports. It differs from the nightly on 9 corner cases; on 2 of them v4.36.0 does not terminate, so lojok must time out or decline there. **Changed 2026-12-22 with the port to Lean 4.38, for the human to confirm in that pull request: match the kernel that defines the export's format**, v4.38.0-rc1 for 3.2 and v4.36.0 for 3.1, because the arena's exports moved to 3.2. |
 | D2 | Reduction engine: official substitution algorithm, NbE, or both? | Both. Build the reference engine first (M2–M4) for parity and as a test oracle. Then build the NbE engine (M7) and switch to it one feature at a time, with differential testing. All three instruction leaders use NbE. pestka, which substitutes, needs about 3× gruszka's instructions, though the two also differ in language and caching. |
 | D3 | Bignum: own implementation or libgmp through FFI? | **Decided in M3: libgmp for multi-limb multiplication, division, modulo, gcd and powers; Mojo for single-limb values, addition, subtraction, comparison, bitwise operations and shifts.** On init, 699 of 163,291 Nat operations have a multi-limb operand, so the choice cannot move the instruction count. |
 | D4 | Default thread count for the arena entry | **Decided in M6 by the D0 rule: `-j 1`.** Threads add 0.75% instructions on mathlib at `-j 4` and 0.78% at `-j 8`, far above the noise of repeated runs (under 0.02%). Mathlib takes 17% of its timeout single-threaded. |

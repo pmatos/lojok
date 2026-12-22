@@ -1,0 +1,2 @@
+outcome: reject
+# leanchecker v4.38.0-rc1: 'Empty': inductive type 'Empty' is not listed in its own `all` field

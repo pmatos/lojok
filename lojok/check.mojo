@@ -25,7 +25,7 @@ from lojok.env import (
 )
 from lojok.expr import expr_eq, show
 from lojok.fast import FastChecker, TPtr
-from lojok.inductive import IndDecl, add_inductive, check_name
+from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
 from lojok.quot import add_quot, check_quot
@@ -149,10 +149,34 @@ def _same_generated(mut tc: TypeChecker, g: Decl, e: Decl) raises -> Bool:
     return True
 
 
+def _same_inductive(tc: TypeChecker, g: Decl, e: Decl) raises -> Bool:
+    """InductiveVal equality: from 4.38 on, replay compares the exported
+    record with the one the kernel adds."""
+    if e.kind != D_INDUCT or tc.decl_lparams(e) != tc.decl_lparams(g) or not expr_eq(tc.s, g.type, e.type):
+        return False
+    if e.n0 != g.n0 or e.n1 != g.n1 or e.n2 != g.n2 or e.is_rec != g.is_rec:
+        return False
+    if (
+        e.impredicative != g.impredicative or e.k != g.k or e.has_proj != g.has_proj
+        or e.has_eta != g.has_eta or e.large_elim != g.large_elim
+    ):
+        return False
+    return (
+        _ids(tc.env, e.all_off, e.all_len) == _ids(tc.env, g.all_off, g.all_len)
+        and _ids(tc.env, e.list_off, e.list_len) == _ids(tc.env, g.list_off, g.list_len)
+    )
+
+
+def _differs(mut tc: TypeChecker, msg: String) raises:
+    """An exported record of a block differs from the generated one."""
+    if tc.binder_match:
+        tc.unsupported("the block may nest one type under binders with different names")
+    raise Error("kernel: " + msg)
+
+
 def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises -> CheckResult:
     """Run the exceptional plan against a kernel environment containing
     only the declarations published so far."""
-    var plan = replay_plan(s, export, setup)
     var published = Env()
     published.ids = export[].ids.copy()
     published.rules = export[].rules.copy()
@@ -166,7 +190,9 @@ def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises
     tc.slow_tick = setup.slow_tick
     var res = CheckResult()
     var name: UInt32 = 0
+    var quot_added = False
     try:
+        var plan = replay_plan(s, export, setup)
         for i in range(len(plan.actions)):
             ref action = plan.actions[i]
             var d = export[].decls[Int(action.record)]
@@ -179,6 +205,12 @@ def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises
                 var lparams = tc.decl_lparams(d)
                 tc.begin(cur, lparams, block)
                 var generated = add_inductive(tc, action.inductive.value(), lparams, Int(d.n0))
+                if tc.v438:
+                    for g in generated:
+                        if g.kind == D_INDUCT and not _same_inductive(tc, g, export[].decls[Int(export[].lookup(g.name))]):
+                            _differs(tc, "Invalid inductive type " + s[].name_to_string(g.name))
+                    if tc.binder_match:
+                        tc.unsupported("the block may nest one type under binders with different names")
                 for g in generated:
                     var checked = g
                     checked.block = block
@@ -194,6 +226,7 @@ def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises
                     _ = published.add(g)
                     published.verified.append(True)
                 tc.quot_init = True
+                quot_added = True
             else:
                 var mark = s[].mark()
                 tc.begin_decl(cur, d)
@@ -217,6 +250,8 @@ def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises
         for n in [tc.n_quot, tc.n_quot_mk, tc.n_quot_lift, tc.n_quot_ind]:
             var i = export[].lookup(n)
             if i == NONE:
+                continue
+            if tc.v438 and (not quot_added or export[].decls[Int(i)].safety != SAFE):
                 continue
             name = n
             var j = published.lookup(n)
@@ -279,12 +314,16 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
         if all[k] != t.name or _ids(env, t.all_off, t.all_len) != all:
             tc.unsupported("`all` differs from the types of the block")
         if t.n0 != first.n0 or tc.decl_lparams(t) != lparams:
+            if tc.v438:
+                raise Error("kernel: Invalid inductive type " + s[].name_to_string(t.name))
             tc.unsupported("types of a block disagree on parameters")
         var cn = List[UInt32]()
         var ct = List[UInt32]()
         for c in range(Int(t.list_len)):
             var name = env[].ids[Int(t.list_off) + c]
             var j = env[].lookup(name)
+            if j == NONE and tc.v438:
+                raise Error("kernel: '" + s[].name_to_string(name) + "' is not a stored constructor")
             if j == NONE:
                 # replay's `newConstants[n]!` panics and yields a default
                 # constant whose type is the undeclared `_inhabitedExprDummy`
@@ -296,13 +335,15 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
                 tc.unsupported("a listed constructor is not a safe constructor of the block")
             cn.append(name)
             ct.append(cd.type)
-        d.add(t.name, t.type, cn^, ct^)
+        d.add(t.name, t.type, cn^, ct^, IndFlags(t) if tc.v438 else IndFlags())
     var gen = add_inductive(tc, d, lparams, nparams)
     var missing = String()
     var keep = List[Decl]()
     for i in range(len(gen)):
         var g = gen[i]
         if g.kind == D_INDUCT:
+            if tc.v438 and not _same_inductive(tc, g, env[].decls[Int(env[].lookup(g.name))]):
+                _differs(tc, "Invalid inductive type " + s[].name_to_string(g.name))
             continue
         var j = env[].lookup(g.name)
         if j == NONE or env[].decls[Int(j)].safety != SAFE:
@@ -323,7 +364,7 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
         var e = env[].decls[Int(j)]
         var what = "constructor" if g.kind == D_CTOR else "recursor"
         if e.kind != g.kind:
-            raise Error("kernel: No such " + what + " " + s[].name_to_string(g.name))
+            _differs(tc, "No such " + what + " " + s[].name_to_string(g.name))
         if not _same_generated(tc, g, e):
             if getenv("LOJOK_DEBUG_IND").byte_length() > 0:
                 print("generated:", show(s, g.type, 40))
@@ -333,7 +374,7 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
                 for j in range(Int(e.list_len)):
                     print("e rule", s[].name_to_string(tc.rule(e, j)[0]), tc.rule(e, j)[1], show(s, tc.rule(e, j)[2], 40))
                 print("g", g.n0, g.n1, g.n2, g.n3, g.k, "e", e.n0, e.n1, e.n2, e.n3, e.k)
-            raise Error("kernel: Invalid " + what + " " + s[].name_to_string(g.name))
+            _differs(tc, "Invalid " + what + " " + s[].name_to_string(g.name))
         env[].verified[Int(j)] = True
     # the official environment holds the computed metadata
     for i in range(len(gen)):
@@ -412,7 +453,10 @@ def _block_end(env: EPtr, b0: Int) -> Int:
     return j
 
 
-def _is_quot_part(tc: TypeChecker, d: Decl) -> Bool:
+def _is_quot_part(tc: TypeChecker, d: Decl, i: Int) -> Bool:
+    """Whether record i is checked with the quotient, not by itself."""
+    if tc.v438:
+        return d.kind == D_QUOT and UInt32(i) != tc.quot_index
     return d.name == tc.n_quot_mk or d.name == tc.n_quot_lift or d.name == tc.n_quot_ind
 
 
@@ -515,7 +559,10 @@ def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Boo
         if is_block:
             status = _check_block(tc, i, next)
         elif d.kind == D_QUOT:
-            if d.name != tc.n_quot or d.quot_kind != QUOT_TYPE:
+            if tc.v438:
+                if not tc.is_quot_name(d.name):
+                    raise Error("kernel: not a quotient constant")
+            elif d.name != tc.n_quot or d.quot_kind != QUOT_TYPE:
                 tc.unsupported("a quotient declaration with an unexpected name or kind")
             check_quot(tc)
         elif tc.fast != 0:
@@ -613,7 +660,7 @@ struct _Selection:
                     return SEL_SILENT
             elif nm != self.only:
                 return SEL_SILENT
-        if _is_quot_part(tc, d):
+        if _is_quot_part(tc, d, i):
             # LeanChecker removes these names from replay; the quotient
             # post-check compares them when `Quot` is checked
             return SEL_SILENT
@@ -965,6 +1012,11 @@ def _dep_order(s: SPtr, env: EPtr, tc: TypeChecker) raises -> List[Int]:
     for nm in [tc.n_bool_true, tc.n_bool_false, tc.n_eager, tc.n_nat_zero, tc.n_nat_succ, tc.n_string_of_list,
                tc.n_nat, tc.n_string, tc.n_char, tc.n_char_of_nat, tc.n_list_cons, tc.n_list_nil, tc.n_quot, tc.n_eq]:
         known.append(nm)
+    if tc.v438:
+        for nm in [tc.n_bytes, tc.n_uint8, tc.n_uint8_of_nat, tc.n_array_mk]:
+            known.append(nm)
+        if tc.quot_index != NONE:
+            pin = Int(unit_of[Int(tc.quot_index)]) + 1
     for nm in tc.nat_bin_ops:
         known.append(nm)
     for nm in known:
@@ -1196,12 +1248,12 @@ def _finish(
         # replay's postponed checks and the quotient post-check
         for j in range(n):
             var d = env[].decls[j]
-            var quot_part = _is_quot_part(tc, d)
+            var quot_part = _is_quot_part(tc, d, j)
             if env[].verified[j]:
                 continue
             if quot_part:
                 # whatever its kind or safety, it must equal the kernel's
-                if quot_status == UNKNOWN:
+                if quot_status == UNKNOWN and (not tc.v438 or tc.is_quot_name(d.name)):
                     continue
             else:
                 if (d.kind != D_CTOR and d.kind != D_REC) or d.safety != SAFE:
