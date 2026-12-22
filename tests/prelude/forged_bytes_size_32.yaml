@@ -1,0 +1,2 @@
+outcome: reject
+# False from a ByteArray.size that is always 0
