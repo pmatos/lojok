@@ -194,6 +194,37 @@ struct Names(Copyable, Movable):
         self.n_table = t^
 
 
+@always_inline
+def put_loaded[kind: UInt32](
+    nodes: Pointer[Node, MutUntrackedOrigin], masks: Pointer[UInt32, MutUntrackedOrigin], e: Int, a: UInt64, b: UInt64
+):
+    """Store.set_node and Store.finish in one step for the loader's
+    applications, lambdas and pis, whose operands are finished nodes below e.
+    The hash of a fresh node is already 0."""
+    comptime HI = UInt32(0xFFFF_F800)
+    var ia = nodes[unsafe_offset=Int(a)].info
+    var ib = nodes[unsafe_offset=Int(b)].info
+    var flags = (ia | ib) & (F_INHERITED << _FLAG_SHIFT)
+    var mb = masks[unsafe_offset=Int(b)]
+    comptime if kind == E_APP:
+        if (ia & 0xF) == E_APP:
+            var uses = nodes[unsafe_offset=Int(a)].c
+            if uses < 2:
+                nodes[unsafe_offset=Int(a)].c = uses + 1
+    else:
+        ib = ib - (1 << _LBR_SHIFT) if ib >= (1 << _LBR_SHIFT) else UInt32(0)
+        mb = (mb >> 1) | (mb & MASK_WIDE)
+    var lbr = max(ia, ib) & HI
+    var m = masks[unsafe_offset=Int(a)] | mb
+    comptime if kind != E_APP:
+        if lbr == 0:
+            m = 0
+    masks[unsafe_offset=e] = m
+    var w = nodes.unsafe_offset(e).unsafe_bitcast[UInt64]()
+    w[unsafe_offset=0] = UInt64(kind | flags | lbr) | a << 32
+    w[unsafe_offset=1] = b
+
+
 struct Store(Movable):
     # names, shared by the stores that fork() makes
     var nm: ArcPointer[Names]
