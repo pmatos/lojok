@@ -16,9 +16,9 @@ relative to the repository): those must get the expected verdict, and a
 decline there counts as UNDECIDED. That list grows with each milestone.
 The checker runs with MODULAR_THREAD_BUSY_WAIT_US=0, as in the arena entry.
 Peak RSS is recorded; the arena runner has 16 GB of RAM.
-Each test gets the `timeout:` of its arena spec when the arena checkout
-exists (LOJOK_ARENA, default ~/dev/lean-kernel-arena); --timeout applies to
-tests without one. The tests closest to their limit are listed.
+Each test gets the `timeout:` of its FILE.yaml, or of its arena spec when the
+arena checkout exists (LOJOK_ARENA, default ~/dev/lean-kernel-arena);
+--timeout applies to tests without one. The tests closest to their limit are listed.
 Exits 1 if any verdict is wrong or any run errored.
 """
 
@@ -71,6 +71,12 @@ def _outcome(path):
     if "bad" in parts:
         return "reject"
     return None
+
+
+def own_timeout(path):
+    yaml = path.with_suffix(".yaml")
+    m = yaml.exists() and re.search(r"^timeout:\s*([0-9.]+)", yaml.read_text(), re.M)
+    return float(m.group(1)) if m else None
 
 
 def arena_timeouts():
@@ -165,7 +171,7 @@ def main():
         sys.exit("no .ndjson files found")
     extra = a.args.split()
     limits = arena_timeouts()
-    limit = {f: limits.get(test_key(f), a.timeout) for f in files}
+    limit = {f: own_timeout(f) or limits.get(test_key(f), a.timeout) for f in files}
     counts = {}
     rows = []
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
