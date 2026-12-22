@@ -1957,31 +1957,43 @@ struct FastChecker[V: Bool](Movable):
         self.top = base
         return r
 
+    def unfold_proj(mut self, v: UInt32) raises -> UInt32:
+        """The field that v selects, applied to v's further arguments, if v's
+        head is a projection function and the structure reduces to a
+        constructor, else NONE. It counts as v's unfolding: the projection
+        itself is not built."""
+        if self.deriving or self.vals.unsafe_get(Int(v)).unf != NONE:
+            return NONE
+        var i = self.is_delta(v)
+        var pj = self.proj_fn(i, v) if i != NONE else UInt32(0)
+        if pj == 0:
+            return NONE
+        var g = self.pjs.unsafe_get(Int(pj - 1))
+        var f = self.reduce_proj(self.arg(v, Int(g.pos)), g.ind, g.idx)
+        if f == NONE:
+            return NONE
+        var k = Int(g.k)
+        var n = self.nargs(v) - k
+        if n > 0:
+            var base = self._reserve(n)
+            for j in range(n):
+                self.stack.unsafe_set(base + j, self.arg(v, k + j))
+            f = self.apply_st(f, base, n)
+            self.top = base
+        comptime if Self.V:
+            if self.fv_on and self._fv_pick():
+                var w = self._unfold_proj(v, pj)
+                if not self._fv_same(w, f):
+                    self._fv_mismatch("projection", v, f)
+        self.vals.unsafe_get(Int(v)).unf = f
+        return f
+
     def unfold_step(mut self, v: UInt32) raises -> UInt32:
-        """unfold for whnf. A projection function applied to a structure that
-        reduces to a constructor gives the field at once."""
-        if not self.deriving and self.vals.unsafe_get(Int(v)).unf == NONE:
-            var i = self.is_delta(v)
-            var pj = self.proj_fn(i, v) if i != NONE else UInt32(0)
-            if pj != 0:
-                var g = self.pjs.unsafe_get(Int(pj - 1))
-                var f = self.reduce_proj(self.arg(v, Int(g.pos)), g.ind, g.idx)
-                if f == NONE:
-                    return self._unfold_proj(v, pj)
-                var k = Int(g.k)
-                var n = self.nargs(v) - k
-                if n > 0:
-                    var base = self._reserve(n)
-                    for j in range(n):
-                        self.stack.unsafe_set(base + j, self.arg(v, k + j))
-                    f = self.apply_st(f, base, n)
-                    self.top = base
-                comptime if Self.V:
-                    if self.fv_on and self._fv_pick():
-                        var w = self.unfold(v)
-                        if w == NONE or not self._fv_same(w, f):
-                            self._fv_mismatch("projection", v, f)
-                return f
+        """unfold for whnf: unfold_proj or a derived rule may take several
+        steps at once."""
+        var r = self.unfold_proj(v)
+        if r != NONE:
+            return r
         return self.unfold_rule(v) if self.x_rules else self.unfold(v)
 
     # ------------------------------------------------------------------
@@ -3479,7 +3491,9 @@ struct FastChecker[V: Bool](Movable):
         return L_TRUE if self.def_eq_core(pt, ps) else L_FALSE
 
     def unfold_whnf(mut self, v: UInt32) raises -> UInt32:
-        var u = self.unfold(v)
+        var u = self.unfold_proj(v)
+        if u == NONE:
+            u = self.unfold(v)
         if u == NONE:
             self.fail("unfold failed after is_delta")
         return self.whnf_core_cheap(u)
