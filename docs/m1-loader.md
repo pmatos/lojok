@@ -78,6 +78,12 @@ instructions, an increase of 0.04%.
   64- or 128-byte window. One SIMD compare gives a mask of digit bytes,
   digit runs are found with bit scans, and separators are checked with
   8-byte compares. Digit runs become integers with SWAR arithmetic.
+- In format 3.2, ids equal node indexes, and runs of these lines go
+  through one loop (`_node_lines`). It compares each id with the text of
+  the expected one, converts both operands with one SIMD step and writes
+  the node, its mask and its summary once. It stops at the first line it
+  does not know, which the other paths then read. `LOJOK_REORDER=0` turns
+  it off, and a load without it gives the same nodes.
 - The fast paths find the line end themselves: a record must be followed
   by a newline or the end of the file. Only lines that reach the strict
   parser are scanned for their newline first.

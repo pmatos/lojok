@@ -29,14 +29,14 @@ from lojok.env import (
     D_REC, HINT_OPAQUE, HINT_ABBREV, HINT_REGULAR, SAFE, UNSAFE, PARTIAL,
     QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND, DEP_NAME, DEP_MANY,
 )
-from lojok.io import BytePtr, MappedFile, drop_pages
+from lojok.io import BytePtr, MappedFile, drop_pages, reserve, release
 
 comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.store import (
     BIG_NUM,
     Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
-    E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
+    put_loaded, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
 )
 
 comptime _NL = UInt8(10)
@@ -299,6 +299,49 @@ def _digit_mask(p: BytePtr, pos: Int) -> UInt64:
 
 
 @always_inline
+def _digits32(p: BytePtr, pos: Int) -> UInt32:
+    """As _digit_mask, for 32 bytes."""
+    var v = p.unsafe_offset(pos).unsafe_load[width=32]()
+    return pack_bits[.uint32]((v - SIMD[DType.uint8, 32](48)).lt(SIMD[DType.uint8, 32](10)))
+
+
+@always_inline
+def _short_num(p: BytePtr, pos: Int, n: Int, mut v: UInt64) -> Bool:
+    """Read the n digits at pos into v. False if there are none, more than 9
+    or a leading zero. The number 0 also gives False."""
+    if n < 1 or n > 9:
+        return False
+    var w = _load_u64(p, pos)
+    if (w & 0xFF) == 48:
+        return False
+    if n <= 8:
+        v = _swar8(w, n)
+    else:
+        v = _swar8(w, 8) * 10 + UInt64(p[unsafe_offset=pos + 8] - 48)
+    return True
+
+
+@always_inline
+def _short_nums(p: BytePtr, pa: Int, na: Int, pb: Int, nb: Int, mut a: UInt64, mut b: UInt64) -> Bool:
+    """Two calls of _short_num at once."""
+    if max(UInt64(na) - 1, UInt64(nb) - 1) >= 8:
+        return _short_num(p, pa, na, a) and _short_num(p, pb, nb, b)
+    var wa = _load_u64(p, pa)
+    var wb = _load_u64(p, pb)
+    if (wa & 0xFF) == 48 or (wb & 0xFF) == 48:
+        return False
+    # _swar8 on both, with the digits combined in vector lanes
+    var w = SIMD[DType.uint64, 2](wa << UInt64(8 * (8 - na)), wb << UInt64(8 * (8 - nb)))
+    var x2 = bitcast[DType.uint16, 8](w) & 0x0F0F
+    var x4 = bitcast[DType.uint32, 4]((x2 * 2561) >> 8)
+    var x8 = bitcast[DType.uint64, 2]((x4 * 6553601) >> 16)
+    var v = (x8 & 0xFFFF_FFFF) * 10000 + (x8 >> 32)
+    a = v[0]
+    b = v[1]
+    return True
+
+
+@always_inline
 def _run(nd: UInt64, at: Int) -> Int:
     """Length of the digit run starting at window offset `at`, given the
     inverted digit mask; 0 when there is none or it may not end inside the
@@ -426,6 +469,8 @@ struct Parser[PAR: Bool](Movable):
     var name_map: List[UInt32]
     var level_map: List[UInt32]
     var expr_map: List[UInt32]
+    """Format 3.1 only. In format 3.2 ids are consecutive and every line
+    makes one node, so an expression's id is its node index."""
     var next_n: UInt64
     """The next name, level and expression id, which format 3.2 requires."""
     var next_l: UInt64
@@ -438,14 +483,22 @@ struct Parser[PAR: Bool](Movable):
     var big_mode: Bool
     """Set at the first id above max_id: from that line on every line takes
     the slow path, so the fast paths never meet such an id."""
-    var dsum: List[UInt32]
+    var dsum: Pointer[UInt32, MutUntrackedOrigin]
     """Per node, the declarations under it: 0 for none, j + 1 for just j,
-    DEP_MANY | r for several, where declaration r is the one whose lines
+    DEP_MANY | (r + 1) for several, where declaration r is the one whose lines
     made the node (see _dep_order in check.mojo)."""
     var dstamp: List[UInt32]
     var dlo: Int
     var dhere: UInt32
     var record_deps: Bool
+    var id_of: UInt64
+    """The text of expression id id_of, for _node_lines: the first 8 bytes of
+    `},"ie":` and of `{"ie":` followed by its digits, the last 8 of either,
+    and the number of digits."""
+    var id_head: UInt64
+    var id_open: UInt64
+    var id_tail: UInt64
+    var id_len: Int
     var lv_buf: List[UInt32]
     var fd_all: List[UInt64]
     var fd_lps: List[UInt64]
@@ -507,26 +560,26 @@ struct Parser[PAR: Bool](Movable):
         else:
             self.name_map = List[UInt32](length=est // 16, fill=NONE)
             self.level_map = List[UInt32](length=1024, fill=NONE)
-            self.expr_map = List[UInt32](length=est, fill=NONE)
+            self.expr_map = List[UInt32]()
             self.name_map[0] = 0
             self.level_map[0] = 0
         self.max_id = UInt64(size) + 1_000_000
         self.big = Dict[String, UInt64]()
         self.big_keys = List[String]()
         self.big_mode = False
-        self.dsum = List[UInt32]()
+        self.dsum = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
         self.dstamp = List[UInt32]()
         self.dlo = 0
         self.dhere = 0
         self.record_deps = String(getenv("LOJOK_REORDER")) != "0"
+        self.id_of = 0
+        self.id_head = 0
+        self.id_open = 0
+        self.id_tail = 0
+        self.id_len = 0
         self.lv_buf = List[UInt32](capacity=16)
         self.fd_all = List[UInt64](capacity=16)
         self.fd_lps = List[UInt64](capacity=16)
-        comptime if not Self.PAR:
-            if self.record_deps:
-                self.dsum = List[UInt32](capacity=est)
-                for _ in range(st[].count):
-                    self.dsum.append(DEP_MANY)
         self.start = start
         self.stop = stop
         self.failed = False
@@ -613,6 +666,10 @@ struct Parser[PAR: Bool](Movable):
     def _expr(mut self, id: UInt64) raises -> UInt32:
         comptime if Self.PAR:
             return _pref(self.te, id)
+        if self.v32:
+            if id >= self.next_e:
+                _not_found("Expr", id)
+            return UInt32(id)
         return self._get(self.expr_map, id, "Expr")
 
     @always_inline
@@ -626,8 +683,11 @@ struct Parser[PAR: Bool](Movable):
         var idx = self.st[].count
         if idx >= self.st[].cap:
             raise Error("decline: too many expressions")
-        if not _bind(self.expr_map, id, UInt32(idx), "Expr", self.max_id):
-            self._bind_hi(2, id, UInt32(idx), "Expr")
+        if not self.v32:
+            if not _bind(self.expr_map, id, UInt32(idx), "Expr", self.max_id):
+                self._bind_hi(2, id, UInt32(idx), "Expr")
+        elif UInt64(idx) != id:
+            raise Error("decline: expression ids and nodes differ")
         self.st[].count += 1
         self.st[].set_node(idx, kind, a, b, c)
         self.st[].finish(idx)
@@ -643,15 +703,12 @@ struct Parser[PAR: Bool](Movable):
 
     @always_inline
     def _dep_kid(mut self, c: UInt32, mut acc: UInt32, here: UInt32):
-        if Int(c) >= len(self.dsum):
-            acc = DEP_MANY
-            return
-        var sm = self.dsum.unsafe_get(Int(c))
+        var sm = self.dsum[unsafe_offset=Int(c)]
         if sm == 0:
             return
         acc = sm if (acc == 0 or acc == sm) else DEP_MANY
         if Int(c) < self.dlo:
-            self._dep_mark(sm & ~DEP_MANY if (sm & DEP_MANY) != 0 else sm - 1, here)
+            self._dep_mark((sm & ~DEP_MANY) - 1, here)
 
     @always_inline
     def _dep_name(mut self, n: UInt32, mut acc: UInt32, here: UInt32):
@@ -680,14 +737,16 @@ struct Parser[PAR: Bool](Movable):
         elif k == E_PROJ:
             self._dep_kid(a, acc, here)
             self._dep_name(b, acc, here)
-        self.dsum.append((DEP_MANY | here) if (acc & DEP_MANY) != 0 else acc)
+        elif k == E_COPY:
+            self._dep_kid(a, acc, here)
+        self.dsum[unsafe_offset=idx] = (DEP_MANY | (here + 1)) if (acc & DEP_MANY) != 0 else acc
 
     def _dep_root(mut self, e: UInt32, here: UInt32):
-        if e == NONE or Int(e) >= self.dlo or Int(e) >= len(self.dsum):
+        if e == NONE or Int(e) >= self.dlo:
             return
-        var sm = self.dsum.unsafe_get(Int(e))
+        var sm = self.dsum[unsafe_offset=Int(e)]
         if sm != 0:
-            self._dep_mark(sm & ~DEP_MANY if (sm & DEP_MANY) != 0 else sm - 1, here)
+            self._dep_mark((sm & ~DEP_MANY) - 1, here)
 
     def _add_decl(mut self, var d: Decl) raises:
         comptime if Self.PAR:
@@ -868,6 +927,9 @@ struct Parser[PAR: Bool](Movable):
         comptime if Self.PAR:
             _ = self._put(id, E_COPY, e, 0, 0)
             return
+        if self.v32:
+            _ = self._put(id, E_COPY, e, 0, 0)
+            return
         Self._in_order(self.v32, self.next_e, id)
         if not _bind(self.expr_map, id, e, "Expr", self.max_id):
             self._bind_hi(2, id, e, "Expr")
@@ -1010,6 +1072,198 @@ struct Parser[PAR: Bool](Movable):
             _run_value(p, s + t0, lt), _run_value(p, s + b0, lb),
         )
         return 1
+
+    @always_inline
+    def _set_next_id(mut self):
+        """Make id_tail and the rest the text of next_e, usually from that of
+        the id before it."""
+        var t = self.id_tail + (1 << 56)
+        if self.id_of + 1 == self.next_e and self.id_of >= 10 and t < (58 << 56):
+            self.id_tail = t
+            self.id_of += 1
+        else:
+            self._spell_id(self.next_e)
+
+    @inline(.never)
+    def _carry_id(mut self, v: UInt64, tail: UInt64) -> UInt64:
+        """The id_tail of v, given that of v - 1 with 1 added to its last
+        digit, a 9."""
+        var t = tail - (10 << 56) + (1 << 48)
+        if ((t >> 48) & 0xFF) == 58:
+            self._spell_id(v)
+            return self.id_tail
+        return t
+
+    @inline(.never)
+    def _spell_id(mut self, v: UInt64):
+        """Spell out v, which is not 0, as the text of an `ie` value."""
+        comptime PRE = _pat64['},"ie":']()
+        comptime OPEN = _pat64['{"ie":']()
+        var pow = UInt64(1)
+        var n = 1
+        while v // pow >= 10:
+            pow *= 10
+            n += 1
+        self.id_len = n
+        self.id_of = v
+        self.id_head = PRE | (48 + v // pow) << 56
+        self.id_open = OPEN | (48 + v // pow) << 48
+        if n > 1:
+            self.id_open |= (48 + v // (pow // 10) % 10) << 56
+        var tail = PRE << 8
+        while pow != 0:
+            tail = (tail >> 8) | (48 + v // pow % 10) << 56
+            pow //= 10
+        self.id_tail = tail
+
+    def _node_lines(mut self, start: Int) raises -> Int:
+        """Read the run of app, forallE and lam lines at `start` in format
+        3.2, and return where it ends. Any line that is not exactly as
+        lean4export writes it, or that is wrong, ends the run: the paths that
+        take one line at a time decide on it.
+
+        The file must give each expression the next id, so `ie` is compared
+        with the text of that id instead of being read."""
+        var p = self.p
+        var pos = start
+        var c = p[unsafe_offset=pos + 2] if pos + 256 <= self.size else 0
+        if (c != 97 and c != 102 and c != 105) or not self.record_deps or self.next_e < 10:
+            return pos
+        ref st = self.st[]
+        var next = self.next_e
+        if UInt64(st.count) != next or next >= 1_000_000_000:
+            return pos
+        if self.id_of != next:
+            self._set_next_id()
+        # a line here has at least 35 bytes, so ids stay below cap
+        var cap = min(UInt64(st.cap), 1_000_000_000)
+        var stop = min(self.size - 256, pos + 35 * (Int(cap) - Int(next) - 1))
+        var len = self.id_len
+        var head = self.id_head
+        var tail = self.id_tail
+        var nodes = st.nodes
+        var masks = st.masks
+        comptime APP = _pat64['{"app":{']()
+        comptime PI = _pat64['{"forall']()
+        while pos <= stop:
+            var a = UInt64(0)
+            var b = UInt64(0)
+            var w = _load_u64(p, pos)
+            var q: Int
+            if w == APP:
+                if not _sep[':{"arg":'](p, pos + 6):
+                    break
+                q = pos + 14
+                var nd = ~UInt64(_digits32(p, q))
+                var n = Int(count_trailing_zeros(nd))
+                var m = Int(count_trailing_zeros((nd >> UInt64(n)) >> 6))
+                var r = q + n + 6
+                if not _sep[',"fn":'](p, q + n) or not _short_nums(p, r, m, q, n, a, b):
+                    break
+                q = r + m
+                if _load_u64(p, q) != head:
+                    break
+                q += 7 + len
+                if _load_u64(p, q - 8) != tail or not _sep['}\n'](p, q):
+                    break
+                q += 2
+                if max(a, b) >= next:
+                    break
+                put_loaded[E_APP](nodes, masks, Int(next), a, b)
+            else:
+                var kind: UInt32
+                q = pos + 26
+                if w == self.id_open:
+                    kind = E_LAM
+                    q = pos + 6 + len
+                    if (
+                        _load_u64(p, q - 8) != tail or not _sep[',"lam":{'](p, q)
+                        or not _sep['"binderI'](p, q + 8) or not _sep['rInfo":"'](p, q + 14)
+                    ):
+                        break
+                    q += 22
+                elif w == PI:
+                    kind = E_PI
+                    if (
+                        not _sep['E":{"bin'](p, pos + 8) or not _sep['derInfo"'](p, pos + 16)
+                        or not _sep['rInfo":"'](p, pos + 18)
+                    ):
+                        break
+                else:
+                    break
+                var n = _binder_info_len(p, q)
+                if n == 0 or not _sep[',"body":'](p, q + n):
+                    break
+                q += n + 8
+                var nd = ~_digit_mask(p, q)
+                n = Int(count_trailing_zeros(nd))
+                var body = q
+                var ln = n
+                q += n
+                if n > 9 or not _sep[',"name":'](p, q):
+                    break
+                q += 8
+                nd = nd >> UInt64(n + 8)
+                n = Int(count_trailing_zeros(nd))
+                var name = UInt64(0)
+                if not _short_num(p, q, n, name) or name >= self.next_n:
+                    break
+                q += n
+                if not _sep[',"type":'](p, q):
+                    break
+                q += 8
+                n = Int(count_trailing_zeros(nd >> UInt64(n + 8)))
+                if not _short_nums(p, q, n, body, ln, a, b):
+                    break
+                q += n
+                if kind == E_LAM:
+                    if not _sep['}}\n'](p, q):
+                        break
+                    q += 3
+                else:
+                    if _load_u64(p, q) != head:
+                        break
+                    q += 7 + len
+                    if _load_u64(p, q - 8) != tail or not _sep['}\n'](p, q):
+                        break
+                    q += 2
+                if max(a, b) >= next:
+                    break
+                if kind == E_LAM:
+                    put_loaded[E_LAM](nodes, masks, Int(next), a, b)
+                else:
+                    put_loaded[E_PI](nodes, masks, Int(next), a, b)
+            pos = q
+            self._dep_two(Int(next), UInt32(a), UInt32(b))
+            next += 1
+            tail += 1 << 56
+            if tail >= (58 << 56):
+                tail = self._carry_id(next, tail)
+                len = self.id_len
+                head = self.id_head
+        var n = Int(next - self.next_e)
+        self.next_e = next
+        self.id_of = next
+        self.id_tail = tail
+        st.count = Int(next)
+        self.line_no += n
+        self.lines += n
+        self.fast_lines += n
+        return pos
+
+    @always_inline
+    def _dep_two(mut self, idx: Int, a: UInt32, b: UInt32):
+        """_dep_node for a node with the two operands a and b."""
+        var here = self.dhere
+        var acc = self.dsum[unsafe_offset=Int(a)]
+        var sb = self.dsum[unsafe_offset=Int(b)]
+        if acc != 0 and Int(a) < self.dlo:
+            self._dep_mark((acc & ~DEP_MANY) - 1, here)
+        if sb != 0:
+            if Int(b) < self.dlo:
+                self._dep_mark((sb & ~DEP_MANY) - 1, here)
+            acc = sb if (acc == 0 or acc == sb) else DEP_MANY
+        self.dsum[unsafe_offset=idx] = (DEP_MANY | (here + 1)) if (acc & DEP_MANY) != 0 else acc
 
     @always_inline
     def _not_eol(mut self, q: Int) -> Bool:
@@ -1997,6 +2251,10 @@ struct Parser[PAR: Bool](Movable):
             read_format(p, size, self.st)
             self.v32 = self.st[].v438
             self.doc.ints_only = self.v32
+            if not self.v32:
+                self.expr_map = List[UInt32](length=size // 40 + 1024, fill=NONE)
+            if self.record_deps:
+                self.dsum = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(self.st[].cap * 4))
             pos = find_line_end(p, 0, size)
             if pos >= size:
                 return
@@ -2006,6 +2264,11 @@ struct Parser[PAR: Bool](Movable):
         var line = pos
         try:
             while pos < stop:
+                comptime if not Self.PAR:
+                    if self.v32:
+                        pos = self._node_lines(pos)
+                        if pos >= stop:
+                            break
                 line = pos
                 self.line_no += 1
                 self.lines += 1
@@ -2048,7 +2311,8 @@ struct Parser[PAR: Bool](Movable):
                     self._slow(pos, end)
                     pos = end + 1
         comptime if not Self.PAR:
-            self.dsum = List[UInt32]()
+            if self.record_deps:
+                release(Int(self.dsum), self.st[].cap * 4)
             self.dstamp = List[UInt32]()
             self.expr_map = List[UInt32]()
             self.name_map = List[UInt32]()
