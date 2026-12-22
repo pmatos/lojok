@@ -215,9 +215,12 @@ struct ProjFn(TrivialRegisterPassable):
 @fieldwise_init
 struct FieldRec(TrivialRegisterPassable):
     """A definition whose value is `fun x1 .. xk => C a1 .. an` with C a
-    constructor of structure `ind` that has np parameters."""
+    constructor of structure `ind` that has np parameters. There may be lets
+    before C: `lets` of them, the outermost at `first`."""
 
     var body: UInt32
+    var first: UInt32
+    var lets: UInt32
     var k: UInt32
     var n: UInt32
     var ind: UInt32
@@ -3669,7 +3672,11 @@ struct FastChecker[V: Bool](Movable):
         var x = g.body
         for _ in range(Int(g.n - 1 - j)):
             x = self.ea(x)
-        r = self.ev(env, self.sub(self.tc[].decl(i), self._vb(v)), self.eb(x))
+        x = self.eb(x)
+        var sub = self.sub(self.tc[].decl(i), self._vb(v))
+        if g.lets != 0:
+            env = self._field_lets(g, env, sub, x)
+        r = self.ev(env, sub, x)
         comptime if Self.V:
             if self.fv_on and self._fv_pick():
                 var w = self.unfold(v)
@@ -3677,12 +3684,41 @@ struct FastChecker[V: Bool](Movable):
                     self._fv_mismatch("field", v, r)
         return r
 
+    def _field_lets(mut self, g: FieldRec, env0: UInt32, sub: UInt32, x: UInt32) raises -> UInt32:
+        """env0 with the values of g's lets, or the dummy for those that x
+        does not need."""
+        var m = Int(g.lets)
+        var base = self._reserve(m)
+        var e = g.first
+        for q in range(m):
+            self.stack.unsafe_set(base + q, self.eb(e))
+            e = self.ec(e)
+        var read = self.sup(x)
+        var need: UInt64 = 0
+        for q in reversed(range(m)):
+            var here = (read & 1) != 0 or (read >> 63) != 0
+            read = _down(read)
+            if here:
+                need |= UInt64(1) << UInt64(q)
+                read |= self.sup(self.stack.unsafe_get(base + q))
+        var env = env0
+        for q in range(m):
+            var used = ((need >> UInt64(q)) & 1) != 0
+            env = self.push(env, self.ev(env, sub, self.stack.unsafe_get(base + q)) if used else self.dummy)
+        self.top = base
+        return env
+
     def _field_rec(mut self, i: UInt32) raises -> UInt32:
         var x = self.tc[].decl(i).value
         var k: UInt32 = 0
         while self.ek(x) == E_LAM:
             x = self.eb(x)
             k += 1
+        var first = x
+        var lets: UInt32 = 0
+        while self.ek(x) == E_LET and lets < 63:
+            x = self.ec(x)
+            lets += 1
         var f = x
         var n: UInt32 = 0
         while self.ek(f) == E_APP:
@@ -3696,7 +3732,7 @@ struct FastChecker[V: Bool](Movable):
         var d = self.tc[].decl(ci)
         if d.kind != D_CTOR:
             return 0
-        self.flds.append(FieldRec(x, k, n, d.n0, d.n2))
+        self.flds.append(FieldRec(x, first, lets, k, n, d.n0, d.n2))
         return UInt32(len(self.flds))
 
     def lazy_delta_proj(mut self, t0: UInt32, s0: UInt32, sname: UInt32, idx: UInt32) raises -> Bool:
