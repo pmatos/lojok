@@ -603,8 +603,8 @@ Tried and rejected:
 The arena's exports moved to Lean 4.38.0-rc1, and the profile was retrained on
 its init and std. These counts come from `valgrind --tool=callgrind` on a
 build for `x86-64-v3`, because the machine had no hardware counter. They are
-not hardware counts, and the other checkers' numbers are the arena's own of
-2026-12-20, so the comparison is only indicative.
+not hardware counts, and the other checkers' numbers are the arena's own, from
+its snapshot of 2026-12-21, so the comparison is only indicative.
 
 | Test | lojok (callgrind) | hyperlean | lean-jl | aitp | slean | nano-lean |
 |---|---:|---:|---:|---:|---:|---:|
