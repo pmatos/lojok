@@ -181,6 +181,14 @@ def _swar16(w1: UInt64, w2: UInt64, n: Int) -> UInt64:
 
 
 @always_inline
+def _saturate(v: UInt64) -> UInt32:
+    """A count or index as 32 bits. Every value too wide for them becomes the
+    largest one, which no count that lojok computes reaches, so it still
+    differs from the right value."""
+    return UInt32(min(v, 0xFFFF_FFFF))
+
+
+@always_inline
 def _digit(c: UInt8) -> Bool:
     return c >= 48 and c <= 57
 
@@ -820,9 +828,7 @@ struct Parser[PAR: Bool](Movable):
     def _on_proj(mut self, id: UInt64, type_name: UInt64, idx: UInt64, s: UInt64) raises:
         var tn = self._name(type_name)
         var st = self._expr(s)
-        if idx > 0xFFFF_FFFF:
-            raise Error("decline: projection index too large")
-        var e = self._put(id, E_PROJ, st, tn, UInt32(idx))
+        var e = self._put(id, E_PROJ, st, tn, _saturate(idx))
         comptime if Self.PAR:
             self.c_fix_proj.append(UInt32(e))
 
@@ -1360,12 +1366,10 @@ struct Parser[PAR: Bool](Movable):
 
     @inline(.never)
     def _u(self, tok: Int) raises -> UInt64:
-        """A numeric field that must fit in 64 bits."""
+        """A numeric field that is not an id, UInt64.MAX if it is wider."""
         var over = False
         var v = self._num(tok, over)
-        if over:
-            raise Error("decline: integer too large")
-        return v
+        return UInt64.MAX if over else v
 
     @inline(.never)
     def _uid(mut self, tok: Int) raises -> UInt64:
@@ -1901,10 +1905,7 @@ struct Parser[PAR: Bool](Movable):
         self._add_decl(d)
 
     def _small(self, o: Int, key: StaticString) raises -> UInt32:
-        var v = self._req_u(o, key)
-        if v > 0xFFFF_FFFF:
-            raise Error(String("decline: ") + String(key) + " too large")
-        return UInt32(v)
+        return _saturate(self._req_u(o, key))
 
     def _decl_inductive(mut self, v: Int) raises:
         var o = self._obj(v, 3)
