@@ -1598,10 +1598,14 @@ struct FastChecker[V: Bool](Movable):
 
     @always_inline
     def _reads0(mut self, b: UInt32) raises Fault -> Bool:
-        """Whether the binder body b reads its own variable."""
-        if self.elbr(b) == 0:
+        """Whether the binder body b, a loaded node, reads its own
+        variable."""
+        var m32 = self.masks[unsafe_offset=Int(b)]
+        if (m32 & (WIDE32 | 1)) == 0:
             return False
-        var m = self.sup(b)
+        if (m32 & WIDE32) == 0:
+            return True
+        var m = self._sup_slow(b)
         return (m & 1) != 0 or (m >> 63) != 0
 
     @always_inline
@@ -1644,6 +1648,22 @@ struct FastChecker[V: Bool](Movable):
             if (m32 & WIDE32) == 0:
                 return UInt64(m32)
         return self._sup_slow(e)
+
+    @always_inline
+    def _sup_in(mut self, e: UInt32) raises Fault -> UInt64:
+        """sup for a loaded node."""
+        var m32 = self.masks[unsafe_offset=Int(e)]
+        if (m32 & WIDE32) == 0:
+            return UInt64(m32)
+        return self._sup_slow(e)
+
+    @always_inline
+    def _root(mut self, e: UInt32) raises Fault -> UInt32:
+        """e, which must be a loaded node, and so everything below it. The
+        expressions that enter evaluation and inference pass here once."""
+        if Int(e) >= self.loaded:
+            raise self.fault("scratch expression")
+        return e
 
     @no_inline
     def _sup_slow(mut self, e: UInt32) raises Fault -> UInt64:
@@ -1694,7 +1714,7 @@ struct FastChecker[V: Bool](Movable):
         the slots past the last one read dropped."""
         if env == 0:
             return 0
-        var m = self.sup(e)
+        var m = self._sup_in(e)
         if m == 0:
             return 0
         if (m >> 63) != 0:
@@ -1825,11 +1845,11 @@ struct FastChecker[V: Bool](Movable):
 
     @no_inline
     def _eval_miss(mut self, sub: UInt32, e: UInt32, k: UInt32, en: UInt32, k1: UInt64) raises Fault -> UInt32:
-        if Int(e) >= self.loaded:
-            raise self.fault("scratch expression")
+        comptime if Self.V:
+            _ = self._root(e)
         if k == E_APP and en != 0 and (not Self.V or not self.fv_noproj):
             var ps = self.evp.find(UInt64(e), UInt64(sub))
-            if ps.env != 0 and self.agree(ps.env, en, self.sup(e)):
+            if ps.env != 0 and self.agree(ps.env, en, self._sup_in(e)):
                 self.evtab.put(k1, UInt64(sub), ps.val)
                 return ps.val
         self.tick()
@@ -1949,13 +1969,10 @@ struct FastChecker[V: Bool](Movable):
             return self.infer(env, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body, ONLY)
         return self.eval(env, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body)
 
+    @always_inline
     def uses_arg(mut self, c: UInt32) raises Fault -> Bool:
         """Whether the closure's body reads its argument (bound variable 0)."""
-        var b = self.clos.unsafe_get(Int(c)).body
-        if self.elbr(b) == 0:
-            return False
-        var m = self.sup(b)
-        return (m & 1) != 0 or (m >> 63) != 0
+        return self._reads0(self.clos.unsafe_get(Int(c)).body)
 
     def inst_pi(mut self, p: UInt32, x: UInt32) raises Fault -> UInt32:
         var c = self._vb(p)
@@ -2030,7 +2047,7 @@ struct FastChecker[V: Bool](Movable):
         if hit != NONE:
             return hit
         var d = self.tc[].decl(i)
-        var r = self.eval(0, self.sub(d, ll), d.type)
+        var r = self.eval(0, self.sub(d, ll), self._root(d.type))
         self.ctytab.put(UInt64(i), UInt64(ll), r)
         return r
 
@@ -2071,7 +2088,7 @@ struct FastChecker[V: Bool](Movable):
             if COUNTS:
                 self.dc[7] += 1
             var d = self.tc[].decl(i)
-            body = self.eval(0, self.sub(d, ll), d.value)
+            body = self.eval(0, self.sub(d, ll), self._root(d.value))
             self.deltab.put(UInt64(i), UInt64(ll), body)
         var l = self.take()
         self.args_into(v, l)
@@ -2093,7 +2110,7 @@ struct FastChecker[V: Bool](Movable):
 
     @no_inline
     def _proj_fn_rec(mut self, i: UInt32) raises Fault -> UInt32:
-        var x = self.tc[].decl(i).value
+        var x = self._root(self.tc[].decl(i).value)
         var k: UInt32 = 0
         while self.ek(x) == E_LAM:
             x = self.eb(x)
@@ -2507,7 +2524,7 @@ struct FastChecker[V: Bool](Movable):
         var rk1 = (UInt64(ri) << 32) | UInt64(rule_j)
         var rhs = self.rhstab.get(rk1, UInt64(ll))
         if rhs == NONE:
-            rhs = self.eval(0, self.sub(d, ll), rl[2])
+            rhs = self.eval(0, self.sub(d, ll), self._root(rl[2]))
             self.rhstab.put(rk1, UInt64(ll), rhs)
         var all = self.take()
         var npre = Int(d.n0 + d.n2 + d.n3)
@@ -2745,8 +2762,8 @@ struct FastChecker[V: Bool](Movable):
             if self.kind(v) == V_LOCAL and self._vb(v) == 0:
                 return self._l_type(self._va(v))
             return self.type_of(v)
-        if Int(e) >= self.loaded:
-            raise self.fault("scratch expression")
+        comptime if Self.V:
+            _ = self._root(e)
         var en = env if self.elbr(e) > 0 else UInt32(0)
         if en != 0 and (k == E_LAM or k == E_PI or k == E_LET):
             en = self.trim(en, e)
@@ -2777,7 +2794,7 @@ struct FastChecker[V: Bool](Movable):
         var proj = en != 0 and (k == E_APP or k == E_PROJ)
         if proj and (not Self.V or not self.fv_noproj):
             var ps = self.infp.find(UInt64(e), kp)
-            if ps.env != 0 and self.agree(ps.env, en, self.sup(e)):
+            if ps.env != 0 and self.agree(ps.env, en, self._sup_in(e)):
                 self.inftab.put(k1, kp, ps.val)
                 return ps.val
         self.tick()
@@ -3004,12 +3021,7 @@ struct FastChecker[V: Bool](Movable):
                 if mode == CHECK:
                     self._check_arg(env, sub, a, self.ev(tenv, tsub, self.ea(tb)))
                 tb = self.eb(tb)
-                var y = self.dummy
-                if self.elbr(tb) > 0:
-                    var m = self.sup(tb)
-                    if (m & 1) != 0 or (m >> 63) != 0:
-                        y = self.ev(env, sub, a)
-                tenv = self.push(tenv, y)
+                tenv = self.push(tenv, self.ev(env, sub, a) if self._reads0(tb) else self.dummy)
             ft = self.ev(tenv, tsub, tb)
         self.top = base
         return ft
@@ -3810,7 +3822,7 @@ struct FastChecker[V: Bool](Movable):
         return env
 
     def _field_rec(mut self, i: UInt32) raises Fault -> UInt32:
-        var x = self.tc[].decl(i).value
+        var x = self._root(self.tc[].decl(i).value)
         var k: UInt32 = 0
         while self.ek(x) == E_LAM:
             x = self.eb(x)
@@ -4195,7 +4207,7 @@ struct FastChecker[V: Bool](Movable):
         self.derivations += 1
         var f = self.deltab.get(UInt64(i), UInt64(ll))
         if f == NONE:
-            f = self.eval(0, self.sub(d, ll), d.value)
+            f = self.eval(0, self.sub(d, ll), self._root(d.value))
             self.deltab.put(UInt64(i), UInt64(ll), f)
         var sp = self.top
         var d0 = self.depth
@@ -4615,12 +4627,13 @@ struct FastChecker[V: Bool](Movable):
             for j in range(i + 1, n):
                 if self.tc[].env[].ids.unsafe_get(o + i) == self.tc[].env[].ids.unsafe_get(o + j):
                     raise self.fault("duplicate universe level parameter")
-        var srt = self.ensure_sort(self.infer(0, 0, d.type, CHECK))
+        var srt = self.ensure_sort(self.infer(0, 0, self._root(d.type), CHECK))
         if d.kind == D_AXIOM:
             return
         if d.kind == D_THM and not normalizes_to_zero(self.s, srt):
             raise self.fault("theorem type is not Prop")
         var tv = self.eval(0, 0, d.type)
+        _ = self._root(d.value)
         if self.ek(d.value) == E_LAM and self.kind(tv) == V_PI:
             self.check_lam(0, 0, d.value, tv)
             return
