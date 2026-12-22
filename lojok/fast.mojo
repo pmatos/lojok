@@ -19,7 +19,7 @@ from std.sys import size_of
 from std.time import perf_counter_ns
 
 from std.sys import exit
-from lojok.io import reserve, release
+from lojok.io import drop_pages, release, reserve
 from lojok.env import Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_CTOR, D_INDUCT, D_REC, HINT_REGULAR
 from lojok.expr import has_loose_bvar, level_list_items, has_lparam, show
 from lojok.kernel import TypeChecker, L_TRUE, L_FALSE, L_UNDEF, R_CONTINUE, R_UNKNOWN, R_EQUAL, R_DIFF
@@ -157,6 +157,18 @@ struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
     def unsafe_set(self, i: Int, v: Self.T):
         self.p[unsafe_offset=i] = v
 
+    @no_inline
+    def zero(self):
+        """All records zero again. The pages of a large array go back to the
+        system, which hands out zeroed ones when they are next touched."""
+        var bytes = self.n * size_of[Self.T]()
+        var whole = bytes // 4096 * 4096 if bytes > (1 << 16) else 0
+        if whole > 0:
+            drop_pages(Int(self.p), whole)
+        var q = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=Int(self.p))
+        for i in range(whole, bytes):
+            q[unsafe_offset=i] = 0
+
 
 struct Recs[T: TrivialRegisterPassable](Movable, Sized):
     """A growing array of records at a fixed address: the address range for
@@ -230,70 +242,74 @@ struct FieldRec(TrivialRegisterPassable):
     var np: UInt32
 
 
+# In the tables below a slot holds its value plus one, so an all-zero slot is
+# empty: whatever its key says, its value reads as NONE. NONE itself is never
+# stored.
+
+
 @fieldwise_init
 struct Slot(TrivialRegisterPassable):
     var k1: UInt64
     var k2: UInt64
     var val: UInt32
-    var gen: UInt32
 
 
 struct Tab(Movable):
-    """Exact 128-bit keys to 32-bit values, open addressing, emptied in
-    constant time by bumping the generation. Each slot is one record, so a
-    probe touches one cache line."""
+    """Exact 128-bit keys to 32-bit values, open addressing. Each slot is
+    one record, so a probe touches one cache line."""
 
     var slots: ZArr[Slot]
-    var gen: UInt32
     var mask: Int
     var shift: UInt64
     var count: Int
-    var base_log2: Int
 
     def __init__(out self, log2: Int = 8):
         var n = 1 << log2
         self.slots = ZArr[Slot](n)
-        self.gen = 1
         self.mask = n - 1
         self.shift = UInt64(64 - log2)
         self.count = 0
-        self.base_log2 = log2
 
     def reset(mut self):
         """Empty the table, keeping its capacity."""
-        self.count = 0
-        self.gen += 1
-        if self.gen == 0:
-            for i in range(len(self.slots)):
-                self.slots.unsafe_get(i).gen = 0
-            self.gen = 1
+        if self.count > 0:
+            self.slots.zero()
+            self.count = 0
+
+    @always_inline
+    def find(self, a: UInt64, b: UInt64) -> Int:
+        """The slot that holds the key, or the empty one where it goes."""
+        var i = Int(_hi(a, b) >> self.shift)
+        while True:
+            ref sl = self.slots.unsafe_get(i)
+            if sl.val == 0 or (sl.k1 == a and sl.k2 == b):
+                return i
+            i = (i + 1) & self.mask
+
+    @always_inline
+    def val(self, i: Int) -> UInt32:
+        return self.slots.unsafe_get(i).val - 1
+
+    @always_inline
+    def fill(mut self, i: Int, a: UInt64, b: UInt64, v: UInt32):
+        """Store a new key in slot i, which find gave for it. No other key
+        may have been stored since."""
+        self.slots.unsafe_set(i, Slot(a, b, v + 1))
+        self.count += 1
+        if self.count * 2 > self.mask:
+            self._grow()
 
     @always_inline
     def get(self, a: UInt64, b: UInt64) -> UInt32:
-        var i = Int(_hi(a, b) >> self.shift)
-        while True:
-            ref sl = self.slots.unsafe_get(i)
-            if sl.gen != self.gen:
-                return NONE
-            if sl.k1 == a and sl.k2 == b:
-                return sl.val
-            i = (i + 1) & self.mask
+        return self.val(self.find(a, b))
 
     @always_inline
     def put(mut self, a: UInt64, b: UInt64, v: UInt32):
-        if (self.count + 1) * 2 > self.mask + 1:
-            self._grow()
-        var i = Int(_hi(a, b) >> self.shift)
-        while True:
-            ref sl = self.slots.unsafe_get(i)
-            if sl.gen != self.gen:
-                sl = Slot(a, b, v, self.gen)
-                self.count += 1
-                return
-            if sl.k1 == a and sl.k2 == b:
-                sl.val = v
-                return
-            i = (i + 1) & self.mask
+        var i = self.find(a, b)
+        if self.val(i) == NONE:
+            self.fill(i, a, b, v)
+        else:
+            self.slots.unsafe_get(i).val = v + 1
 
     @no_inline
     def _grow(mut self):
@@ -304,25 +320,20 @@ struct Tab(Movable):
         self.shift -= 1
         for j in range(len(old)):
             var o = old.unsafe_get(j)
-            if o.gen == self.gen:
-                var i = Int(_hi(o.k1, o.k2) >> self.shift)
-                while self.slots.unsafe_get(i).gen == self.gen:
-                    i = (i + 1) & self.mask
-                self.slots.unsafe_set(i, o)
+            if o.val != 0:
+                self.slots.unsafe_set(self.find(o.k1, o.k2), o)
 
 
 @fieldwise_init
 struct Slot1(TrivialRegisterPassable):
     var k: UInt64
     var val: UInt32
-    var gen: UInt32
 
 
 struct Tab1(Movable):
     """Tab with one 64-bit key: 16-byte slots."""
 
     var slots: ZArr[Slot1]
-    var gen: UInt32
     var mask: Int
     var shift: UInt64
     var count: Int
@@ -330,45 +341,46 @@ struct Tab1(Movable):
     def __init__(out self, log2: Int = 8):
         var n = 1 << log2
         self.slots = ZArr[Slot1](n)
-        self.gen = 1
         self.mask = n - 1
         self.shift = UInt64(64 - log2)
         self.count = 0
 
     def reset(mut self):
-        self.count = 0
-        self.gen += 1
-        if self.gen == 0:
-            for i in range(len(self.slots)):
-                self.slots.unsafe_get(i).gen = 0
-            self.gen = 1
+        if self.count > 0:
+            self.slots.zero()
+            self.count = 0
+
+    @always_inline
+    def find(self, a: UInt64) -> Int:
+        var i = Int(_hi(a, 0) >> self.shift)
+        while True:
+            ref sl = self.slots.unsafe_get(i)
+            if sl.val == 0 or sl.k == a:
+                return i
+            i = (i + 1) & self.mask
+
+    @always_inline
+    def val(self, i: Int) -> UInt32:
+        return self.slots.unsafe_get(i).val - 1
+
+    @always_inline
+    def fill(mut self, i: Int, a: UInt64, v: UInt32):
+        self.slots.unsafe_set(i, Slot1(a, v + 1))
+        self.count += 1
+        if self.count * 2 > self.mask:
+            self._grow()
 
     @always_inline
     def get(self, a: UInt64) -> UInt32:
-        var i = Int(_hi(a, 0) >> self.shift)
-        while True:
-            ref sl = self.slots.unsafe_get(i)
-            if sl.gen != self.gen:
-                return NONE
-            if sl.k == a:
-                return sl.val
-            i = (i + 1) & self.mask
+        return self.val(self.find(a))
 
     @always_inline
     def put(mut self, a: UInt64, v: UInt32):
-        if (self.count + 1) * 2 > self.mask + 1:
-            self._grow()
-        var i = Int(_hi(a, 0) >> self.shift)
-        while True:
-            ref sl = self.slots.unsafe_get(i)
-            if sl.gen != self.gen:
-                sl = Slot1(a, v, self.gen)
-                self.count += 1
-                return
-            if sl.k == a:
-                sl.val = v
-                return
-            i = (i + 1) & self.mask
+        var i = self.find(a)
+        if self.val(i) == NONE:
+            self.fill(i, a, v)
+        else:
+            self.slots.unsafe_get(i).val = v + 1
 
     @no_inline
     def _grow(mut self):
@@ -379,11 +391,8 @@ struct Tab1(Movable):
         self.shift -= 1
         for j in range(len(old)):
             var o = old.unsafe_get(j)
-            if o.gen == self.gen:
-                var i = Int(_hi(o.k, 0) >> self.shift)
-                while self.slots.unsafe_get(i).gen == self.gen:
-                    i = (i + 1) & self.mask
-                self.slots.unsafe_set(i, o)
+            if o.val != 0:
+                self.slots.unsafe_set(self.find(o.k), o)
 
 
 @fieldwise_init
@@ -392,42 +401,33 @@ struct PSlot(TrivialRegisterPassable):
     var k2: UInt64
     var env: UInt32
     var val: UInt32
-    var gen: UInt32
 
 
 struct PCache(Movable):
     """A direct-mapped, lossy cache from a key to the last environment it
-    was computed under and the result."""
+    was computed under and the result. No environment stored is 0."""
 
     var slots: ZArr[PSlot]
-    var gen: UInt32
-    var mask: Int
     var shift: UInt64
 
     def __init__(out self, log2: Int):
-        var n = 1 << log2
-        self.slots = ZArr[PSlot](n)
-        self.gen = 1
-        self.mask = n - 1
+        self.slots = ZArr[PSlot](1 << log2)
         self.shift = UInt64(64 - log2)
 
     def reset(mut self):
-        self.gen += 1
-        if self.gen == 0:
-            for i in range(len(self.slots)):
-                self.slots.unsafe_get(i).gen = 0
-            self.gen = 1
+        self.slots.zero()
 
     @always_inline
     def find(self, a: UInt64, b: UInt64) -> PSlot:
+        """The key's entry, or one with environment 0."""
         var sl = self.slots.unsafe_get(Int(_hi(a, b) >> self.shift))
-        if sl.gen == self.gen and sl.k1 == a and sl.k2 == b:
+        if sl.k1 == a and sl.k2 == b:
             return sl
-        return PSlot(0, 0, NONE, NONE, 0)
+        return PSlot(0, 0, 0, 0)
 
     @always_inline
     def put(mut self, a: UInt64, b: UInt64, env: UInt32, v: UInt32):
-        self.slots.unsafe_set(Int(_hi(a, b) >> self.shift), PSlot(a, b, env, v, self.gen))
+        self.slots.unsafe_set(Int(_hi(a, b) >> self.shift), PSlot(a, b, env, v))
 
 
 struct Cache(Movable):
@@ -436,34 +436,25 @@ struct Cache(Movable):
     results that can be recomputed go here."""
 
     var slots: ZArr[Slot]
-    var gen: UInt32
-    var mask: Int
     var shift: UInt64
 
     def __init__(out self, log2: Int):
-        var n = 1 << log2
-        self.slots = ZArr[Slot](n)
-        self.gen = 1
-        self.mask = n - 1
+        self.slots = ZArr[Slot](1 << log2)
         self.shift = UInt64(64 - log2)
 
     def reset(mut self):
-        self.gen += 1
-        if self.gen == 0:
-            for i in range(len(self.slots)):
-                self.slots.unsafe_get(i).gen = 0
-            self.gen = 1
+        self.slots.zero()
 
     @always_inline
     def get(self, a: UInt64, b: UInt64) -> UInt32:
         ref sl = self.slots.unsafe_get(Int(_hi(a, b) >> self.shift))
-        if sl.gen == self.gen and sl.k1 == a and sl.k2 == b:
-            return sl.val
+        if sl.k1 == a and sl.k2 == b:
+            return sl.val - 1
         return NONE
 
     @always_inline
     def put(mut self, a: UInt64, b: UInt64, v: UInt32):
-        self.slots.unsafe_set(Int(_hi(a, b) >> self.shift), Slot(a, b, v, self.gen))
+        self.slots.unsafe_set(Int(_hi(a, b) >> self.shift), Slot(a, b, v + 1))
 
 
 @fieldwise_init
@@ -539,9 +530,8 @@ struct FastChecker[V: Bool](Movable):
     # spines: id 0 is empty
     var sps: Recs[SpRec]
     var sp_items: Recs[UInt32]
-    var sp_slots: ZArr[UInt32]
-    var sp_gens: ZArr[UInt32]
-    var sp_gen: UInt32
+    var sp_slots: ZArr[UInt64]
+    """hash >> 32 << 32 | id, or 0 when empty."""
     var sp_mask: Int
     var sp_shift: UInt64
 
@@ -569,6 +559,8 @@ struct FastChecker[V: Bool](Movable):
     var lltab: Cache
     var eqtab: Cache
     var failtab: Cache
+    """Failed comparisons, by declaration."""
+    var decl_no: UInt64
     var deltab: Cache
     var ctytab: Cache
     var rhstab: Cache
@@ -751,9 +743,7 @@ struct FastChecker[V: Bool](Movable):
         self.vtab = Tab(tl)
         self.sps = Recs[SpRec](MAX_SPINE_ID)
         self.sp_items = Recs[UInt32](MAX_ITEMS)
-        self.sp_slots = ZArr[UInt32](1 << (tl - 2))
-        self.sp_gens = ZArr[UInt32](1 << (tl - 2))
-        self.sp_gen = 1
+        self.sp_slots = ZArr[UInt64](1 << (tl - 2))
         self.sp_mask = (1 << (tl - 2)) - 1
         self.sp_shift = UInt64(64 - (tl - 2))
         self.clos = Recs[CRec](MAX_RECS)
@@ -773,6 +763,7 @@ struct FastChecker[V: Bool](Movable):
         self.lltab = Cache(16 + xs)
         self.eqtab = Cache(20 + xs)
         self.failtab = Cache(18 + xs)
+        self.decl_no = 0
         self.deltab = Cache(20 + xs)
         self.ctytab = Cache(20 + xs)
         self.rhstab = Cache(16 + xs)
@@ -873,11 +864,7 @@ struct FastChecker[V: Bool](Movable):
         self.vtab.reset()
         self.sps.clear()
         self.sp_items.clear()
-        self.sp_gen += 1
-        if self.sp_gen == 0:
-            for i in range(len(self.sp_gens)):
-                self.sp_gens.unsafe_set(i, 0)
-            self.sp_gen = 1
+        self.sp_slots.zero()
         self.sps.append(SpRec(0, 0, 0, NONE))
         self.clos.clear()
         self.ctab.reset()
@@ -960,7 +947,7 @@ struct FastChecker[V: Bool](Movable):
         self.fv_depth = 0
         self.fv_noproj = False
         self.fv_name = d.name
-        self.failtab.reset()
+        self.decl_no += 1
         self.top = 0
         self.sb_ids.clear()
         self.sb_vals.clear()
@@ -1108,10 +1095,11 @@ struct FastChecker[V: Bool](Movable):
     def mk(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool) raises -> UInt32:
         var k1 = (UInt64(a) << 32) | UInt64(b)
         var k2 = (UInt64(c) << 32) | (UInt64(d) << 4) | UInt64(k)
-        var hit = self.vtab.get(k1, k2)
+        var i = self.vtab.find(k1, k2)
+        var hit = self.vtab.val(i)
         if hit != NONE:
             return hit
-        return self._mk_new(k, a, b, c, d, open, k1, k2)
+        return self._mk_new(k, a, b, c, d, open, i)
 
     @always_inline
     def mk_capp(mut self, name: UInt32, ll: UInt32, sp: UInt32) raises -> UInt32:
@@ -1131,9 +1119,9 @@ struct FastChecker[V: Bool](Movable):
         return self.mk(V_CONST, name, ll, sp, 0, open)
 
     @no_inline
-    def _mk_new(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool, k1: UInt64, k2: UInt64) raises -> UInt32:
+    def _mk_new(mut self, k: UInt8, a: UInt32, b: UInt32, c: UInt32, d: UInt32, open: Bool, i: Int) raises -> UInt32:
         var v = self._new_val(k, a, b, c, d, open)
-        self.vtab.put(k1, k2, v)
+        self.vtab.fill(i, (UInt64(a) << 32) | UInt64(b), (UInt64(c) << 32) | (UInt64(d) << 4) | UInt64(k), v)
         return v
 
     @always_inline
@@ -1252,9 +1240,12 @@ struct FastChecker[V: Bool](Movable):
         if (len(self.sps) + 1) * 2 > self.sp_mask + 1:
             self._grow_spines()
         var slot = Int(h >> self.sp_shift)
-        while self.sp_gens.unsafe_get(slot) == self.sp_gen:
-            var id = Int(self.sp_slots.unsafe_get(slot))
-            if self.sps.unsafe_get(id).hash == UInt32(h >> 32) and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
+        while True:
+            var w = self.sp_slots.unsafe_get(slot)
+            if w == 0:
+                break
+            var id = Int(UInt32(w & 0xFFFF_FFFF))
+            if (w >> 32) == (h >> 32) and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
                 var o = Int(self.sps.unsafe_get(id).off)
                 var same = True
                 for i in range(n):
@@ -1274,8 +1265,7 @@ struct FastChecker[V: Bool](Movable):
         for i in range(n):
             self.sp_items.unsafe_get(o2 + i) = items.unsafe_get(start + i)
         self.sp_items.n = o2 + n
-        self.sp_gens.unsafe_set(slot, self.sp_gen)
-        self.sp_slots.unsafe_set(slot, UInt32(id))
+        self.sp_slots.unsafe_set(slot, (h >> 32 << 32) | UInt64(id))
         return UInt32(id)
 
     def intern_spine_st(mut self, start: Int, n: Int) raises -> UInt32:
@@ -1292,9 +1282,12 @@ struct FastChecker[V: Bool](Movable):
         if (len(self.sps) + 1) * 2 > self.sp_mask + 1:
             self._grow_spines()
         var slot = Int(h >> self.sp_shift)
-        while self.sp_gens.unsafe_get(slot) == self.sp_gen:
-            var id = Int(self.sp_slots.unsafe_get(slot))
-            if self.sps.unsafe_get(id).hash == UInt32(h >> 32) and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
+        while True:
+            var w = self.sp_slots.unsafe_get(slot)
+            if w == 0:
+                break
+            var id = Int(UInt32(w & 0xFFFF_FFFF))
+            if (w >> 32) == (h >> 32) and Int((self.sps.unsafe_get(id).lo >> 1)) == n:
                 var o = Int(self.sps.unsafe_get(id).off)
                 var same = True
                 for i in range(n):
@@ -1314,22 +1307,20 @@ struct FastChecker[V: Bool](Movable):
         for i in range(n):
             self.sp_items.unsafe_get(o2 + i) = self.stack.unsafe_get(start + i)
         self.sp_items.n = o2 + n
-        self.sp_gens.unsafe_set(slot, self.sp_gen)
-        self.sp_slots.unsafe_set(slot, UInt32(id))
+        self.sp_slots.unsafe_set(slot, (h >> 32 << 32) | UInt64(id))
         return UInt32(id)
 
     def _grow_spines(mut self):
         var n = (self.sp_mask + 1) * 2
-        self.sp_slots = ZArr[UInt32](n)
-        self.sp_gens = ZArr[UInt32](n)
+        self.sp_slots = ZArr[UInt64](n)
         self.sp_mask = n - 1
         self.sp_shift -= 1
         for id in range(1, len(self.sps)):
-            var slot = Int((UInt64(self.sps.unsafe_get(id).hash) << 32) >> self.sp_shift)
-            while self.sp_gens.unsafe_get(slot) == self.sp_gen:
+            var h = UInt64(self.sps.unsafe_get(id).hash) << 32
+            var slot = Int(h >> self.sp_shift)
+            while self.sp_slots.unsafe_get(slot) != 0:
                 slot = (slot + 1) & self.sp_mask
-            self.sp_gens.unsafe_set(slot, self.sp_gen)
-            self.sp_slots.unsafe_set(slot, UInt32(id))
+            self.sp_slots.unsafe_set(slot, h | UInt64(id))
 
     def with_spine(mut self, v: UInt32, sp: UInt32) raises -> UInt32:
         """The neutral v with its spine replaced by sp."""
@@ -1438,28 +1429,30 @@ struct FastChecker[V: Bool](Movable):
         var sub = sub0 if (sub0 == 0 or self.elp(body)) else UInt32(0)
         var k1 = (UInt64(body) << 32) | UInt64(env)
         var k2 = (UInt64(sub) << 1) | (UInt64(1) if typed else UInt64(0))
-        var hit = self.ctab.get(k1, k2)
+        var i = self.ctab.find(k1, k2)
+        var hit = self.ctab.val(i)
         if hit != NONE:
             return hit
         var id = UInt32(len(self.clos))
         if id >= MAX_RECS:
             self.fail("closure limit")
         self.clos.append(CRec(body, env, UInt32(k2), NONE))
-        self.ctab.put(k1, k2, id)
+        self.ctab.fill(i, k1, k2, id)
         return id
 
     def lazy(mut self, env: UInt32, sub0: UInt32, e: UInt32) raises -> UInt32:
         var sub = sub0 if (sub0 == 0 or self.elp(e)) else UInt32(0)
         var k1 = (UInt64(e) << 32) | UInt64(env)
         var k2 = UInt64(sub)
-        var hit = self.ztab.get(k1, k2)
+        var i = self.ztab.find(k1, k2)
+        var hit = self.ztab.val(i)
         if hit != NONE:
             return hit
         var id = UInt32(len(self.lzs))
         if id >= MAX_RECS:
             self.fail("thunk limit")
         self.lzs.append(ZRec(env, sub, e, NONE))
-        self.ztab.put(k1, k2, id)
+        self.ztab.fill(i, k1, k2, id)
         return id
 
     def force(mut self, lz: UInt32) raises -> UInt32:
@@ -1473,13 +1466,14 @@ struct FastChecker[V: Bool](Movable):
     @always_inline
     def push(mut self, env: UInt32, v: UInt32) raises -> UInt32:
         var k1 = (UInt64(v) << 32) | UInt64(env)
-        var hit = self.etab.get(k1)
+        var i = self.etab.find(k1)
+        var hit = self.etab.val(i)
         if hit != NONE:
             return hit
-        return self._push_new(env, v, k1)
+        return self._push_new(env, v, i)
 
     @no_inline
-    def _push_new(mut self, env: UInt32, v: UInt32, k1: UInt64) raises -> UInt32:
+    def _push_new(mut self, env: UInt32, v: UInt32, i: Int) raises -> UInt32:
         var id = UInt32(len(self.envs))
         if id >= MAX_RECS:
             self.fail("environment limit")
@@ -1488,7 +1482,7 @@ struct FastChecker[V: Bool](Movable):
         # the empty environment is its own tail
         var far = self.envs.unsafe_get(Int(self.envs.unsafe_get(Int(pe.tail)).tail)).tail
         self.envs.append(ERec(v, env, ((pe.so >> 1) + 1) << 1 | open, far))
-        self.etab.put(k1, id)
+        self.etab.fill(i, (UInt64(v) << 32) | UInt64(env), id)
         return id
 
     @always_inline
@@ -1611,19 +1605,21 @@ struct FastChecker[V: Bool](Movable):
         # dropped, the original suffix at k is already the trimmed one
         var k = n
         if n == Int(self._e_size(env)):
-            while k > 0 and ((m >> UInt64(k - 1)) & 1) != 0:
-                k -= 1
-        var vals = self.take()
+            k = 64 - Int(count_leading_zeros(((UInt64(1) << UInt64(n)) - 1) & ~m))
+        var base = self._reserve(k)
         var x = env
-        for i in range(k):
-            vals.append(self.envs.unsafe_get(Int(x)).head if ((m >> UInt64(i)) & 1) != 0 else self.dummy)
-            x = self.envs.unsafe_get(Int(x)).tail
+        var mm = m
+        for i in range(base, base + k):
+            ref rec = self.envs.unsafe_get(Int(x))
+            self.stack.unsafe_set(i, rec.head if (mm & 1) != 0 else self.dummy)
+            x = rec.tail
+            mm >>= 1
         var r = x if k < n else UInt32(0)
-        var j = k
-        while j > 0:
+        var j = base + k
+        while j > base:
             j -= 1
-            r = self.push(r, vals[j])
-        self.give(vals^)
+            r = self.push(r, self.stack.unsafe_get(j))
+        self.top = base
         self.trimtab.put(UInt64(env), m, r)
         return r
 
@@ -1722,7 +1718,7 @@ struct FastChecker[V: Bool](Movable):
             self.fail("scratch expression")
         if k == E_APP and en != 0 and (not Self.V or not self.fv_noproj):
             var ps = self.evp.find(UInt64(e), UInt64(sub))
-            if ps.env != NONE and self.agree(ps.env, en, self.sup(e)):
+            if ps.env != 0 and self.agree(ps.env, en, self.sup(e)):
                 self.evtab.put(k1, UInt64(sub), ps.val)
                 return ps.val
         self.tick()
@@ -2662,7 +2658,7 @@ struct FastChecker[V: Bool](Movable):
         var proj = en != 0 and (k == E_APP or k == E_PROJ)
         if proj and (not Self.V or not self.fv_noproj):
             var ps = self.infp.find(UInt64(e), kp)
-            if ps.env != NONE and self.agree(ps.env, en, self.sup(e)):
+            if ps.env != 0 and self.agree(ps.env, en, self.sup(e)):
                 self.inftab.put(k1, kp, ps.val)
                 return ps.val
         self.tick()
@@ -3344,7 +3340,7 @@ struct FastChecker[V: Bool](Movable):
         var a = min(t, s)
         var b = max(t, s)
         var fk = (UInt64(a) << 32) | UInt64(b)
-        if self.failtab.get(fk, 0) != NONE:
+        if self.failtab.get(fk, self.decl_no) != NONE:
             return False
         if self.in_probe:
             return self.args_eq_rel(t, s, i)
@@ -3372,7 +3368,7 @@ struct FastChecker[V: Bool](Movable):
             print("probe-", r)
         self._set_probe(False, 0)
         if not r and not self.deriving:
-            self.failtab.put(fk, 0, 1)
+            self.failtab.put(fk, self.decl_no, 1)
         return r
 
     def prop_dom(mut self, e: UInt32, doms: List[UInt32]) raises -> Bool:
