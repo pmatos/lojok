@@ -201,6 +201,18 @@ struct NRec(TrivialRegisterPassable):
 
 
 @fieldwise_init
+struct FieldRec(TrivialRegisterPassable):
+    """A definition whose value is `fun x1 .. xk => C a1 .. an` with C a
+    constructor of structure `ind` that has np parameters."""
+
+    var body: UInt32
+    var k: UInt32
+    var n: UInt32
+    var ind: UInt32
+    var np: UInt32
+
+
+@fieldwise_init
 struct Slot(TrivialRegisterPassable):
     var k1: UInt64
     var k2: UInt64
@@ -638,6 +650,9 @@ struct FastChecker[V: Bool](Movable):
     """TypeChecker.v438."""
     var str_bytes: Bool
     """TypeChecker.str_bytes."""
+    var fldtab: Tab1
+    """By definition: 0, or 1 + its index in flds."""
+    var flds: List[FieldRec]
     var mptab: Tab1
     """By recursor: whether its major premise is a proof (4.38 rules)."""
     var unittab: Tab1
@@ -803,6 +818,8 @@ struct FastChecker[V: Bool](Movable):
         self.x_cheap_proj = getenv("LOJOK_X_CHEAPPROJ").byte_length() > 0
         self.v438 = tc[].v438
         self.str_bytes = tc[].str_bytes
+        self.fldtab = Tab1(10)
+        self.flds = List[FieldRec]()
         self.mptab = Tab1(8)
         self.unittab = Tab1(8)
         self.x_pi_first = self.v438 or getenv("LOJOK_X_PIFIRST").byte_length() > 0
@@ -866,6 +883,8 @@ struct FastChecker[V: Bool](Movable):
         self.l_type.clear()
         self.evtab.reset()
         self.inftab.reset()
+        self.fldtab.reset()
+        self.flds.clear()
         self.lvtab.reset()
         self.lltab.reset()
         self.eqtab.reset()
@@ -1984,7 +2003,32 @@ struct FastChecker[V: Bool](Movable):
         return r
 
     def reduce_proj(mut self, st: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
-        var c = self.whnf(st)
+        var c = st
+        if self.kind(st) == V_CONST or self.kind(st) == V_PROJ:
+            c = self.vals.unsafe_get(Int(st)).wh
+            if c == NONE and not self.deriving:
+                # whnf, except that a definition whose body is a constructor
+                # application gives up the one field
+                c = st
+                while True:
+                    self.tick()
+                    c = self.whnf_core(c)
+                    var i = self.is_delta(c)
+                    if i == NONE or self.reduce_nat(c) != NONE:
+                        break
+                    var u = self.vals.unsafe_get(Int(c)).unf
+                    if u == NONE or u == NOV:
+                        var f = self.field_of(c, i, sname, idx)
+                        if f != NONE:
+                            return f
+                        u = self.unfold_rule(c) if self.x_rules else self.unfold(c)
+                        if u == NONE:
+                            break
+                    c = u
+                c = self.whnf(c)
+                self.vals.unsafe_get(Int(st)).wh = c
+            else:
+                c = self.whnf(st)
         if self.kind(c) == V_BYTES or (self.kind(c) == V_STR and self.str_bytes):
             return self.lit_proj(c, sname, idx)
         if self.kind(c) == V_STR:
@@ -3464,6 +3508,56 @@ struct FastChecker[V: Bool](Movable):
         if j < self.nargs(x):
             return self.arg(x, j)
         return NONE
+
+    def field_of(mut self, v: UInt32, i: UInt32, sname: UInt32, idx: UInt32) raises -> UInt32:
+        """Field idx of v, an application of definition i, if i's body is a
+        constructor application, else NONE. The other fields are not
+        evaluated."""
+        var r = self.fldtab.get(UInt64(i))
+        if r == NONE:
+            r = self._field_rec(i)
+            self.fldtab.put(UInt64(i), r)
+        if r == 0:
+            return NONE
+        var g = self.flds.unsafe_get(Int(r - 1))
+        var j = g.np + idx
+        if g.ind != sname or Int(g.k) != self.nargs(v) or j >= g.n:
+            return NONE
+        var env: UInt32 = 0
+        for q in range(Int(g.k)):
+            env = self.push(env, self.arg(v, q))
+        var x = g.body
+        for _ in range(Int(g.n - 1 - j)):
+            x = self.s[].a(x)
+        r = self.ev(env, self.sub(self.tc[].decl(i), self._vb(v)), self.s[].b(x))
+        comptime if Self.V:
+            if self.fv_on and self._fv_pick():
+                var w = self.unfold(v)
+                if w == NONE or not self._fv_same(self.proj_core(w, sname, idx), r):
+                    self._fv_mismatch("field", v, r)
+        return r
+
+    def _field_rec(mut self, i: UInt32) raises -> UInt32:
+        var x = self.tc[].decl(i).value
+        var k: UInt32 = 0
+        while self.s[].kind(x) == E_LAM:
+            x = self.s[].b(x)
+            k += 1
+        var f = x
+        var n: UInt32 = 0
+        while self.s[].kind(f) == E_APP:
+            f = self.s[].a(f)
+            n += 1
+        if n == 0 or self.s[].kind(f) != E_CONST:
+            return 0
+        var ci = self.find(self.s[].a(f))
+        if ci == NONE:
+            return 0
+        var d = self.tc[].decl(ci)
+        if d.kind != D_CTOR:
+            return 0
+        self.flds.append(FieldRec(x, k, n, d.n0, d.n2))
+        return UInt32(len(self.flds))
 
     def lazy_delta_proj(mut self, t0: UInt32, s0: UInt32, sname: UInt32, idx: UInt32) raises -> Bool:
         var t = t0
