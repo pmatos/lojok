@@ -502,8 +502,8 @@ struct FastChecker[V: Bool](Movable):
     # spines: id 0 is empty
     var sps: Recs[SpRec]
     var sp_items: Recs[UInt32]
-    var sp_slots: List[UInt32]
-    var sp_gens: List[UInt32]
+    var sp_slots: ZArr[UInt32]
+    var sp_gens: ZArr[UInt32]
     var sp_gen: UInt32
     var sp_mask: Int
     var sp_shift: UInt64
@@ -707,8 +707,8 @@ struct FastChecker[V: Bool](Movable):
         self.vtab = Tab(tl)
         self.sps = Recs[SpRec](MAX_SPINE_ID)
         self.sp_items = Recs[UInt32](MAX_ITEMS)
-        self.sp_slots = List[UInt32](length=1 << (tl - 2), fill=0)
-        self.sp_gens = List[UInt32](length=1 << (tl - 2), fill=0)
+        self.sp_slots = ZArr[UInt32](1 << (tl - 2))
+        self.sp_gens = ZArr[UInt32](1 << (tl - 2))
         self.sp_gen = 1
         self.sp_mask = (1 << (tl - 2)) - 1
         self.sp_shift = UInt64(64 - (tl - 2))
@@ -828,7 +828,7 @@ struct FastChecker[V: Bool](Movable):
         self.sp_gen += 1
         if self.sp_gen == 0:
             for i in range(len(self.sp_gens)):
-                self.sp_gens[i] = 0
+                self.sp_gens.unsafe_set(i, 0)
             self.sp_gen = 1
         self.sps.append(SpRec(0, 0, 0))
         self.clos.clear()
@@ -1219,8 +1219,8 @@ struct FastChecker[V: Bool](Movable):
 
     def _grow_spines(mut self):
         var n = (self.sp_mask + 1) * 2
-        self.sp_slots = List[UInt32](length=n, fill=0)
-        self.sp_gens = List[UInt32](length=n, fill=0)
+        self.sp_slots = ZArr[UInt32](n)
+        self.sp_gens = ZArr[UInt32](n)
         self.sp_mask = n - 1
         self.sp_shift -= 1
         for id in range(1, len(self.sps)):
@@ -1741,6 +1741,11 @@ struct FastChecker[V: Bool](Movable):
         if Int(name) < len(self.names):
             var r = self.names.unsafe_get(Int(name))
             if r.gen == self.names_gen:
+                comptime if Self.V:
+                    if self.fv_on and self._fv_pick():
+                        var i = self.tc[].find_const(name)
+                        if i != r.idx:
+                            self._fv_mismatch("name", i, r.idx)
                 return r
         return self._name_miss(name)
 
@@ -2614,12 +2619,10 @@ struct FastChecker[V: Bool](Movable):
         if not ok:
             self.fail("application type mismatch")
 
-    def check_lam(mut self, env0: UInt32, sub0: UInt32, e0: UInt32, ty0: UInt32) raises:
-        """The lambda e0 must have the Pi type ty0. Its body is checked under
+    def check_lam(mut self, env0: UInt32, sub0: UInt32, e: UInt32, ty: UInt32) raises:
+        """The lambda e must have the Pi type ty. Its body is checked under
         the binder and its type compared with the codomain there, so the
         lambda's own type is never built."""
-        var e = e0
-        var ty = ty0
         var env = self.trim(env0, e) if self.s[].lbr(e) > 0 else UInt32(0)
         var hl = has_lparam(self.s, e)
         var sub = sub0 if hl else UInt32(0)
@@ -2627,7 +2630,18 @@ struct FastChecker[V: Bool](Movable):
         var kc = ((self.lps_id if hl else UInt64(0)) << 32) | (UInt64(sub) << 1) | CHECK
         var kl = kc | (UInt64(1) << 63)
         if self.inftab.get(k1, kl) == ty:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_lam(env, sub, e, ty)
             return
+        self._check_lam_miss(env, sub, e, ty)
+        self.inftab.put(k1, kl, ty)
+
+    @always_inline
+    def _check_lam_miss(mut self, env0: UInt32, sub: UInt32, e0: UInt32, ty0: UInt32) raises:
+        var e = e0
+        var ty = ty0
+        var env = env0
         var d0 = self.depth
         while self.s[].kind(e) == E_LAM and self.kind(ty) == V_PI:
             self.tick()
@@ -2645,7 +2659,6 @@ struct FastChecker[V: Bool](Movable):
         if at != ty and not self.def_eq(at, ty):
             self.fail("application type mismatch")
         self.depth = d0
-        self.inftab.put(k1, kl, ty0)
 
     def is_eager_reduce(self, e: UInt32) -> Bool:
         return self.tc[].is_eager_reduce(e)
@@ -3478,6 +3491,23 @@ struct FastChecker[V: Bool](Movable):
         self.fv_noproj = saved
         if not self._fv_same(r, hit):
             self._fv_mismatch("infer", r, hit)
+
+    @no_inline
+    def _fv_lam(mut self, env: UInt32, sub: UInt32, e: UInt32, ty: UInt32) raises:
+        if not self._fv_pick():
+            return
+        self.fv_depth += 1
+        var saved = self.fv_noproj
+        self.fv_noproj = True
+        try:
+            self._check_lam_miss(env, sub, e, ty)
+        except err:
+            self.fv_depth -= 1
+            self.fv_noproj = saved
+            self._fv_mismatch("lambda", e, ty)
+            raise err^
+        self.fv_depth -= 1
+        self.fv_noproj = saved
 
     @no_inline
     def _fv_value(mut self, v: UInt32, m: UInt32, which: Int) raises:
