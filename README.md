@@ -89,10 +89,12 @@ changes.
 
 ## Lean Kernel Arena
 
-[The Arena configuration](arena/checker.yaml) is a draft. The local
-LLVM 23 profile-guided build accepted mathlib in 365.37 billion user-space
-instructions at one thread on the development machine.
-[Profiling notes](docs/m7-instructions.md) describe the measurement and
+[The Arena configuration](arena/checker.yaml) is ready to copy into the arena
+as `checkers/lojok.yaml`, once `rev` names a commit on `main`. The LLVM 23
+profile-guided build accepts the arena's mathlib export (Lean 4.38.0-rc1) at
+one thread with a peak of 10.1 GB of memory. The older mathlib export (Lean
+4.36.0) took 365.37 billion user-space instructions on the development machine.
+[Profiling notes](docs/m7-instructions.md) describe the measurements and
 [Roadmap.md](Roadmap.md) tracks Arena submission.
 
 ## License
