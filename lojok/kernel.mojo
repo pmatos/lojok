@@ -40,6 +40,7 @@ from lojok.expr import (
     cheap_beta_reduce, expr_eq, show,
 )
 from lojok.level import SPtr, mk_succ, mk_imax, is_equivalent, normalizes_to_zero, has_undef_param
+from lojok.memo import Memo, MISS
 from lojok.nat import (
     nat_max_size, nat_size_bytes, nat_small, nat_cmp, nat_add, nat_sub, nat_mul, nat_div,
     nat_mod, nat_gcd, nat_pow, nat_land, nat_lor, nat_xor, nat_shl, nat_shr, lit_limbs,
@@ -129,28 +130,28 @@ struct TypeChecker(Movable):
     var check_lps: Bool
     var fv_type: List[UInt32]
     var fv_val: List[UInt32]
-    var infer_only_cache: Dict[UInt32, UInt32]
-    var infer_check_cache: Dict[UInt32, UInt32]
-    var whnf_core_cache: Dict[UInt32, UInt32]
-    var whnf_cache: Dict[UInt32, UInt32]
-    var unfold_cache: Dict[UInt32, UInt32]
-    var rhs_cache: Dict[UInt64, UInt32]
-    var success: Set[UInt64]
-    var failure: Set[UInt64]
+    var infer_only_cache: Memo
+    var infer_check_cache: Memo
+    var whnf_core_cache: Memo
+    var whnf_cache: Memo
+    var unfold_cache: Memo
+    var rhs_cache: Memo
+    var success: Memo
+    var failure: Memo
     var eager: Bool
     var verify: Bool
     var verify_every: Int
     var shallow: Bool
     var fresh: Bool
     var vactive: Bool
-    var sv_infer_only: Dict[UInt32, UInt32]
-    var sv_infer_check: Dict[UInt32, UInt32]
-    var sv_whnf_core: Dict[UInt32, UInt32]
-    var sv_whnf: Dict[UInt32, UInt32]
-    var sv_unfold: Dict[UInt32, UInt32]
-    var sv_rhs: Dict[UInt64, UInt32]
-    var sv_success: Set[UInt64]
-    var sv_failure: Set[UInt64]
+    var sv_infer_only: Memo
+    var sv_infer_check: Memo
+    var sv_whnf_core: Memo
+    var sv_whnf: Memo
+    var sv_unfold: Memo
+    var sv_rhs: Memo
+    var sv_success: Memo
+    var sv_failure: Memo
     var vdepth: Int
     var vseen: Int
     var vsteps: Int
@@ -205,7 +206,7 @@ struct TypeChecker(Movable):
     var fast: Int
     """Address of this checker's FastChecker, or 0."""
     var fast_log: Bool
-    var occ_memo: Dict[UInt32, Bool]
+    var occ_memo: Memo
     """Whether a term mentions one of the occ_len type names of the block
     being checked (inductive._mentions_any)."""
     var occ_len: Int
@@ -243,14 +244,14 @@ struct TypeChecker(Movable):
         self.check_lps = False
         self.fv_type = List[UInt32]()
         self.fv_val = List[UInt32]()
-        self.infer_only_cache = Dict[UInt32, UInt32]()
-        self.infer_check_cache = Dict[UInt32, UInt32]()
-        self.whnf_core_cache = Dict[UInt32, UInt32]()
-        self.whnf_cache = Dict[UInt32, UInt32]()
-        self.unfold_cache = Dict[UInt32, UInt32]()
-        self.rhs_cache = Dict[UInt64, UInt32]()
-        self.success = Set[UInt64]()
-        self.failure = Set[UInt64]()
+        self.infer_only_cache = Memo()
+        self.infer_check_cache = Memo()
+        self.whnf_core_cache = Memo()
+        self.whnf_cache = Memo()
+        self.unfold_cache = Memo()
+        self.rhs_cache = Memo()
+        self.success = Memo()
+        self.failure = Memo()
         self.eager = False
         self.verify = verify
         self.verify_every = 1
@@ -260,14 +261,14 @@ struct TypeChecker(Movable):
         self.vsaved_hits = 0
         self.vmark = s[].mark()
         self.vfv = 0
-        self.sv_infer_only = Dict[UInt32, UInt32]()
-        self.sv_infer_check = Dict[UInt32, UInt32]()
-        self.sv_whnf_core = Dict[UInt32, UInt32]()
-        self.sv_whnf = Dict[UInt32, UInt32]()
-        self.sv_unfold = Dict[UInt32, UInt32]()
-        self.sv_rhs = Dict[UInt64, UInt32]()
-        self.sv_success = Set[UInt64]()
-        self.sv_failure = Set[UInt64]()
+        self.sv_infer_only = Memo()
+        self.sv_infer_check = Memo()
+        self.sv_whnf_core = Memo()
+        self.sv_whnf = Memo()
+        self.sv_unfold = Memo()
+        self.sv_rhs = Memo()
+        self.sv_success = Memo()
+        self.sv_failure = Memo()
         self.vdepth = 0
         self.vseen = 0
         self.vsteps = 0
@@ -318,7 +319,7 @@ struct TypeChecker(Movable):
         self.engine = 0
         self.fast = 0
         self.tmp_base = 0
-        self.occ_memo = Dict[UInt32, Bool]()
+        self.occ_memo = Memo()
         self.occ_len = -1
         self.fast_log = False
         self.deferred_recs = List[UInt32]()
@@ -388,14 +389,14 @@ struct TypeChecker(Movable):
     def clear_caches(mut self):
         """A new official type checker: the inductive check makes one per
         call, so its caches never outlive a phase."""
-        self.infer_only_cache = Dict[UInt32, UInt32]()
-        self.infer_check_cache = Dict[UInt32, UInt32]()
-        self.whnf_core_cache = Dict[UInt32, UInt32]()
-        self.whnf_cache = Dict[UInt32, UInt32]()
-        self.unfold_cache = Dict[UInt32, UInt32]()
-        self.rhs_cache = Dict[UInt64, UInt32]()
-        self.success = Set[UInt64]()
-        self.failure = Set[UInt64]()
+        self.infer_only_cache.reset()
+        self.infer_check_cache.reset()
+        self.whnf_core_cache.reset()
+        self.whnf_cache.reset()
+        self.unfold_cache.reset()
+        self.rhs_cache.reset()
+        self.success.reset()
+        self.failure.reset()
 
     def unsupported(mut self, why: String) raises:
         """Mark the declaration unknown and stop checking it: an unknown
@@ -555,14 +556,14 @@ struct TypeChecker(Movable):
         var key = (UInt64(rhs) << 32) | UInt64(ll)
         if self._caching():
             var hit = self.rhs_cache.get(key)
-            if hit:
+            if hit != MISS:
                 self.hits += 1
                 if self._verify_hit():
-                    self._check_hit(hit.value(), instantiate_lparams(self.s, rhs, self.decl_lparams(d), self.levels(ll)))
-                return hit.value()
+                    self._check_hit(hit, instantiate_lparams(self.s, rhs, self.decl_lparams(d), self.levels(ll)))
+                return hit
         var r = instantiate_lparams(self.s, rhs, self.decl_lparams(d), self.levels(ll))
         if self._caching():
-            self.rhs_cache[key] = r
+            self.rhs_cache.put(key, r)
         return r
 
     def inst_type_lparams(mut self, d: Decl, ll: UInt32) raises -> UInt32:
@@ -690,14 +691,14 @@ struct TypeChecker(Movable):
             self.s[].truncate(self.vmark)
             self.fv_type.resize(self.vfv, 0)
             self.fv_val.resize(self.vfv, 0)
-            self.sv_infer_only = Dict[UInt32, UInt32]()
-            self.sv_infer_check = Dict[UInt32, UInt32]()
-            self.sv_whnf_core = Dict[UInt32, UInt32]()
-            self.sv_whnf = Dict[UInt32, UInt32]()
-            self.sv_unfold = Dict[UInt32, UInt32]()
-            self.sv_rhs = Dict[UInt64, UInt32]()
-            self.sv_success = Set[UInt64]()
-            self.sv_failure = Set[UInt64]()
+            self.sv_infer_only.reset()
+            self.sv_infer_check.reset()
+            self.sv_whnf_core.reset()
+            self.sv_whnf.reset()
+            self.sv_unfold.reset()
+            self.sv_rhs.reset()
+            self.sv_success.reset()
+            self.sv_failure.reset()
         else:
             self.nocache -= 1
         self.vactive = False
@@ -746,7 +747,7 @@ struct TypeChecker(Movable):
     def failed_before(mut self, t: UInt32, s: UInt32) raises -> Bool:
         """Used only by the same-definition shortcut in lazy delta, so a hit
         stands for a failed is_def_eq_levels/is_def_eq_args on the pair."""
-        if not self._caching() or not self._pair(t, s) in self.failure:
+        if not self._caching() or self.failure.get(self._pair(t, s)) != 1:
             return False
         self.hits += 1
         if self._verify_hit():
@@ -766,25 +767,25 @@ struct TypeChecker(Movable):
 
     def cache_failure(mut self, t: UInt32, s: UInt32):
         if self._caching():
-            self.failure.add(self._pair(t, s))
+            self.failure.put(self._pair(t, s), 1)
 
     def succeeded_before(mut self, t: UInt32, s: UInt32) raises -> Bool:
-        if not self._caching() or not self._pair(t, s) in self.success:
+        if not self._caching() or self.success.get(self._pair(t, s)) != 1:
             return False
         self.hits += 1
         if self._verify_hit():
             var p = self._pair(t, s)
             self._begin_verify()
             # the recomputation must not find this entry
-            self.success.discard(p)
+            self.success.put(p, 0)
             var r: Bool
             try:
                 r = self.is_def_eq_core(t, s)
             except e:
-                self.success.add(p)
+                self.success.put(p, 1)
                 self._verify_error(e)
                 return True
-            self.success.add(p)
+            self.success.put(p, 1)
             self._end_verify()
             if not r:
                 self.mismatches += 1
@@ -792,7 +793,7 @@ struct TypeChecker(Movable):
 
     def cache_success(mut self, t: UInt32, s: UInt32):
         if self._caching():
-            self.success.add(self._pair(t, s))
+            self.success.put(self._pair(t, s), 1)
 
     # ------------------------------------------------------------------
     # inference
@@ -990,8 +991,8 @@ struct TypeChecker(Movable):
         if has_loose_bvars(self.s, e):
             raise Error("kernel: type checker does not support loose bound variables")
         if self._caching():
-            var hit = self.infer_only_cache.get(e) if infer_only else self.infer_check_cache.get(e)
-            if hit:
+            var hit = self.infer_only_cache.get(UInt64(e)) if infer_only else self.infer_check_cache.get(UInt64(e))
+            if hit != MISS:
                 self.hits += 1
                 if self._verify_hit():
                     self._begin_verify()
@@ -1000,17 +1001,17 @@ struct TypeChecker(Movable):
                         want = self._infer_uncached(e, infer_only)
                     except err:
                         self._verify_error(err)
-                        return hit.value()
+                        return hit
                     # compare first: in fresh mode _end_verify drops `want`
-                    self._check_hit(hit.value(), want)
+                    self._check_hit(hit, want)
                     self._end_verify()
-                return hit.value()
+                return hit
         var r = self._infer_uncached(e, infer_only)
         if self._caching():
             if infer_only:
-                self.infer_only_cache[e] = r
+                self.infer_only_cache.put(UInt64(e), r)
             else:
-                self.infer_check_cache[e] = r
+                self.infer_check_cache.put(UInt64(e), r)
         return r
 
     def _infer_uncached(mut self, e: UInt32, infer_only: Bool) raises -> UInt32:
@@ -1329,8 +1330,8 @@ struct TypeChecker(Movable):
         elif k != E_APP and k != E_LET and k != E_PROJ:
             return e
         if self._caching():
-            var hit = self.whnf_core_cache.get(e)
-            if hit:
+            var hit = self.whnf_core_cache.get(UInt64(e))
+            if hit != MISS:
                 self.hits += 1
                 if self._verify_hit():
                     self._begin_verify()
@@ -1340,14 +1341,14 @@ struct TypeChecker(Movable):
                         want = self._whnf_core_uncached(e, False, False)
                     except err:
                         self._verify_error(err)
-                        return hit.value()
+                        return hit
                     # compare first: in fresh mode _end_verify drops `want`
-                    self._check_hit(hit.value(), want)
+                    self._check_hit(hit, want)
                     self._end_verify()
-                return hit.value()
+                return hit
         var r = self._whnf_core_uncached(e, cheap_rec, cheap_proj)
         if k != E_FVAR and not cheap_rec and not cheap_proj and self._caching():
-            self.whnf_core_cache[e] = r
+            self.whnf_core_cache.put(UInt64(e), r)
         return r
 
     def _whnf_core_uncached(mut self, e: UInt32, cheap_rec: Bool, cheap_proj: Bool) raises -> UInt32:
@@ -1406,15 +1407,15 @@ struct TypeChecker(Movable):
         var ll = self.s[].b(e)
         if self.num_levels(ll) > 0:
             if self._caching():
-                var hit = self.unfold_cache.get(e)
-                if hit:
+                var hit = self.unfold_cache.get(UInt64(e))
+                if hit != MISS:
                     self.hits += 1
                     if self._verify_hit():
-                        self._check_hit(hit.value(), self.inst_value_lparams(d, ll))
-                    return hit.value()
+                        self._check_hit(hit, self.inst_value_lparams(d, ll))
+                    return hit
             var r = self.inst_value_lparams(d, ll)
             if self._caching():
-                self.unfold_cache[e] = r
+                self.unfold_cache.put(UInt64(e), r)
             return r
         return self.inst_value_lparams(d, ll)
 
@@ -1532,8 +1533,8 @@ struct TypeChecker(Movable):
         if k == E_FVAR and self.fvar_value(e) == NONE:
             return e
         if self._caching():
-            var hit = self.whnf_cache.get(e)
-            if hit:
+            var hit = self.whnf_cache.get(UInt64(e))
+            if hit != MISS:
                 self.hits += 1
                 if self._verify_hit():
                     self._begin_verify()
@@ -1542,14 +1543,14 @@ struct TypeChecker(Movable):
                         want = self._whnf_uncached(e)
                     except err:
                         self._verify_error(err)
-                        return hit.value()
+                        return hit
                     # compare first: in fresh mode _end_verify drops `want`
-                    self._check_hit(hit.value(), want)
+                    self._check_hit(hit, want)
                     self._end_verify()
-                return hit.value()
+                return hit
         var r = self._whnf_uncached(e)
         if self._caching():
-            self.whnf_cache[e] = r
+            self.whnf_cache.put(UInt64(e), r)
         return r
 
     def _whnf_uncached(mut self, e: UInt32) raises -> UInt32:
