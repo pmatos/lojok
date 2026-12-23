@@ -20,7 +20,7 @@ threads share the store.
 
 from std.sys.intrinsics import prefetch
 
-from std.memory import ArcPointer
+from std.memory import ArcPointer, bitcast
 
 from lojok.io import BytePtr, reserve, release, drop_pages
 from lojok.memo import Memo
@@ -122,6 +122,12 @@ struct Node(TrivialRegisterPassable):
     var c: UInt32
 
 
+@always_inline
+def _word8(p: Pointer[UInt8, ImmUntrackedOrigin], i: Int) -> UInt64:
+    """The 8 bytes of p from i on."""
+    return bitcast[DType.uint64, 1](p.unsafe_offset(i).unsafe_load[width=8]())
+
+
 struct IdTable(Copyable, Movable):
     """Open-addressing table of node ids, keyed by their stored hash."""
 
@@ -196,6 +202,25 @@ struct Names(Copyable, Movable):
             t.slots.unsafe_set(slot, UInt32(id))
         t.count = len(self.n_kind) - 1
         self.n_table = t^
+
+
+@always_inline
+def put_app(nodes: Pointer[Node, MutUntrackedOrigin], masks: Pointer[UInt32, MutUntrackedOrigin], e: Int, a: UInt64, b: UInt64):
+    """put_loaded for an application."""
+    comptime HI = UInt32(0xFFFF_F800)
+    var ia = nodes[unsafe_offset=Int(a)].info
+    var ib = nodes[unsafe_offset=Int(b)].info
+    var c = APP_ARG
+    if (ia & 0xF) == E_APP:
+        var ca = nodes[unsafe_offset=Int(a)].c
+        c += ca & ~APP_USES
+        if (ca & APP_USES) < 2:
+            nodes[unsafe_offset=Int(a)].c = ca + 1
+    masks[unsafe_offset=e] = masks[unsafe_offset=Int(a)] | masks[unsafe_offset=Int(b)]
+    var info = ((ia | ib) & (F_INHERITED << _FLAG_SHIFT)) | (max(ia, ib) & HI) | E_APP
+    var w = nodes.unsafe_offset(e).unsafe_bitcast[UInt64]()
+    w[unsafe_offset=0] = UInt64(info) | a << 32
+    w[unsafe_offset=1] = b | UInt64(c) << 32
 
 
 @always_inline
@@ -418,9 +443,16 @@ struct Store(Movable):
 
     def name_str(mut self, parent: UInt32, p: BytePtr, off: Int, n: Int) raises -> UInt32:
         var h = mix(UInt64(self.nm[].n_hash.unsafe_get(Int(parent))), 1)
-        for i in range(n):
-            h = mix(h, UInt64(p[unsafe_offset=off + i]))
-        var hash = fold(mix(h, UInt64(n)))
+        var q = p.unsafe_offset(off)
+        var i = 0
+        while i + 8 <= n:
+            h = mix(h, _word8(q, i))
+            i += 8
+        var last = UInt64(0)
+        while i < n:
+            last = last << 8 | UInt64(q[unsafe_offset=i])
+            i += 1
+        var hash = fold(mix(mix(h, last), UInt64(n)))
         var t = Pointer(to=self.nm[].n_table)
         var slot = Int(hash) & t[].mask
         while True:
@@ -450,8 +482,7 @@ struct Store(Movable):
         self.nm[].n_len.append(UInt32(n))
         self.nm[].n_num.append(0)
         self.nm[].n_hash.append(hash)
-        for i in range(n):
-            self.nm[].n_bytes.append(p[unsafe_offset=off + i])
+        self.nm[].n_bytes.extend(Span(unsafe_ptr=q, length=n))
         t[].slots.unsafe_set(slot, nid)
         t[].count += 1
         return nid
