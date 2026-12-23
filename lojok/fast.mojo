@@ -15,13 +15,13 @@ that made it.
 from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
 from std.memory import bitcast, pack_bits
 from std.os import getenv
-from std.ffi import external_call
 from std.sys import CompilationTarget, llvm_intrinsic, size_of
 from std.sys._assembly import inlined_assembly
 from std.time import perf_counter_ns
 
 from std.sys import exit
 from lojok.io import reserve, release, release_pages
+from lojok.syscall import Sys, syscall
 from lojok.env import Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_CTOR, D_INDUCT, D_REC, HINT_REGULAR, HINT_ABBREV
 from lojok.expr import has_loose_bvar, level_list_items, has_lparam, show
 from lojok.kernel import TypeChecker, L_TRUE, L_FALSE, L_UNDEF, R_CONTINUE, R_UNKNOWN, R_EQUAL, R_DIFF
@@ -1232,7 +1232,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             self.prof_buf[0] = UInt64(128) << 32
             self.prof_buf[1] = 1
             self.prof_buf[5] = (UInt64(1) << 5) | (UInt64(1) << 6)
-            self.prof_fd = external_call["syscall", Int](298, self.prof_buf.unsafe_ptr(), 0, -1, -1, 0)
+            self.prof_fd = syscall(Sys.PERF_EVENT_OPEN, Int(self.prof_buf.unsafe_ptr()), 0, -1, -1)
         self.dc = List[Int](length=16, fill=0)
         self.dunf = Dict[UInt32, Int]()
         self.dunf2 = Dict[UInt32, Int]()
@@ -1346,7 +1346,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def _instr(mut self) -> Int:
         if self.prof_fd < 0:
             return Int(perf_counter_ns())
-        _ = external_call["read", Int](self.prof_fd, self.prof_buf.unsafe_ptr(), 8)
+        _ = syscall(Sys.READ, self.prof_fd, Int(self.prof_buf.unsafe_ptr()), 8)
         return Int(self.prof_buf[0])
 
     @no_inline

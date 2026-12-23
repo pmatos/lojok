@@ -4,6 +4,7 @@ because its workers have small fixed stacks (see docs/m0-spikes.md)."""
 from std.atomic import Atomic
 from std.ffi import external_call, c_int
 from std.memory import Layout, Allocation, alloc, dealloc
+from std.time import sleep
 
 comptime WORKER_STACK_BYTES = 256 * 1024 * 1024
 comptime CHECKER_STACK_BYTES = 4096 * 1024 * 1024
@@ -93,9 +94,4 @@ def parallel_for(count: Int, threads: Int, ctx: Int, body: TaskFn) raises:
 
 def nap_us(us: Int):
     """Sleep for about `us` microseconds."""
-    var ts = alloc(Layout[Int](length=2))
-    var p = ts.unsafe_ptr()
-    p.unsafe_write(us // 1_000_000)
-    p.unsafe_offset(1).unsafe_write((us % 1_000_000) * 1000)
-    _ = external_call["nanosleep", c_int](p, Int(0))
-    dealloc(ts^)
+    sleep(Float64(us) / 1_000_000)

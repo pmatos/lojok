@@ -16,7 +16,6 @@ in replay's postponed checks.
 """
 
 from std.atomic import Atomic
-from std.ffi import external_call, c_int
 from std.os import getenv
 from std.sys import size_of
 
@@ -794,7 +793,6 @@ def _par_worker(ctx: Int, t: Int):
         if o.peak > DROP_NODES:
             tc[].s[].drop_scratch_above(base + DROP_NODES, base + o.peak)
             tc[].s[].shrink_scratch_table(2 * DROP_NODES)
-            _ = external_call["malloc_trim", c_int](c_int(0))
         var st = o.status
         outs.unsafe_offset(i)[] = o^
         if st == ERROR or (st == FAILED and not job[].keep_going):

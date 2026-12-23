@@ -28,7 +28,7 @@ docker run --rm -v "$work:/src:ro" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash
     test \$rc -eq 0  # 001_basicDef must be accepted
     set +e; build/lojok -j 4 smoke2.ndjson; rc=\$?; set -e
     echo cleanroom-exit2=\$rc
-    test \$rc -eq 0  # inductive types, recursors and libgmp must work
+    test \$rc -eq 0  # inductive types and recursors must work
   "
 '
 echo "clean-room build OK"
