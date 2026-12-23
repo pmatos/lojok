@@ -24,7 +24,7 @@ from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
 from lojok.expr import expr_eq, expr_eq_known, show
-from lojok.fast import FastChecker, TPtr, fast_check_decl
+from lojok.fast import FastChecker, TPtr, env_int, fast_check_decl
 from lojok.memo import Memo
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr
@@ -721,6 +721,10 @@ def _absorb(
     return False
 
 
+comptime RUN = 4096
+"""How many declarations a worker takes at a time (LOJOK_X_RUN). A
+declaration shares most work with its neighbours in the file, and only the
+worker that did the work has it in its caches."""
 comptime DROP_NODES = 1 << 22
 """A worker returns the pages of its scratch nodes above this many after a
 declaration that used more."""
@@ -730,7 +734,9 @@ struct _ParJob:
     var tcs: Int
     var outs: Int
     var tasks: Int
-    var ntasks: Int
+    var runs: Int
+    """Where each run of tasks starts, then the number of tasks."""
+    var nruns: Int
     var next: Atomic[Int64]
     var stop: Atomic[Int64]
     """The lowest index known to end the check. Only ever lowered, to such
@@ -741,11 +747,12 @@ struct _ParJob:
     var quot_ok_at: Int64
     var keep_going: Bool
 
-    def __init__(out self, tcs: Int, outs: Int, tasks: Int, ntasks: Int, n: Int, keep_going: Bool, frontier: Int):
+    def __init__(out self, tcs: Int, outs: Int, tasks: Int, runs: Int, nruns: Int, n: Int, keep_going: Bool, frontier: Int):
         self.tcs = tcs
         self.outs = outs
         self.tasks = tasks
-        self.ntasks = ntasks
+        self.runs = runs
+        self.nruns = nruns
         self.next = Atomic[Int64](0)
         self.stop = Atomic[Int64](Int64(n))
         self.frontier = Int64(frontier)
@@ -770,14 +777,21 @@ def _par_worker(ctx: Int, t: Int):
     var tc = Pointer[TypeChecker, MutUntrackedOrigin](unsafe_from_address=job[].tcs).unsafe_offset(t)
     var outs = Pointer[Outcome, MutUntrackedOrigin](unsafe_from_address=job[].outs)
     var tasks = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=job[].tasks)
+    var runs = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=job[].runs)
     var frontier = _addr(job[].frontier)
     var quot_ok_at = _addr(job[].quot_ok_at)
     var base = tc[].s[].count
+    var k = 0
+    var end = 0
     while True:
-        var k = Int(job[].next.fetch_add(1))
-        if k >= job[].ntasks:
-            return
+        if k == end:
+            var q = Int(job[].next.fetch_add(1))
+            if q >= job[].nruns:
+                return
+            k = runs[unsafe_offset=q]
+            end = runs[unsafe_offset=q + 1]
         var i = tasks[unsafe_offset=k]
+        k += 1
         while i >= Int(Atomic[Int64].load(frontier)) and i <= Int(job[].stop.load()):
             nap_us(20)
         if i > Int(job[].stop.load()):
@@ -797,6 +811,19 @@ def _par_worker(ctx: Int, t: Int):
         outs.unsafe_offset(i)[] = o^
         if st == ERROR or (st == FAILED and not job[].keep_going):
             _lower_stop(job, i)
+
+
+def _task_runs(ntasks: Int, workers: Int) -> List[Int]:
+    """Split the tasks into runs of neighbours: where each run starts, then
+    ntasks. The last runs get shorter, so that the workers finish together."""
+    var most = max(env_int("LOJOK_X_RUN", RUN), 1)
+    var runs = List[Int]()
+    var at = 0
+    while at < ntasks:
+        runs.append(at)
+        at += max(1, min(most, (ntasks - at) // (4 * workers)))
+    runs.append(ntasks)
+    return runs^
 
 
 def _publish(env: EPtr, penv: EPtr, mut mtc: TypeChecker, b: Int, next: Int, d: Decl):
@@ -995,6 +1022,7 @@ def _check_parallel[V: Bool](
     var outs = List[Outcome](length=n, fill=Outcome())
     var loaded = s[].count
     var w = max(min(threads, len(tasks)), 1)
+    var runs = _task_runs(len(tasks), w)
     var region = (s[].limit - loaded) // (w + 1)
     # the workers' stores share the names, so they are made first: the main
     # thread's copy then holds every name a worker can see, with the same id
@@ -1027,8 +1055,8 @@ def _check_parallel[V: Bool](
     mtc.fresh = tc.fresh
     mtc.verify_budget = tc.verify_budget
     var job = _ParJob(
-        Int(tcs.unsafe_ptr()), Int(outs.unsafe_ptr()), Int(tasks.unsafe_ptr()), len(tasks), n, keep_going,
-        mains[0] if len(mains) > 0 else n,
+        Int(tcs.unsafe_ptr()), Int(outs.unsafe_ptr()), Int(tasks.unsafe_ptr()), Int(runs.unsafe_ptr()), len(runs) - 1,
+        n, keep_going, mains[0] if len(mains) > 0 else n,
     )
     var jp = Pointer[_ParJob, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=job)))
     # Atomic[Int64] holds just its value, so its address reads as an Int64
@@ -1096,6 +1124,7 @@ def _check_parallel[V: Bool](
         i = next
     var r = _finish(res^, s, pep, mtc, block_status, quot_status, True, keep_going, failures)
     _ = tasks^
+    _ = runs^
     _ = tcs^
     _ = stores^
     _ = mtc^

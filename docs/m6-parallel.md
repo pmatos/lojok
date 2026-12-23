@@ -74,8 +74,94 @@ end, so the parallel checker terminates whenever the sequential one does.
   error, never with a wrong verdict. The largest seen so far needs 197 M,
   on con-leche under `--verify-shallow 1`.
 - The roadmap's "work stealing" is a shared counter over the declarations
-  in file order. Every worker takes the next one, so no partition is fixed
-  in advance.
+  in file order. Every worker takes the next run of them (see below), so no
+  partition is fixed in advance.
+
+### Runs of neighbours (2026-12-23)
+
+Since M7 the caches live for a session of declarations, not for one, so it
+matters which worker checks what. Workers took one declaration at a time,
+which gave each of them every eighth declaration and a cold cache for work
+that a neighbour had just done. A worker now takes a **run** of up to 4,096
+neighbouring declarations (`LOJOK_X_RUN`). A run is never longer than the
+remaining declarations divided by four times the worker count, so the last
+ones are short. Each worker still goes forward in file order, so a cached
+fact serves only later declarations, as before.
+
+Mathlib (Lean 4.38.0-rc1) on a cloud machine with 4 CPUs, build without a
+profile. A step is one evaluation, inference or reduction that no cache
+answered:
+
+| Run | Steps | Over `-j 1` | Values made |
+|---|---:|---:|---:|
+| `-j 1` | 206.3 M | | 71.8 M |
+| `-j 8`, 1 (before) | 289.9 M | +41% | 109.2 M |
+| `-j 8`, 64 | 258.3 M | +25% | 95.3 M |
+| `-j 8`, 256 | 247.9 M | +20% | 90.7 M |
+| `-j 8`, 1,024 | 239.2 M | +16% | 86.6 M |
+| `-j 8`, 4,096 | 234.1 M | +14% | 84.5 M |
+| `-j 8`, 16,384 | 232.1 M | +13% | 83.3 M |
+| `-j 1` with a worker's session and cache sizes | 228.3 M | +11% | 81.9 M |
+| `-j 1` with only a worker's session size | 226.4 M | +10% | 81.4 M |
+
+The last two rows are what runs can reach at best: the rest is that eight
+workers share the memory budget, so each has shorter sessions. The size of
+the caches hardly matters. The run with a worker's sizes took no more CPU
+time than `-j 1` with the large ones (170 and 177 s, one run each on a noisy
+machine). So sharing one set of caches between the workers, a much larger
+change that also needs a new soundness argument, was not tried.
+
+**Pages.** A table's page was read before it was written, which cost two
+faults, and the second one interrupts every CPU that runs a worker. A new
+session also gave its tables back and took fresh ones. On inputs of at least
+4 M expressions a worker now gets the pages of its large tables at once and
+clears them in place. System time on mathlib at `-j 8` fell from 37 to 22 s.
+`-j 1` does neither, because page faults cost no user instructions.
+
+**Timings.** Mathlib on a desktop with 6 fast and 2 slow cores, with the
+committed profile:
+
+| Build | Wall | User instructions | Peak memory |
+|---|---:|---:|---:|
+| `-j 8`, before | 18.9 s | 268.3 G | 13.7 GB |
+| `-j 8`, runs of 1,024 and pages | 16.6 to 17.7 s | 236.3 G | 13.7 GB |
+| the same, runs of 4,096 | 16.3 to 17.0 s | 232.8 G | 13.7 GB |
+| the same, sessions half as long | 17.0 to 18.2 s | 240.8 G | 11.2 GB |
+| the same, sessions twice as long | 18.0 to 18.8 s | 232.5 G | 18.4 GB |
+| `-j 1`, before | 58.3 s | 164.9 G | 11.5 GB |
+| `-j 1`, after | 58.1 s | 164.6 G | 11.5 GB |
+
+Longer sessions save instructions and still lose time, so memory traffic
+counts for more than repeated steps there. The runs of 4,096 became the
+default.
+
+**The other instructions.** `-j 8` takes 16% more steps than `-j 1` but 44%
+more instructions. Callgrind on init (13.9 G against 9.9 G, without the
+clearing of memory, where it counts every byte) shows why: the parallel
+loader costs 1.5 G more than the sequential one, hashing every loaded
+expression before the workers start costs 0.5 G, and every step called the
+function that polls for a failure elsewhere, 0.4 G and as much as 0.2 G more
+in its callers. A step now makes that call only when a poll is due, every
+4,096 steps and once at the start of each declaration.
+
+**With the faster engine of the seventh round** (docs/m7-instructions.md),
+same desktop, mathlib, medians of three runs:
+
+| Build | Wall | User instructions |
+|---|---:|---:|
+| `-j 8`, without runs, pages and polling | 18.6 s | 245.6 G |
+| `-j 8`, with them | 15.6 s | 210.7 G |
+| `-j 1`, either | 48.8 and 48.3 s | 109.2 and 109.1 G |
+
+The gap to `-j 1` grew to 93%, because the engine got faster only there. The
+workers' checker had become an instance of its own, `FastChecker[V, False]`,
+which the profile's training on one thread never reached, so LLVM compiled
+it as cold code. `scripts/pgo.sh train` now also checks its files with
+`-j 4`. Those runs count a quarter for that instance and a twentieth for the
+code that both share, so that `-j 1` does not pay for it. On m2, the start of
+mathlib, `-j 4` takes 8.77 G instead of 9.59 G (without clearing memory), and
+`-j 1` 0.1% less than before. Most of what is left over `-j 1` there, 2 G of
+3.6 G, is the parallel loader, which still reads lines the old way.
 
 ## Verification
 

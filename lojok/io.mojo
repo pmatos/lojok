@@ -79,6 +79,7 @@ comptime _MAP_ANON_NORESERVE = 0x02 | 0x20 | 0x4000
 comptime _MAP_FIXED_NOREPLACE = 0x100000
 comptime _MADV_DONTNEED = 4
 comptime _MADV_HUGEPAGE = 14
+comptime _MADV_POPULATE_WRITE = 23
 
 
 def reserve(bytes: Int) raises -> Int:
@@ -167,3 +168,9 @@ def drop_pages(addr: Int, bytes: Int):
     var stop = (addr + bytes) // page * page
     if stop > start:
         _ = syscall(Sys.MADVISE, start, stop - start, _MADV_DONTNEED)
+
+
+def populate(addr: Int, bytes: Int):
+    """Get writable pages for all of a reserved range at once. A kernel that
+    cannot do it (before Linux 5.14) gets them on first use, as usual."""
+    _ = syscall(Sys.MADVISE, addr, bytes, _MADV_POPULATE_WRITE)

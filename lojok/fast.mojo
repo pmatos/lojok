@@ -13,14 +13,14 @@ that made it.
 """
 
 from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
-from std.memory import bitcast, pack_bits
+from std.memory import bitcast, pack_bits, unsafe_memset_zero
 from std.os import getenv
 from std.sys import CompilationTarget, llvm_intrinsic, size_of
 from std.sys._assembly import inlined_assembly
 from std.time import perf_counter_ns
 
 from std.sys import exit
-from lojok.io import reserve, release, release_pages
+from lojok.io import reserve, release, release_pages, populate
 from lojok.syscall import Sys, syscall
 from lojok.env import Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_CTOR, D_INDUCT, D_REC, HINT_REGULAR, HINT_ABBREV
 from lojok.expr import has_loose_bvar, level_list_items, has_lparam, show
@@ -85,6 +85,7 @@ comptime CHECK: UInt64 = 1
 comptime MAX_VALUES = 1 << 27
 comptime DECL_VALUES = 1 << 25
 comptime DECL_STEPS = 1 << 26
+comptime NO_POLL = Int.MAX
 # steps a same-head argument comparison may take before both sides unfold
 # instead; heads that are not regular definitions give up sooner
 comptime PROBE_BUDGET = 16384
@@ -106,6 +107,8 @@ struct Past(TrivialRegisterPassable):
 
 comptime MAX_SPINE_ID = 1 << 28
 comptime MAX_ITEMS = 1 << 32
+# loaded nodes from which workers get all pages of their tables at once
+comptime OWN_PAGES_NODES = 1 << 22
 # argument words on the evaluation stack
 comptime MAX_STACK = 1 << 26
 # byte shuffles in FastChecker.packs
@@ -136,7 +139,7 @@ def _room(bytes: Int) -> Int:
     return bytes + (1 << 16)
 
 
-def _env_int(name: StringSlice, dflt: Int) -> Int:
+def env_int(name: StringSlice, dflt: Int) -> Int:
     var s = String(getenv(String(name)))
     if s.byte_length() == 0:
         return dflt
@@ -248,9 +251,12 @@ struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
 
     var p: Pointer[Self.T, MutUntrackedOrigin]
     var n: Int
+    var keep: Bool
+    """Whether zero() clears the memory in place (see keep_pages)."""
 
     def __init__(out self, n: Int):
         self.n = n
+        self.keep = False
         self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(n * size_of[Self.T]()))
 
     def __deinit__(deinit self):
@@ -267,11 +273,22 @@ struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
     def unsafe_set(self, i: Int, v: Self.T):
         self.p[unsafe_offset=i] = v
 
+    def keep_pages(mut self):
+        """For an array that is still all zero, of a checker that runs beside
+        others: get its pages now, and keep them. A page that is first read
+        and then written costs two faults, and the second one interrupts
+        every CPU that runs a thread of this process."""
+        self.keep = True
+        populate(Int(self.p), self.n * size_of[Self.T]())
+
     @no_inline
     def zero(mut self):
         """All records zero again. A large array gets fresh memory, whose
         pages the system zeroes when they are first touched."""
         var bytes = self.n * size_of[Self.T]()
+        if self.keep:
+            unsafe_memset_zero(self.p, self.n)
+            return
         if bytes > (1 << 16):
             release(Int(self.p), bytes)
             self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(bytes))
@@ -490,6 +507,7 @@ struct Tab[H: Int = BOTH](Movable):
         var n = (self.mask + 1) * 2
         var old = self.slots^
         self.slots = ZArr[Slot](n)
+        self.slots.keep = old.keep
         self.mask = n - 1
         self.shift -= 1
         self.room += n // 4
@@ -566,6 +584,7 @@ struct Tab1(Movable):
         var n = (self.mask + 1) * 2
         var old = self.slots^
         self.slots = ZArr[Slot1](n)
+        self.slots.keep = old.keep
         self.mask = n - 1
         self.shift -= 1
         self.room += n // 4
@@ -949,8 +968,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var step_cap: Int
     """tick fails once steps() passes this: DECL_STEPS, or probe_end."""
     var step_trip: Int
-    """step_cap, or 0 to have every tick call _over_budget (tc_slow)."""
-    var tc_slow: Bool
+    """The lower of step_cap and poll_at."""
+    var poll_at: Int
+    """The steps after which a tick next calls the TypeChecker's _slow_tick:
+    NO_POLL unless its slow_tick is set."""
     var probe_hit: Bool
     var n_probe_out: Int
     var x_budget: Int
@@ -1032,6 +1053,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var dummy: UInt32
     var accepts: Int
     var n_session_resets: Int
+    var own_pages: Bool
+    """Whether to call keep_pages: only for one of several workers, and for
+    an input large enough to fill the tables."""
     var prof_ns: Int
     var prof_fd: Int
     var prof_buf: List[UInt64]
@@ -1074,11 +1098,12 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var wk = 0
         while (1 << wk) < workers:
             wk += 1
-        self.x_session = _env_int("LOJOK_X_SESSION", max(20, 25 - wk))
+        self.x_session = env_int("LOJOK_X_SESSION", max(20, 25 - wk))
         # the big tables start at about the size a session of this input
         # reaches, so they are not rehashed while they grow
         var lg = 0
-        while (1 << lg) < tc[].s[].count:
+        self.loaded = min(tc[].s[].count, tc[].s[].num_reps)
+        while (1 << lg) < self.loaded:
             lg += 1
         var tl = max(12, min(self.x_session + 1, lg + 2))
         self.x_rules = String(getenv("LOJOK_X_RULES")) != "0"
@@ -1182,7 +1207,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.cltab = {}
         self.scope = ZArr[UInt32](SCOPE)
         self.depth = 0
-        self.loaded = min(tc[].s[].count, tc[].s[].num_reps)
         self.masks = tc[].s[].masks
         self.reps = tc[].s[].reps
         self.sup_lo = List[UInt64]()
@@ -1192,7 +1216,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.step_cap = DECL_STEPS
         self.step_trip = DECL_STEPS
         self.left = DECL_STEPS
-        self.tc_slow = False
+        self.poll_at = NO_POLL
         self.probe_hit = False
         self.n_probe_out = 0
         self.x_budget = PROBE_BUDGET
@@ -1225,6 +1249,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.dummy = NONE
         self.accepts = 0
         self.n_session_resets = 0
+        self.own_pages = workers > 1 and self.loaded >= OWN_PAGES_NODES
         var pe = String(getenv("LOJOK_FAST_PROF"))
         self.prof_fd = -1
         self.prof_buf = List[UInt64](length=16, fill=0)
@@ -1243,15 +1268,17 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.st = List[Int](length=16, fill=0)
         self.fallbacks = 0
         self.why = String()
-        self.x_spx = _env_int("LOJOK_X_SPX", 0)
+        self.x_spx = env_int("LOJOK_X_SPX", 0)
         # end a session before the value table reaches half load and doubles
-        self.val_cap = (1 << self.x_session) - (1 << self.x_session) // _env_int("LOJOK_X_VSLACK", 32)
+        self.val_cap = (1 << self.x_session) - (1 << self.x_session) // env_int("LOJOK_X_VSLACK", 32)
 
     # ------------------------------------------------------------------
     # per-declaration state
 
     def begin_session(mut self) raises Fault:
         """Drop every value and cache: a new session."""
+        if self.own_pages and self.n_session_resets == 0:
+            self.keep_pages()
         self.vals.clear()
         self.vtab.reset()
         self.sps.clear()
@@ -1274,7 +1301,12 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.u_n.append(0)
         self.u_ll.append(0)
         self.l_type.clear()
-        release_pages(Int(Pointer(to=self)) - Self.LOW, Self.LOW)
+        var caches = Int(Pointer(to=self)) - Self.LOW
+        if self.own_pages:
+            if self.n_session_resets > 0:
+                unsafe_memset_zero(Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=caches), Self.LOW)
+        else:
+            release_pages(caches, Self.LOW)
         self.fldtab.reset()
         self.flds.clear()
         self.pjtab.reset()
@@ -1308,6 +1340,16 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.b_node.clear()
         self.n_session_resets += 1
 
+    def keep_pages(mut self):
+        """ZArr.keep_pages for the caches and for the large tables that every
+        session fills."""
+        populate(Int(Pointer(to=self)) - Self.LOW, Self.LOW)
+        self.vtab.slots.keep_pages()
+        self.sp_slots.keep_pages()
+        self.ctab.slots.keep_pages()
+        self.ztab.slots.keep_pages()
+        self.etab.slots.keep_pages()
+
     def begin(mut self, d: Decl) raises Fault:
         """Start a declaration. Values and caches persist across the
         declarations of a session (see docs/m7-instructions.md); the session
@@ -1334,7 +1376,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.sb_base = 0
         self.depth = 0
         self.left = self.step_trip
-        self.tc_slow = self.tc[].slow_tick
+        self.poll_at = 0 if self.tc[].slow_tick else NO_POLL
         self._set_probe(False, 0)
         self.eager = False
         self.decl_start = len(self.vals)
@@ -1495,12 +1537,15 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     @no_inline
     def _over_budget(mut self) raises Fault:
-        if self.tc_slow:
+        var steps = self.steps()
+        if steps > self.poll_at:
             try:
-                self.tc[]._tick()
+                self.tc[]._slow_tick()
             except e:
                 raise self.wrap(e)
-        var steps = self.steps()
+            self.poll_at = steps + self.tc[].poll_n - 1
+            self.step_trip = min(self.step_cap, self.poll_at)
+            self.left = self.step_trip - steps
         if steps <= self.step_cap:
             return
         if steps > DECL_STEPS:
@@ -1518,7 +1563,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var steps = self.steps()
         self.probe_end = steps + left
         self.step_cap = min(DECL_STEPS, self.probe_end) if on else DECL_STEPS
-        self.step_trip = 0 if self.tc_slow else self.step_cap
+        self.step_trip = min(self.step_cap, self.poll_at)
         self.left = self.step_trip - steps
 
     def lparams_id(mut self, d: Decl) raises Fault -> UInt64:
@@ -5359,6 +5404,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_depth -= 1
         # the steps of the recomputation don't count
         self.left = self.step_trip - steps
+        if self.poll_at < NO_POLL:
+            self.poll_at = steps
         self._set_probe(ip, pl)
         self.probe_hit = ph
         self.depth = d0
