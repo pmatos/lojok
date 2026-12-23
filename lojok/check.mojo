@@ -737,7 +737,7 @@ def _absorb(
     return False
 
 
-comptime RUN = 1024
+comptime RUN = 4096
 """How many declarations a worker takes at a time (LOJOK_X_RUN). A
 declaration shares most work with its neighbours in the file, and only the
 worker that did the work has it in its caches."""

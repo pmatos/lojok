@@ -82,7 +82,7 @@ end, so the parallel checker terminates whenever the sequential one does.
 Since M7 the caches live for a session of declarations, not for one, so it
 matters which worker checks what. Workers took one declaration at a time,
 which gave each of them every eighth declaration and a cold cache for work
-that a neighbour had just done. A worker now takes a **run** of up to 1,024
+that a neighbour had just done. A worker now takes a **run** of up to 4,096
 neighbouring declarations (`LOJOK_X_RUN`). A run is never longer than the
 remaining declarations divided by four times the worker count, so the last
 ones are short. Each worker still goes forward in file order, so a cached
@@ -102,13 +102,14 @@ answered:
 | `-j 8`, 4,096 | 234.1 M | +14% | 84.5 M |
 | `-j 8`, 16,384 | 232.1 M | +13% | 83.3 M |
 | `-j 1` with a worker's session and cache sizes | 228.3 M | +11% | 81.9 M |
+| `-j 1` with only a worker's session size | 226.4 M | +10% | 81.4 M |
 
-The last row is what runs can reach at best: the rest is that eight workers
-share the memory budget, so each has smaller sessions and caches. That run
-took no more CPU time than `-j 1` with the large ones (170 and 177 s, one
-run each on a noisy machine). So sharing one set of caches between the
-workers, a much larger change that also needs a new soundness argument, was
-not tried.
+The last two rows are what runs can reach at best: the rest is that eight
+workers share the memory budget, so each has shorter sessions. The size of
+the caches hardly matters. The run with a worker's sizes took no more CPU
+time than `-j 1` with the large ones (170 and 177 s, one run each on a noisy
+machine). So sharing one set of caches between the workers, a much larger
+change that also needs a new soundness argument, was not tried.
 
 **Pages.** A table's page was read before it was written, which cost two
 faults, and the second one interrupts every CPU that runs a worker. A new
@@ -123,7 +124,7 @@ committed profile:
 | Build | Wall | User instructions | Peak memory |
 |---|---:|---:|---:|
 | `-j 8`, before | 18.9 s | 268.3 G | 13.7 GB |
-| `-j 8`, runs and pages | 16.6 to 17.7 s | 236.3 G | 13.7 GB |
+| `-j 8`, runs of 1,024 and pages | 16.6 to 17.7 s | 236.3 G | 13.7 GB |
 | the same, runs of 4,096 | 16.3 to 17.0 s | 232.8 G | 13.7 GB |
 | the same, sessions half as long | 17.0 to 18.2 s | 240.8 G | 11.2 GB |
 | the same, sessions twice as long | 18.0 to 18.8 s | 232.5 G | 18.4 GB |
@@ -131,7 +132,8 @@ committed profile:
 | `-j 1`, after | 58.1 s | 164.6 G | 11.5 GB |
 
 Longer sessions save instructions and still lose time, so memory traffic
-counts for more than repeated steps there.
+counts for more than repeated steps there. The runs of 4,096 became the
+default.
 
 **The other instructions.** `-j 8` takes 16% more steps than `-j 1` but 44%
 more instructions. Callgrind on init (13.9 G against 9.9 G, without the
