@@ -78,12 +78,37 @@ instructions, an increase of 0.04%.
   64- or 128-byte window. One SIMD compare gives a mask of digit bytes,
   digit runs are found with bit scans, and separators are checked with
   8-byte compares. Digit runs become integers with SWAR arithmetic.
-- In format 3.2, ids equal node indexes, and runs of these lines go
-  through one loop (`_node_lines`). It compares each id with the text of
-  the expected one, converts both operands with one SIMD step and writes
-  the node, its mask and its summary once. It stops at the first line it
-  does not know, which the other paths then read. `LOJOK_REORDER=0` turns
-  it off, and a load without it gives the same nodes.
+- In format 3.2, ids equal node indexes, and runs of app, `lam`,
+  `forallE` and `const` lines go through `_node_lines`. Each id is compared
+  with the text of the expected one instead of being read. It stops at the
+  first line it does not know, which the other paths then read.
+- On CPUs with AVX2 and BMI2, `_term_lines` reads runs of app, `lam` and
+  `forallE` lines. A mask of the bytes that are not digits says how long
+  each number is, and its bits, packed together, pick a `Layout` from a
+  table: the text around the numbers, the greatest value of each byte, the
+  order that the digits need for the conversion, and where the line goes
+  on. One subtraction with a saturating comparison checks all bytes at
+  once, and all errors of a line are ORed into one test. An app line also
+  checks that another one follows, so that a run has one branch per line.
+  Numbers have at most 9 digits here, without leading zeros. The idea of
+  such a table is from Diesis (Apache-2.0).
+- `_const_line` keeps the level lists it met by their exact text, closing
+  bracket included, and `_name_lines` reads runs of names.
+- While reading, the loader also finds the copies among the nodes
+  (`copies.mojo`). A place in that table has 24 bytes: the two parts of a
+  node, which are compared in full, and its entry of `Store.reps`. An entry
+  is a 64-bit word with the first copy's node in the high half, which costs
+  4 more bytes per node than the number alone but goes into the parts
+  without a shift.
+- A finished application has the bit `APP_INFO` in its info word, so that
+  one test tells whether a head is itself an application.
+- Every byte of a line must be checked by one of these steps. Two were
+  missed at first: the opening brace of a `lam` line, and a zero byte
+  before the closing bracket of a level list, which looked like the padding
+  of the stored text. To test a change here, put many bytes at each
+  position of each kind of line, in the middle of a file of over 100 lines
+  (the loops leave the last 1,456 bytes to the other paths), and compare
+  with a version that reads one line at a time.
 - The fast paths find the line end themselves: a record must be followed
   by a newline or the end of the file. Only lines that reach the strict
   parser are scanned for their newline first.

@@ -20,24 +20,28 @@ Errors raise. A message starting with "decline:" means the input is outside
 what lojok can faithfully read; any other message is a rejection.
 """
 
-from std.bit import count_trailing_zeros
-from std.os import getenv
+from std.bit import count_trailing_zeros, pop_count
 from std.memory import pack_bits, bitcast
 from std.sys import CompilationTarget, llvm_intrinsic
 
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR,
     D_REC, HINT_OPAQUE, HINT_ABBREV, HINT_REGULAR, SAFE, UNSAFE, PARTIAL,
-    QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND, DEP_NAME, DEP_MANY,
+    QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND,
 )
-from lojok.io import BytePtr, MappedFile, drop_pages, reserve, release
+from lojok.copies import CopyTable, add_copies, grow_copies, open_copies, ranks
+from lojok.io import BytePtr, MappedFile, drop_pages
+
+comptime Bytes32 = SIMD[DType.uint8, 32]
 
 comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
+from lojok.level import SPtr
 from lojok.store import (
+    mix, node_ptr,
     BIG_NUM,
     Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
-    put_loaded, put_app, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO,
+    put_loaded, put_app, put_binder, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO, _LBR_SHIFT,
 )
 
 comptime _NL = UInt8(10)
@@ -284,6 +288,48 @@ def _sep[s: StaticString](p: BytePtr, pos: Int) -> Bool:
 
 
 @always_inline
+def _is16[s: StaticString](p: BytePtr, pos: Int) -> Bool:
+    """_sep for up to 16 bytes."""
+    comptime assert s.byte_length() <= 16, "separator too long"
+    comptime P = _pat16[s]()
+    comptime M = _mask16[s.byte_length()]()
+    var x = p.unsafe_offset(pos).unsafe_load[width=16]() ^ P
+    comptime if CompilationTarget.has_avx2():
+        return llvm_intrinsic["llvm.x86.sse41.ptestz", Int32](bitcast[DType.int64, 2](x), bitcast[DType.int64, 2](M)) != 0
+    else:
+        return (x & M).reduce_or() == 0
+
+
+def _pat16[s: StaticString]() -> SIMD[DType.uint8, 16]:
+    var v = SIMD[DType.uint8, 16](0)
+    for i in range(s.byte_length()):
+        v[i] = s.as_bytes()[i]
+    return v
+
+
+def _mask16[n: Int]() -> SIMD[DType.uint8, 16]:
+    var v = SIMD[DType.uint8, 16](0)
+    for i in range(n):
+        v[i] = 0xFF
+    return v
+
+
+@always_inline
+def _same_under(p: BytePtr, pos: Int, text: Bytes32, mask: Bytes32) -> Bool:
+    """Whether the bytes at pos are those of text where mask is set."""
+    return _none_under(p.unsafe_offset(pos).unsafe_load[width=32]() ^ text, mask)
+
+
+@always_inline
+def _none_under(x: Bytes32, mask: Bytes32) -> Bool:
+    """Whether x is 0 where mask is set."""
+    comptime if CompilationTarget.has_avx2():
+        return llvm_intrinsic["llvm.x86.avx.ptestz.256", Int32](bitcast[DType.int64, 4](x), bitcast[DType.int64, 4](mask)) != 0
+    else:
+        return (x & mask).reduce_or() == 0
+
+
+@always_inline
 def _run_value(p: BytePtr, pos: Int, n: Int) -> UInt64:
     """Value of the n (1..15) ASCII digits at pos (no bounds check)."""
     var w = _load_u64(p, pos)
@@ -413,6 +459,295 @@ def _two_nums(p: BytePtr, tab: Pointer[UInt64, MutUntrackedOrigin], ea: Int, na:
     a = v & 0xFFFF_FFFF
     b = v >> 32
     return a >= tab[unsafe_offset=na] and b >= tab[unsafe_offset=nb]
+
+
+comptime _BINDER_BITS: UInt64 = 0b1_1111_1111_1000_0010_0111_1100
+"""_LAYOUT_BITS for the numbers of `body` and `name` after `"body":`."""
+
+
+struct BinderHead(Copyable, TrivialRegisterPassable):
+    """A lam or forallE line up to the number of `body`, for one binder info."""
+
+    var first: Bytes32
+    """The first 32 bytes."""
+    var last: Bytes32
+    """The last 32 bytes, some of them again."""
+    var size: Int
+    var unused: SIMD[DType.uint64, 4]
+
+    def __init__(out self):
+        self.first = 0
+        self.last = 0
+        self.size = 32
+        self.unused = 0
+
+
+def _heads() -> List[BinderHead]:
+    """The heads of lam lines, from the comma after the id on, and at 16 those
+    of forallE lines, by the low bits of byte 27. An entry for which there is
+    none accepts nothing."""
+    var t = List[BinderHead](length=32, fill=BinderHead())
+    for pi in range(2):
+        for info in ["default", "implicit", "instImplicit", "strictImplicit"]:
+            var text = String('{"forallE":{"binderInfo":"') if pi == 1 else String(',"lam":{"binderInfo":"')
+            text += String(info) + '","body":'
+            var b = text.as_bytes()
+            var h = BinderHead()
+            h.size = len(b)
+            for i in range(32):
+                h.first[i] = b[i]
+                h.last[i] = b[len(b) - 32 + i]
+            t[16 * pi + Int(b[27] & 15)] = h
+    return t^
+
+
+def _binder_layouts() -> List[Layout]:
+    """The layouts of the numbers of `body` and `name`, as in _layouts. The
+    tail is where the text after the comma of `,"type":` starts."""
+    var t = List[Layout](length=1 << Int(pop_count(_BINDER_BITS)), fill=Layout())
+    var between = ',"name":'.as_bytes()
+    for n in range(1, 10):
+        for m in range(1, 9):
+            var l = Layout()
+            for i in range(32):
+                l.span[i] = 0xFF
+            l.number(0, 0, n)
+            for i in range(len(between)):
+                l.low[n + i] = between[i]
+                l.span[n + i] = 0
+            var at = n + len(between)
+            l.number(1, at, m)
+            l.low[at + m] = 44
+            l.span[at + m] = 0
+            l.tail = at + m + 1
+            # what is no digit when `type` has k digits
+            for k in range(1, 10):
+                var nd = UInt64(0xFF) << UInt64(n) | UInt64(0xFF) << UInt64(at + m) | UInt64(0xFFFF_FFFF) << UInt64(at + m + 8 + k)
+                t[Int(ranks(nd, _BINDER_BITS))] = l
+    return t^
+
+
+def _type_layouts() -> List[Layout]:
+    """The layouts of `"type":` and its number, by the number's length."""
+    var t = List[Layout](length=65, fill=Layout())
+    var before = '"type":'.as_bytes()
+    for n in range(1, 10):
+        var l = Layout()
+        for i in range(32):
+            l.span[i] = 0xFF
+        for i in range(len(before)):
+            l.low[i] = before[i]
+            l.span[i] = 0
+        l.number(0, len(before), n)
+        l.tail = len(before) + n
+        t[n] = l
+    return t^
+
+
+@fieldwise_init
+struct LevelText(Copyable, TrivialRegisterPassable):
+    """A level list by its text in a const line, followed by zeros."""
+
+    var text: Bytes32
+    var list: UInt32
+    var has_param: Bool
+
+
+comptime _LAYOUTS = CompilationTarget.has_avx2() and CompilationTarget._has_feature["bmi2"]()
+"""Whether _term_lines can run."""
+
+comptime _LAYOUT_BITS: UInt64 = 0b1111_1110_0000_0011_1111_0000
+"""The places after `{"app":{"arg":` that tell the lengths of both numbers of
+an app line, up to 9 digits each, by which of them hold no digit."""
+
+
+struct Layout(Copyable, TrivialRegisterPassable):
+    """How to read the 32 bytes after `{"app":{"arg":` for one pair of lengths
+    of the two numbers there. Diesis (github.com/michaelreaton/Diesis,
+    Apache-2.0) reads lines by such a table; only the idea is from there."""
+
+    var low: Bytes32
+    """The least value of each byte: '0' or '1' for a digit, the text itself
+    between the numbers, 0 after them."""
+    var span: Bytes32
+    """How much larger each byte may be."""
+    var pick: Bytes32
+    """The shuffle, within each half, that moves the last 8 digits of the
+    second number to the end of the first 8 bytes, and those of the first to
+    the end of the next 8. The second number may lie in both halves."""
+    var add: SIMD[DType.int32, 4]
+    """4 times what the digits less `low` lack of the numbers."""
+    var tail: Int
+    """Where the second number ends, from the start of the line."""
+    var unused: Int
+
+    def __init__(out self):
+        self.low = 0
+        self.span = 0
+        self.pick = 0x80
+        self.add = 0
+        self.tail = 0
+        self.unused = 0
+
+    def number(mut self, which: Int, at: Int, n: Int):
+        """Let value `which`, 0 or 1, be the n digits at byte `at`."""
+        # A number of 9 digits has to start with 1: ids go that far, and the
+        # sum of its other digits fits the 8 places.
+        for i in range(n):
+            var first = i == 0
+            self.low[at + i] = UInt8(49 if first else 48)
+            self.span[at + i] = UInt8(9 if not first else (0 if n == 9 else 8))
+            if n == 1:
+                self.low[at] = 48
+                self.span[at] = 9
+            var to = 8 * which + 8 - n + i
+            if to >= 8 * which:
+                self.pick[to + (at + i) // 16 * 16] = UInt8((at + i) % 16)
+        var first = 4
+        for _ in range(n - 1):
+            first *= 10
+        if n == 1:
+            first = 0
+        self.add[which] = Int32(first)
+        self.add[which + 2] = Int32(first)
+
+
+def _layouts() -> List[Layout]:
+    """The layouts of app lines, by the _LAYOUT_BITS. An entry for which there
+    is none accepts nothing, as no byte of a line is 0."""
+    var t = List[Layout](length=1 << Int(pop_count(_LAYOUT_BITS)), fill=Layout())
+    var between = ',"fn":'.as_bytes()
+    for n in range(1, 10):
+        for m in range(1, 10):
+            var l = Layout()
+            for i in range(32):
+                l.span[i] = 0xFF
+            l.number(1, 0, n)
+            for i in range(len(between)):
+                l.low[n + i] = between[i]
+                l.span[n + i] = 0
+            var at = n + len(between)
+            l.number(0, at, m)
+            l.tail = 14 + at + m
+            # what is no digit when `ie` has k digits
+            for k in range(2, 10):
+                var nd = UInt64(0x3F) << UInt64(n) | UInt64(0x7F) << UInt64(at + m) | UInt64(0xFFFF_FFFF) << UInt64(at + m + 7 + k)
+                t[Int(ranks(nd, _LAYOUT_BITS))] = l
+    return t^
+
+
+@always_inline
+def _nondigits(v: Bytes32) -> UInt64:
+    """Bit i is set when byte i is no ASCII digit."""
+    var x = bitcast[DType.int8, 32](v + Bytes32(256 - 48 - 128))
+    return UInt64(pack_bits[.uint32](x.gt(SIMD[DType.int8, 32](-128 + 9))))
+
+
+@always_inline
+def _two_values(d: SIMD[DType.uint8, 16]) -> SIMD[DType.int32, 4]:
+    """4 times the value of the first 8 digits, then of the last 8, then both
+    again."""
+    var x2 = llvm_intrinsic["llvm.x86.ssse3.pmadd.ub.sw.128", SIMD[DType.int16, 8]](
+        d, bitcast[DType.int8, 16](SIMD[DType.uint16, 8](10 | 1 << 8)))
+    var x4 = llvm_intrinsic["llvm.x86.sse2.pmadd.wd", SIMD[DType.int32, 4]](
+        x2, bitcast[DType.int16, 8](SIMD[DType.uint32, 4](100 | 1 << 16)))
+    x4 *= SIMD[DType.int32, 4](40000, 4, 40000, 4)
+    return llvm_intrinsic["llvm.x86.ssse3.phadd.d.128", SIMD[DType.int32, 4]](x4, x4)
+
+
+@always_inline
+def _two_values2(d: Bytes32) -> SIMD[DType.int32, 8]:
+    """_two_values for each half of d."""
+    var x2 = llvm_intrinsic["llvm.x86.avx2.pmadd.ub.sw", SIMD[DType.int16, 16]](
+        d, bitcast[DType.int8, 32](SIMD[DType.uint16, 16](10 | 1 << 8)))
+    var x4 = llvm_intrinsic["llvm.x86.avx2.pmadd.wd", SIMD[DType.int32, 8]](
+        x2, bitcast[DType.int16, 16](SIMD[DType.uint32, 8](100 | 1 << 16)))
+    x4 *= SIMD[DType.int32, 8](40000, 4, 40000, 4, 40000, 4, 40000, 4)
+    return llvm_intrinsic["llvm.x86.avx2.phadd.d", SIMD[DType.int32, 8]](x4, x4)
+
+
+@always_inline
+def _none(x: Bytes32) -> Bool:
+    return _none_under(x, x)
+
+
+@always_inline
+def _place[T: TrivialRegisterPassable](p: Pointer[T, MutUntrackedOrigin], bytes: Int) -> Pointer[T, MutUntrackedOrigin]:
+    """The place in p that starts at this byte."""
+    return p.unsafe_bitcast[UInt8]().unsafe_offset(bytes).unsafe_bitcast[T]()
+
+
+@always_inline
+def _at[T: TrivialRegisterPassable](p: Pointer[T, MutUntrackedOrigin], bytes: Int) -> T:
+    """The element of p that starts at this byte."""
+    return _place(p, bytes)[]
+
+
+struct TermTables(TrivialRegisterPassable):
+    """Where _term_lines puts its nodes. The places in it are byte offsets: at
+    is 8 times a node's number, and a and b are 4 times theirs."""
+
+    var nodes: Pointer[UInt32, MutUntrackedOrigin]
+    var masks: Pointer[UInt64, MutUntrackedOrigin]
+    var reps: Pointer[UInt64, MutUntrackedOrigin]
+    var copies: CopyTable
+
+    @always_inline
+    def __init__(out self, s: SPtr):
+        self.nodes = node_ptr().unsafe_bitcast[UInt32]()
+        self.masks = s[].masks
+        self.reps = s[].reps.words
+        self.copies = CopyTable(s)
+
+    @always_inline
+    def put_app(self, at: Int, ab: SIMD[DType.int32, 4]):
+        """Make the application of ab[0] to ab[1]."""
+        var a = Int(UInt32(ab[0]))
+        var b = Int(UInt32(ab[1]))
+        var place = _place(self.nodes, 2 * at)
+        put_app(place, self.nodes.unsafe_offset(a), self.nodes.unsafe_offset(b), bitcast[DType.uint32, 4](ab) >> 2)
+        var ma = _at(self.masks, 2 * a)
+        var mb = _at(self.masks, 2 * b)
+        var m = ma | mb
+        _place(self.masks, at)[] = m
+        # at most 30 variables: this is the usual case
+        if m - 1 < (1 << 30) - 1:
+            _place(self.reps, at)[] = self.copies.first(
+                UInt64(at) << 29, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m)
+            )
+        else:
+            self.fill(at)
+
+    @no_inline
+    def last_app(self, at: Int, ab: SIMD[DType.int32, 4]):
+        self.put_app(at, ab)
+
+    @no_inline
+    def fill(self, at: Int):
+        self.copies.fill(self.reps, self.masks, self.nodes.unsafe_bitcast[UInt64](), at >> 3)
+
+    @always_inline
+    def put_binder(self, at: Int, is_pi: Bool, type: SIMD[DType.int32, 4], body: SIMD[DType.int32, 4]):
+        """Make the lambda or Pi with the type type[0] and the body body[0]."""
+        var a = Int(UInt32(type[0]))
+        var b = Int(UInt32(body[0]))
+        var place = _place(self.nodes, 2 * at)
+        put_binder(place, _at(self.nodes, 4 * a), _at(self.nodes, 4 * b), E_LAM + UInt32(Int(is_pi)), UInt32(a) >> 2, UInt32(b) >> 2)
+        var ma = _at(self.masks, 2 * a)
+        var mb = _at(self.masks, 2 * b)
+        # Bit 63 stands for all variables from 63 on: it stays, and as one of
+        # them may now be 62, it goes there as well.
+        var m = ma | UInt64(Int64(mb) >> 1)
+        _place(self.masks, at)[] = m
+        if m - 1 < (1 << 30) - 1:
+            _place(self.reps, at)[] = self.copies.first_binder(
+                UInt64(at) << 29, is_pi, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m << 1 | 1)
+            )
+        else:
+            # a mask with bit 63 is not exact, so the node may be closed
+            if (place[] >> _LBR_SHIFT) == 0:
+                _place(self.masks, at)[] = 0
+            self.fill(at)
 
 
 @always_inline
@@ -557,21 +892,34 @@ struct Parser[PAR: Bool](Movable):
     var big_mode: Bool
     """Set at the first id above max_id: from that line on every line takes
     the slow path, so the fast paths never meet such an id."""
-    var dsum: Pointer[UInt32, MutUntrackedOrigin]
-    """Per node, the declarations under it: 0 for none, j + 1 for just j,
-    DEP_MANY | (r + 1) for several, where declaration r is the one whose lines
-    made the node (see _dep_order in check.mojo)."""
-    var dstamp: List[UInt32]
-    var dlo: Int
-    var dhere: UInt32
-    var record_deps: Bool
     var id_of: UInt64
-    """The text of expression id id_of, for _node_lines: the first 8 bytes of
-    `},"ie":` and of `{"ie":` followed by its digits, the last 8 of either,
-    and the number of digits."""
-    var id_head: UInt64
-    var id_open: UInt64
-    var id_tail: UInt64
+    """The expression id in ie_text, or 0."""
+    var ie_text: SIMD[DType.uint8, 32]
+    """What ends an app line with that id: the text `},"ie":`, the id, `}`
+    and a newline. ie_mask covers all of it and lam_mask the part from
+    `"ie":` to the id. Adding ie_one gives the text of the next id, unless
+    that ends in 0. Then ie_ten is also added, and that is right unless it
+    ends in 00, when ie_hundred is added too, unless it ends in 000. The
+    start of another app line follows, which next_mask covers as well."""
+    var layouts: List[Layout]
+    var heads: List[BinderHead]
+    var binder_layouts: List[Layout]
+    var type_layouts: List[Layout]
+    var us_masks: List[UInt8]
+    """The 32 bytes at 32 - n are 255 up to byte n, and 0 from there."""
+    var us_lists: List[LevelText]
+    """Level lists met in const lines, at places by the hash of their text.
+    Without text it is the empty list."""
+    var ten: Int
+    """8 times the next id that ends in 0, for _term_lines."""
+    var ie_size: Int
+    """The length of ie_text without that start."""
+    var next_mask: SIMD[DType.uint8, 32]
+    var ie_mask: SIMD[DType.uint8, 32]
+    var lam_mask: SIMD[DType.uint8, 32]
+    var ie_one: SIMD[DType.uint8, 32]
+    var ie_ten: SIMD[DType.uint8, 32]
+    var ie_hundred: SIMD[DType.uint8, 32]
     var id_len: Int
     var digit_tab: List[UInt64]
     var lv_buf: List[UInt32]
@@ -642,15 +990,22 @@ struct Parser[PAR: Bool](Movable):
         self.big = Dict[String, UInt64]()
         self.big_keys = List[String]()
         self.big_mode = False
-        self.dsum = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
-        self.dstamp = List[UInt32]()
-        self.dlo = 0
-        self.dhere = 0
-        self.record_deps = String(getenv("LOJOK_REORDER")) != "0"
         self.id_of = 0
-        self.id_head = 0
-        self.id_open = 0
-        self.id_tail = 0
+        self.ie_text = 0
+        self.layouts = List[Layout]()
+        self.heads = List[BinderHead]()
+        self.binder_layouts = List[Layout]()
+        self.type_layouts = List[Layout]()
+        self.us_masks = List[UInt8]()
+        self.us_lists = List[LevelText]()
+        self.ten = 0
+        self.ie_size = 0
+        self.next_mask = 0
+        self.ie_mask = 0
+        self.lam_mask = 0
+        self.ie_one = 0
+        self.ie_ten = 0
+        self.ie_hundred = 0
         self.id_len = 0
         self.digit_tab = _digit_table()
         self.lv_buf = List[UInt32](capacity=16)
@@ -766,84 +1121,17 @@ struct Parser[PAR: Bool](Movable):
             raise Error("decline: expression ids and nodes differ")
         self.st[].count += 1
         self.st[].set_node(idx, kind, a, b, c)
-        self.st[].finish(idx)
-        if self.record_deps:
-            self._dep_node(idx, kind & 0xF, a, b, c)
+        try:
+            self.st[].finish(idx)
+        except why:
+            raise why.error()
         return idx
-
-    @always_inline
-    def _dep_mark(mut self, j: UInt32, here: UInt32):
-        if self.dstamp.unsafe_get(Int(j)) != here + 1:
-            self.dstamp.unsafe_set(Int(j), here + 1)
-            self.env.deps.append(j)
-
-    @always_inline
-    def _dep_kid(mut self, c: UInt32, mut acc: UInt32, here: UInt32):
-        var sm = self.dsum[unsafe_offset=Int(c)]
-        if sm == 0:
-            return
-        acc = sm if (acc == 0 or acc == sm) else DEP_MANY
-        if Int(c) < self.dlo:
-            self._dep_mark((sm & ~DEP_MANY) - 1, here)
-
-    @always_inline
-    def _dep_name(mut self, n: UInt32, mut acc: UInt32, here: UInt32):
-        var j = self.env.lookup(n)
-        if j == NONE:
-            acc = DEP_MANY
-            self.env.deps.append(n | DEP_NAME)
-            return
-        acc = j + 1 if (acc == 0 or acc == j + 1) else DEP_MANY
-        self._dep_mark(j, here)
-
-    @always_inline
-    def _dep_node(mut self, idx: Int, k: UInt32, a: UInt32, b: UInt32, c: UInt32):
-        """Summarise a new node for the dependency order (sequential only)."""
-        var here = self.dhere
-        var acc: UInt32 = 0
-        if k == E_APP or k == E_LAM or k == E_PI:
-            self._dep_kid(a, acc, here)
-            self._dep_kid(b, acc, here)
-        elif k == E_CONST:
-            self._dep_name(a, acc, here)
-        elif k == E_LET:
-            self._dep_kid(a, acc, here)
-            self._dep_kid(b, acc, here)
-            self._dep_kid(c, acc, here)
-        elif k == E_PROJ:
-            self._dep_kid(a, acc, here)
-            self._dep_name(b, acc, here)
-        elif k == E_COPY:
-            self._dep_kid(a, acc, here)
-        self.dsum[unsafe_offset=idx] = (DEP_MANY | (here + 1)) if (acc & DEP_MANY) != 0 else acc
-
-    def _dep_root(mut self, e: UInt32, here: UInt32):
-        if e == NONE or Int(e) >= self.dlo:
-            return
-        var sm = self.dsum[unsafe_offset=Int(e)]
-        if sm != 0:
-            self._dep_mark((sm & ~DEP_MANY) - 1, here)
 
     def _add_decl(mut self, var d: Decl) raises:
         comptime if Self.PAR:
             self.env.decls.append(d^)
         else:
-            if not self.record_deps:
-                _ = self.env.add(d^)
-                return
-            var here = UInt32(len(self.env.decls))
-            self.dstamp.append(0)
-            self._dep_root(d.type, here)
-            self._dep_root(d.value, here)
-            if d.kind == D_REC:
-                for r in range(Int(d.list_len)):
-                    var o = 3 * (Int(d.list_off) + r) + 2
-                    if o < len(self.env.rules):
-                        self._dep_root(self.env.rules[o], here)
             _ = self.env.add(d^)
-            self.env.dep_end.append(UInt32(len(self.env.deps)))
-            self.dlo = self.st[].count
-            self.dhere = UInt32(len(self.env.decls))
 
     # ------------------------------------------------------------------
     # record handlers, shared by the fast and slow paths
@@ -1149,55 +1437,50 @@ struct Parser[PAR: Bool](Movable):
         )
         return 1
 
-    @always_inline
-    def _set_next_id(mut self):
-        """Make id_tail and the rest the text of next_e, usually from that of
-        the id before it."""
-        var t = self.id_tail + (1 << 56)
-        if self.id_of + 1 == self.next_e and self.id_of >= 10 and t < (58 << 56):
-            self.id_tail = t
-            self.id_of += 1
-        else:
-            self._spell_id(self.next_e)
-
-    @always_inline
-    def _carry_id(mut self, v: UInt64, tail: UInt64) -> UInt64:
-        """The id_tail of v, given that of v - 1 with 1 added to its last
-        digit, a 9."""
-        var t = tail
-        var at = 56
-        var first = 64 - 8 * min(self.id_len, 9)
-        while ((t >> UInt64(at)) & 0xFF) == 58:
-            t -= 10 << UInt64(at)
-            at -= 8
-            if at <= first or at < 0:
-                self._spell_id(v)
-                return self.id_tail
-            t += 1 << UInt64(at)
-        return t
-
-    @inline(.never)
-    def _spell_id(mut self, v: UInt64):
-        """Spell out v, which is not 0, as the text of an `ie` value."""
+    @no_inline
+    def _spell_ie(mut self, v: UInt64):
+        """Spell out v, from 10 up, as the end of an app line."""
+        var t = SIMD[DType.uint8, 32](0)
         comptime PRE = _pat64['},"ie":']()
-        comptime OPEN = _pat64['{"ie":']()
-        var pow = UInt64(1)
+        for i in range(7):
+            t[i] = UInt8((PRE >> UInt64(8 * i)) & 0xFF)
         var n = 1
-        while v // pow >= 10:
+        var pow = UInt64(10)
+        while v >= pow:
             pow *= 10
             n += 1
-        self.id_len = n
-        self.id_of = v
-        self.id_head = PRE | (48 + v // pow) << 56
-        self.id_open = OPEN | (48 + v // pow) << 48
-        if n > 1:
-            self.id_open |= (48 + v // (pow // 10) % 10) << 56
-        var tail = PRE << 8
-        while pow != 0:
-            tail = (tail >> 8) | (48 + v // pow % 10) << 56
+        for i in range(n):
             pow //= 10
-        self.id_tail = tail
+            t[7 + i] = UInt8(48 + v // pow % 10)
+        t[7 + n] = 125
+        t[8 + n] = 10
+        var app = '{"app":{"arg":'.as_bytes()
+        for i in range(len(app)):
+            t[9 + n + i] = app[i]
+        self.ie_text = t
+        if n != self.id_len:
+            self.id_len = n
+            self.ie_size = n + 9
+            self.next_mask = 0
+            self.ie_mask = 0
+            self.lam_mask = 0
+            for i in range(n + 9):
+                self.ie_mask[i] = 0xFF
+            for i in range(n + 9 + len(app)):
+                self.next_mask[i] = 0xFF
+            for i in range(2, n + 7):
+                self.lam_mask[i] = 0xFF
+            self.ie_one = 0
+            self.ie_one[6 + n] = 1
+            self.ie_ten = 0
+            self.ie_ten[6 + n] = 246
+            self.ie_ten[5 + n] = 1
+            self.ie_hundred = 0
+            self.ie_hundred[5 + n] = 246
+            self.ie_hundred[4 + n] = 1
+        self.id_of = v
 
+    @no_inline
     def _node_lines(mut self, start: Int) raises -> Int:
         """Read the run of app, forallE and lam lines at `start` in format
         3.2, and return where it ends. Any line that is not exactly as
@@ -1208,149 +1491,457 @@ struct Parser[PAR: Bool](Movable):
         with the text of that id instead of being read."""
         var p = self.p
         var pos = start
-        var c = p[unsafe_offset=pos + 2] if pos + 256 <= self.size else 0
-        if (c != 97 and c != 102 and c != 105) or not self.record_deps or self.next_e < 10:
-            return pos
         ref st = self.st[]
-        var next = self.next_e
-        if UInt64(st.count) != next or next >= 1_000_000_000:
+        var next = Int(self.next_e)
+        if st.count != next or next < 10:
             return pos
-        if self.id_of != next:
-            self._set_next_id()
-        # a line here has at least 35 bytes, so ids stay below cap
-        var cap = min(UInt64(st.cap), 1_000_000_000)
-        var stop = min(self.size - 256, pos + 35 * (Int(cap) - Int(next) - 1))
-        var len = self.id_len
-        var head = self.id_head
-        var tail = self.id_tail
-        var nodes = st.nodes
-        var masks = st.masks
-        var tab = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=Int(self.digit_tab.unsafe_ptr()))
-        var dsum = self.dsum
-        var dlo = self.dlo
-        var own = DEP_MANY | (self.dhere + 1)
-        comptime APP = _pat64['{"app":{']()
-        comptime PI = _pat64['{"forall']()
-        while pos <= stop:
-            var a = UInt64(0)
-            var b = UInt64(0)
-            var w = _load_u64(p, pos)
-            var q: Int
-            if w == APP:
-                if not _sep[':{"arg":'](p, pos + 6):
-                    break
-                q = pos + 14
-                var nd = _nondigits32(p, q)
-                var n = Int(count_trailing_zeros(nd))
-                var r = q + n + 6
-                var m = Int(count_trailing_zeros(nd >> UInt64((n + 6) & 63)))
-                if not _sep[',"fn":'](p, q + n):
-                    break
-                if not _two_nums(p, tab, r + m, m, q + n, n, a, b) and not _long_nums(p, tab, r, m, q, n, a, b):
-                    break
-                q = r + m
-                if _load_u64(p, q) != head:
-                    break
-                q += 7 + len
-                if _load_u64(p, q - 8) != tail or not _sep['}\n'](p, q):
-                    break
-                q += 2
-                if a >= next or b >= next:
-                    break
-                put_app(nodes, masks, Int(next), a, b)
+        # a line here has at least 35 bytes, so ids stay below the limits
+        var stop = min(self.size - 256, pos + 35 * (min(st.cap, 1_000_000_000) - next - 1))
+        if pos > stop:
+            return pos
+        if self.id_of != UInt64(next):
+            if self.id_of + 1 == UInt64(next) and next % 10 != 0:
+                self.ie_text += self.ie_one
             else:
-                var kind: UInt32
-                q = pos + 26
-                if w == self.id_open:
-                    kind = E_LAM
-                    q = pos + 6 + len
-                    if (
-                        _load_u64(p, q - 8) != tail or not _sep[',"lam":{'](p, q)
-                        or not _sep['"binderI'](p, q + 8) or not _sep['rInfo":"'](p, q + 14)
-                    ):
-                        break
-                    q += 22
-                elif w == PI:
-                    kind = E_PI
-                    if (
-                        not _sep['E":{"bin'](p, pos + 8) or not _sep['derInfo"'](p, pos + 16)
-                        or not _sep['rInfo":"'](p, pos + 18)
-                    ):
-                        break
+                self._spell_ie(UInt64(next))
+        if st.cp_done < next:
+            add_copies(self.st, next)
+        if next + 110 >= (1 << st.cp_log2):
+            grow_copies(self.st, next)
+        if self.id_len > 9:
+            return pos
+        # 10 lines of a run have less than 1,200 bytes
+        var runs = stop - 1200
+        while pos <= stop:
+            var q = pos
+            comptime if _LAYOUTS:
+                if pos <= runs:
+                    if p[unsafe_offset=pos + 2] != 99:
+                        q = self._term_lines(pos, runs, next)
+            if q == pos:
+                var c = p[unsafe_offset=pos + 2]
+                if c == 99:
+                    q = self._const_line(pos, next, self.ie_text)
+                elif c == 97:
+                    q = self._app_line(pos, next, self.ie_text)
                 else:
+                    q = self._binder_line(pos, next, self.ie_text)
+                if q == 0:
                     break
-                var n = _binder_info_len(p, q)
-                if n == 0 or not _sep[',"body":'](p, q + n):
-                    break
-                q += n + 8
-                var nd = ~_digit_mask(p, q)
-                n = Int(count_trailing_zeros(nd))
-                var body = q
-                var ln = n
-                q += n
-                if n > 9 or not _sep[',"name":'](p, q):
-                    break
-                q += 8
-                nd = nd >> UInt64(n + 8)
-                n = Int(count_trailing_zeros(nd))
-                var name = UInt64(0)
-                if not _short_num(p, q, n, name) or name >= self.next_n:
-                    break
-                q += n
-                if not _sep[',"type":'](p, q):
-                    break
-                q += 8
-                n = Int(count_trailing_zeros(nd >> UInt64(n + 8)))
-                if not _two_nums(p, tab, q + n, n, body + ln, ln, a, b) and not _long_nums(p, tab, q, n, body, ln, a, b):
-                    break
-                q += n
-                if kind == E_LAM:
-                    if not _sep['}}\n'](p, q):
-                        break
-                    q += 3
-                else:
-                    if _load_u64(p, q) != head:
-                        break
-                    q += 7 + len
-                    if _load_u64(p, q - 8) != tail or not _sep['}\n'](p, q):
-                        break
-                    q += 2
-                if max(a, b) >= next:
-                    break
-                if kind == E_LAM:
-                    put_loaded[E_LAM](nodes, masks, Int(next), a, b)
-                else:
-                    put_loaded[E_PI](nodes, masks, Int(next), a, b)
+                CopyTable(self.st).fill(st.reps.words, st.masks, node_ptr().unsafe_bitcast[UInt64](), next)
+                next += 1
+                self._next_text(next)
             pos = q
-            # the summary for the dependency order: what older operands stand
-            # for is used here, and the node stands for this declaration
-            if Int(a) < dlo:
-                self._dep_old(a)
-            if Int(b) < dlo:
-                self._dep_old(b)
-            dsum[unsafe_offset=Int(next)] = own
-            next += 1
-            tail += 1 << 56
-            if tail >= (58 << 56):
-                tail = self._carry_id(next, tail)
-                len = self.id_len
-                head = self.id_head
-        var n = Int(next - self.next_e)
-        self.next_e = next
-        self.id_of = next
-        self.id_tail = tail
-        st.count = Int(next)
+            if next + 110 >= (1 << st.cp_log2):
+                break
+        var n = next - Int(self.next_e)
+        self.next_e = UInt64(next)
+        self.id_of = UInt64(next)
+        st.count = next
+        st.cp_done = next
         self.line_no += n
         self.lines += n
         self.fast_lines += n
         return pos
 
     @always_inline
-    def _dep_old(mut self, a: UInt64):
-        """Mark what the operand a, older than this declaration, stands for."""
-        var sm = self.dsum[unsafe_offset=Int(a)]
-        if sm != 0:
-            self._dep_mark((sm & ~DEP_MANY) - 1, self.dhere)
+    def _next_text(mut self, next: Int):
+        """Turn ie_text from that of the id before `next` into that of next."""
+        self.ie_text += self.ie_one
+        if next % 10 == 0:
+            self.ie_text = self._carry(next, self.ie_text)
+
+    @no_inline
+    def _carry(mut self, next: Int, text: Bytes32) -> Bytes32:
+        """The ie_text of `next`, a multiple of 10, from the text that counting
+        up its last digit gave."""
+        if next % 100 != 0:
+            return text + self.ie_ten
+        if next % 1000 != 0:
+            return text + self.ie_ten + self.ie_hundred
+        self._spell_ie(UInt64(next))
+        return self.ie_text
+
+    @no_inline
+    def _app_line(self, pos: Int, next: Int, text: Bytes32) -> Int:
+        """Read the app line at pos into node `next`, whose id is the one in
+        text. Returns where the line ends, or 0."""
+        var p = self.p
+        if not _is16['{"app":{"arg":'](p, pos):
+            return 0
+        var a = UInt64(0)
+        var b = UInt64(0)
+        var q = pos + 14
+        var nd = _nondigits32(p, q)
+        var n = Int(count_trailing_zeros(nd))
+        var m = Int(count_trailing_zeros(nd >> UInt64((n + 6) & 63)))
+        var r = q + n + 6
+        if not _sep[',"fn":'](p, q + n) or not _short_nums(p, r, m, q, n, a, b):
+            return 0
+        if not _same_under(p, r + m, text, self.ie_mask) or max(a, b) >= UInt64(next):
+            return 0
+        ref st = self.st[]
+        put_loaded[E_APP](node_ptr(), st.masks, next, a, b)
+        return r + m + self.id_len + 9
+
+    @no_inline
+    def _term_lines(mut self, start: Int, end: Int, mut node: Int) -> Int:
+        """Read app, lam and forallE lines from `start` on into the nodes from
+        `node` on, up to the first line that is not a usual one of these, or
+        to a multiple of 100, or to one of the 10 lines after `end`. Returns
+        where the last one ends, and leaves `node` at the next node.
+
+        A node's number is held 4 times as large in the vectors and 8 times as
+        large in `at`, to serve as an offset."""
+        var line = self.p.unsafe_offset(start)
+        var past = self.p.unsafe_offset(end)
+        var to = TermTables(self.st)
+        var layouts = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.layouts.unsafe_ptr()))
+        var heads = Pointer[BinderHead, MutUntrackedOrigin](unsafe_from_address=Int(self.heads.unsafe_ptr()))
+        var binders = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.binder_layouts.unsafe_ptr()))
+        var types = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.type_layouts.unsafe_ptr()))
+        var step = self.ie_size
+        var text = self.ie_text
+        var one = self.ie_one
+        var whole = self.next_mask
+        var at = 8 * node
+        # the greatest number that a line may name; the other two do not count
+        var most = SIMD[DType.int32, 4](Int32(4 * node - 4), Int32(4 * node - 4), Int32.MAX, Int32.MAX)
+        # The text of an id is made from that of the id before, up to the next
+        # that ends in 0.
+        self.ten = 8 * (node - node % 10 + 10)
+        var app = _is16['{"app":{"arg":'](line, 0)
+        var done = False
+        while not done:
+            while app:
+                var v = line.unsafe_offset(14).unsafe_load[width=32]()
+                ref l = layouts[unsafe_offset=Int(ranks(_nondigits(v), _LAYOUT_BITS))]
+                var y = v - l.low
+                var bad = llvm_intrinsic["llvm.usub.sat", Bytes32](y, l.span)
+                var picked = llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](y, l.pick)
+                var ab = _two_values(picked.slice[16]() | picked.slice[16, offset=16]()) + l.add
+                bad |= bitcast[DType.uint8, 16](ab.gt(most).select(SIMD[DType.int32, 4](-1), SIMD[DType.int32, 4](0))).join(SIMD[DType.uint8, 16](0))
+                line = line.unsafe_offset(l.tail)
+                var x = line.unsafe_load[width=32]() ^ text
+                line = line.unsafe_offset(step)
+                if _none(bad | (x & whole)):
+                    # another app line follows
+                    to.put_app(at, ab)
+                    at += 8
+                    text += one
+                    most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                    if at == self.ten:
+                        done = self._ten(at, line > past, text)
+                        if done:
+                            break
+                    continue
+                done = not _none(bad | (x & self.ie_mask))
+                if done:
+                    line = line.unsafe_offset(-l.tail - step)
+                    break
+                # the last app line of this run
+                to.last_app(at, ab)
+                at += 8
+                text += one
+                most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                if at == self.ten:
+                    done = self._ten(at, line > past, text)
+                break
+            app = False
+            while not done:
+                # from `"lam":{` or the start on, up to the number of `body`
+                var c = line[unsafe_offset=2]
+                if c == 97:
+                    app = _is16['{"app":{"arg":'](line, 0)
+                    done = not app
+                    break
+                var is_pi = c == 102
+                var head = line
+                var bad = Bytes32(0)
+                if not is_pi:
+                    # its id is where text has it, one byte on; text has
+                    # another byte in the place of the first
+                    bad = (line.unsafe_offset(-1).unsafe_load[width=32]() ^ text) & self.lam_mask
+                    bad[0] = line[] ^ 123
+                    head = line.unsafe_offset(self.id_len + 6)
+                ref h = heads[unsafe_offset=Int(head[unsafe_offset=27] & 15) + (16 if is_pi else 0)]
+                bad |= head.unsafe_load[width=32]() ^ h.first
+                var body = head.unsafe_offset(h.size)
+                bad |= body.unsafe_offset(-32).unsafe_load[width=32]() ^ h.last
+                # the numbers of `body` and `name`
+                var v = body.unsafe_load[width=32]()
+                ref l = binders[unsafe_offset=Int(ranks(_nondigits(v), _BINDER_BITS))]
+                var y = v - l.low
+                bad |= llvm_intrinsic["llvm.usub.sat", Bytes32](y, l.span)
+                var picked = llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](y, l.pick)
+                # the rest of `,"type":` and its number
+                var type = body.unsafe_offset(l.tail)
+                var w = type.unsafe_load[width=32]()
+                ref t = types[unsafe_offset=Int(count_trailing_zeros(_nondigits(w) >> 7))]
+                var z = w - t.low
+                bad |= llvm_intrinsic["llvm.usub.sat", Bytes32](z, t.span)
+                var both = picked.slice[16]() | picked.slice[16, offset=16]()
+                var values = _two_values2(both.join(llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](z, t.pick).slice[16]()))
+                values += l.add.join(t.add)
+                var name_most = SIMD[DType.int32, 4](Int32.MAX, Int32(4 * self.next_n - 4), Int32.MAX, Int32.MAX)
+                bad |= bitcast[DType.uint8, 32](
+                    values.gt(min(most, name_most).join(most)).select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0))
+                )
+                var tail = type.unsafe_offset(t.tail)
+                if is_pi:
+                    bad |= (tail.unsafe_load[width=32]() ^ text) & self.ie_mask
+                    tail = tail.unsafe_offset(step)
+                else:
+                    if not _sep['}}\n'](tail, 0):
+                        done = True
+                        break
+                    tail = tail.unsafe_offset(3)
+                done = not _none(bad)
+                if done:
+                    break
+                line = tail
+                to.put_binder(at, is_pi, values.slice[4, offset=4](), values.slice[4]())
+                at += 8
+                text += one
+                most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                if at == self.ten:
+                    done = self._ten(at, line > past, text)
+                    if done:
+                        break
+        node = at >> 3
+        self.ie_text = text
+        return Int(line) - Int(self.p)
+
+    @always_inline
+    def _ten(mut self, at: Int, past: Bool, mut text: Bytes32) -> Bool:
+        """Carry in the text of the id at / 8, a multiple of 10. Whether
+        _term_lines has to end there."""
+        if past or at % 800 == 0:
+            text = self._carry(at >> 3, text)
+            return True
+        text += self.ie_ten
+        self.ten = at + 80
+        return False
+
+    @no_inline
+    def _const_line(mut self, pos: Int, next: Int, text: Bytes32) raises -> Int:
+        """Read the const line at pos into node `next`, whose id is the one in
+        text. Returns where the line ends, or 0 if it is not of the usual form
+        or wrong."""
+        var p = self.p
+        if p[unsafe_offset=pos] != 123 or not _is16['"const":{"name":'](p, pos + 1):
+            return 0
+        var q = pos + 17
+        var n = Int(count_trailing_zeros(_nondigits32(p, q)))
+        var id = UInt64(0)
+        if not _short_num(p, q, n, id) or not _sep[',"us":['](p, q + n) or id >= UInt64(len(self.name_map)):
+            return 0
+        var name = self.name_map.unsafe_get(Int(id))
+        q += n + 7
+        # the levels: up to 31 bytes of text name a list that was met before
+        var us = p.unsafe_offset(q).unsafe_load[width=32]()
+        n = Int(count_trailing_zeros(pack_bits[.uint32](us.eq(Bytes32(93)))))
+        if n == 32 or name == NONE or not _same_under(p, q + n + 1, text, self.ie_mask):
+            return 0
+        # the bracket stays, so that a zero byte before it is not taken for none
+        us &= self.us_masks.unsafe_ptr().unsafe_offset(31 - n).unsafe_load[width=32]()
+        var w = bitcast[DType.uint64, 4](us)
+        var i = Int(mix(w[0] ^ (w[1] * 0x9E3779B97F4A7C15), 0) >> 32) & (len(self.us_lists) - 1)
+        var known = Pointer[LevelText, MutUntrackedOrigin](unsafe_from_address=Int(self.us_lists.unsafe_ptr())).unsafe_offset(i)
+        if not _none(known[].text ^ us):
+            var l = self._level_text(q, n)
+            if l == NONE:
+                return 0
+            known[] = LevelText(us, l, self.st[].level_list_has_param(l))
+        self.st[].put_const(next, name, known[].list, known[].has_param)
+        return q + n + 1 + self.ie_size
+
+    @no_inline
+    def _level_text(mut self, pos: Int, n: Int) -> UInt32:
+        """The level list that the n bytes at pos name, NONE for anything
+        wrong."""
+        var p = self.p
+        var q = pos
+        self.lv_buf.clear()
+        while q < pos + n:
+            var u = _uint(p, q, self.size, self.size)
+            if u.pos < 0 or u.value >= UInt64(len(self.level_map)):
+                return NONE
+            var l = self.level_map.unsafe_get(Int(u.value))
+            if l == NONE:
+                return NONE
+            self.lv_buf.append(l)
+            q = u.pos
+            if q < pos + n:
+                # another level has to follow a comma
+                if p[unsafe_offset=q] != 44 or q + 1 == pos + n:
+                    return NONE
+                q += 1
+        return self.st[].level_list(self.lv_buf)
+
+    @no_inline
+    def _name_lines(mut self, start: Int) raises -> Int:
+        """Read the run of name lines at `start` in format 3.2, and return
+        where it ends. Any line that is not of the usual form, or that is
+        wrong, ends the run."""
+        var p = self.p
+        var pos = start
+        var first = self.next_n
+        var tab = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=Int(self.digit_tab.unsafe_ptr()))
+        while pos + 256 <= self.size and _sep['{"in":'](p, pos):
+            var a = UInt64(0)
+            var b = UInt64(0)
+            var nd = _nondigits32(p, pos + 6)
+            var n = Int(count_trailing_zeros(nd))
+            var q = pos + 6 + n
+            if _is16[',"str":{"pre":'](p, q):
+                var m = Int(count_trailing_zeros(nd >> UInt64((n + 14) & 63)))
+                var r = q + 14 + m
+                if not _sep[',"str":"'](p, r):
+                    break
+                if not _two_nums(p, tab, q, n, r, m, a, b):
+                    # the parent 0 is common
+                    if m != 1 or p[unsafe_offset=r - 1] != 48 or not _short_num(p, pos + 6, n, a):
+                        break
+                    b = 0
+                if a != self.next_n or b >= UInt64(len(self.name_map)):
+                    break
+                r += 8
+                var e = r
+                var high = UInt32(0)
+                while e + 256 <= self.size:
+                    # up to a quote, a backslash or a control character
+                    var v = p.unsafe_offset(e).unsafe_load[width=32]()
+                    var ends = pack_bits[.uint32](v.eq(Bytes32(_QUOTE)) | v.eq(Bytes32(_BSLASH)) | v.lt(Bytes32(32)))
+                    var top = pack_bits[.uint32](v.ge(Bytes32(0x80)))
+                    if ends != 0:
+                        high |= top & (ends ^ (ends - 1))
+                        e += Int(count_trailing_zeros(ends))
+                        break
+                    high |= top
+                    e += 32
+                if not _sep['"}}\n'](p, e):
+                    break
+                if high != 0 and not utf8_valid(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p.unsafe_offset(r), length=e - r)):
+                    break
+                var parent = self.name_map.unsafe_get(Int(b))
+                if parent == NONE:
+                    break
+                self._add_name(self.st[].name_str(parent, p, r, e - r))
+                pos = e + 4
+            elif _is16[',"num":{"i":'](p, q):
+                var i = q + 12
+                nd = _nondigits32(p, i)
+                var k = Int(count_trailing_zeros(nd))
+                var m = Int(count_trailing_zeros(nd >> UInt64((k + 7) & 63)))
+                var r = i + k + 7 + m
+                var v = UInt64(0)
+                if k == 0 or k > 15 or _bad_lead(p, i, k):
+                    break
+                v = _run_value(p, i, k)
+                if not _sep[',"pre":'](p, i + k) or not _sep['}}\n'](p, r):
+                    break
+                if not _two_nums(p, tab, q, n, r, m, a, b):
+                    break
+                if a != self.next_n or b >= UInt64(len(self.name_map)):
+                    break
+                var parent = self.name_map.unsafe_get(Int(b))
+                if parent == NONE:
+                    break
+                self._add_name(self.st[].name_num(parent, v))
+                pos = r + 3
+            else:
+                break
+        var n = Int(self.next_n - first)
+        self.line_no += n
+        self.lines += n
+        self.fast_lines += n
+        return pos
+
+    @always_inline
+    def _add_name(mut self, name: UInt32):
+        """Bind the next name id. A free place in the table exists for it or
+        is made."""
+        var i = Int(self.next_n)
+        if i >= len(self.name_map):
+            self.name_map.resize(max(i + 1, len(self.name_map) * 2), NONE)
+        self.name_map.unsafe_set(i, name)
+        self.next_n += 1
+
+    @no_inline
+    def _binder_line(self, pos: Int, next: Int, text: SIMD[DType.uint8, 32]) -> Int:
+        """Read the lam or forallE line at pos into node `next`, whose id is
+        the one in text. Returns where the line ends, or 0."""
+        var p = self.p
+        var len = self.id_len
+        comptime PI = _pat64['{"forall']()
+        comptime LAM = _pat64['{"ie":']()
+        var kind: UInt32
+        var a = UInt64(0)
+        var b = UInt64(0)
+        var w = _load_u64(p, pos)
+        var q = pos + 26
+        if (w & 0xFFFF_FFFF_FFFF) == LAM:
+            kind = E_LAM
+            q = pos + 6 + len
+            # its id is where text has it, one byte on
+            if (
+                not _same_under(p, pos - 1, text, self.lam_mask) or not _sep[',"lam":{'](p, q)
+                or not _sep['"binderI'](p, q + 8) or not _sep['rInfo":"'](p, q + 14)
+            ):
+                return 0
+            q += 22
+        elif w == PI:
+            kind = E_PI
+            if (
+                not _sep['E":{"bin'](p, pos + 8) or not _sep['derInfo"'](p, pos + 16)
+                or not _sep['rInfo":"'](p, pos + 18)
+            ):
+                return 0
+        else:
+            return 0
+        var tab = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=Int(self.digit_tab.unsafe_ptr()))
+        var n = _binder_info_len(p, q)
+        if n == 0 or not _sep[',"body":'](p, q + n):
+            return 0
+        q += n + 8
+        var nd = ~_digit_mask(p, q)
+        n = Int(count_trailing_zeros(nd))
+        var body = q
+        var ln = n
+        q += n
+        if n > 9 or not _sep[',"name":'](p, q):
+            return 0
+        q += 8
+        nd = nd >> UInt64(n + 8)
+        n = Int(count_trailing_zeros(nd))
+        var name = UInt64(0)
+        if not _short_num(p, q, n, name) or name >= self.next_n:
+            return 0
+        q += n
+        if not _sep[',"type":'](p, q):
+            return 0
+        q += 8
+        n = Int(count_trailing_zeros(nd >> UInt64(n + 8)))
+        if not _two_nums(p, tab, q + n, n, body + ln, ln, a, b) and not _long_nums(p, tab, q, n, body, ln, a, b):
+            return 0
+        q += n
+        if kind == E_LAM:
+            if not _sep['}}\n'](p, q):
+                return 0
+            q += 3
+        else:
+            if not _same_under(p, q, text, self.ie_mask):
+                return 0
+            q += 9 + len
+        if max(a, b) >= UInt64(next):
+            return 0
+        ref st = self.st[]
+        if kind == E_LAM:
+            put_loaded[E_LAM](node_ptr(), st.masks, next, a, b)
+        else:
+            put_loaded[E_PI](node_ptr(), st.masks, next, a, b)
+        return q
 
     @always_inline
     def _not_eol(mut self, q: Int) -> Bool:
@@ -1751,8 +2342,8 @@ struct Parser[PAR: Bool](Movable):
     def _digits(self, tok: Int) raises -> String:
         """The canonical decimal digits of a number field _num accepted."""
         var p = self.p
-        var s = self.doc.start[tok]
-        var e = self.doc.end[tok]
+        var s = self.doc.start(tok)
+        var e = self.doc.end(tok)
         if p[unsafe_offset=s] == 45:
             s += 1
         var out = String()
@@ -1790,11 +2381,11 @@ struct Parser[PAR: Bool](Movable):
         without normalizing: `1.5e1` is 15, but `0.0` and `10e-1` are
         not natural numbers, and `-0` is 0."""
         var d = Pointer(to=self.doc)
-        if d[].kind[tok] != 4:
+        if d[].kind(tok) != 4:
             raise Error("invalid field: expected an integer")
         var p = self.p
-        var s = d[].start[tok]
-        var e = d[].end[tok]
+        var s = d[].start(tok)
+        var e = d[].end(tok)
         var neg = p[unsafe_offset=s] == 45
         if neg:
             s += 1
@@ -1878,7 +2469,7 @@ struct Parser[PAR: Bool](Movable):
     def _str_is(self, tok: Int, s: StaticString) -> Bool:
         if not self.doc.is_string(tok):
             return False
-        if not self.doc.escaped[tok]:
+        if not self.doc.escaped(tok):
             return self.doc.key_is(tok, s)
         var sp = self.doc.string_span(tok)
         var text = List[UInt8]()
@@ -1890,9 +2481,9 @@ struct Parser[PAR: Bool](Movable):
 
     def _id_array(mut self, tok: Int, is_level: Bool) raises -> List[UInt32]:
         """An array of name ids (or level ids), resolved."""
-        if self.doc.kind[tok] != 2:
+        if self.doc.kind(tok) != 2:
             raise Error("invalid field: expected an array")
-        var out = List[UInt32]()
+        var out = List[UInt32](capacity=8)
         var e = self.doc.array_first(tok)
         while e >= 0:
             var v = self._uid(e)
@@ -1902,7 +2493,7 @@ struct Parser[PAR: Bool](Movable):
 
     def _slow(mut self, s: Int, end: Int) raises:
         self.doc.parse(self.p, s, end)
-        if self.doc.kind[0] != T_OBJ:
+        if self.doc.kind(0) != T_OBJ:
             raise Error("Unknown export object")
         var nkeys = self.doc.num_fields(0)
         if nkeys == 2:
@@ -1941,7 +2532,7 @@ struct Parser[PAR: Bool](Movable):
 
     def _obj(self, tok: Int, keys: Int) raises -> Int:
         """The object `tok`, which has `keys` keys. Format 3.1 allows more."""
-        if self.doc.kind[tok] != T_OBJ:
+        if self.doc.kind(tok) != T_OBJ:
             raise Error("invalid record: expected an object")
         if self.v32 and self.doc.num_fields(tok) != keys:
             raise Error("invalid record: unknown or missing key")
@@ -1983,7 +2574,7 @@ struct Parser[PAR: Bool](Movable):
             v = self.doc.field(0, "imax")
         if v < 0:
             raise Error("Unknown export object")
-        if self.doc.kind[v] != 2 or self.doc.array_len(v) != 2:
+        if self.doc.kind(v) != 2 or self.doc.array_len(v) != 2:
             raise Error("invalid Level.max")
         var a = self.doc.array_first(v)
         var b = self.doc.array_next(v, a)
@@ -2019,7 +2610,7 @@ struct Parser[PAR: Bool](Movable):
             var o = self._obj(v, 2)
             var n = self._req_id(o, "name")
             var us = self._req(o, "us")
-            if self.doc.kind[us] != 2:
+            if self.doc.kind(us) != 2:
                 raise Error("Expr.const invalid")
             self.ids.clear()
             var e = self.doc.array_first(us)
@@ -2069,7 +2660,7 @@ struct Parser[PAR: Bool](Movable):
             var o = self._obj(v, 2)
             var inner = self._req_id(o, "expr")
             var data = self._req(o, "data")
-            if self.doc.kind[data] != T_OBJ:
+            if self.doc.kind(data) != T_OBJ:
                 raise Error("Expr.mdata invalid")
             self._on_mdata(id, inner)
             return
@@ -2117,7 +2708,7 @@ struct Parser[PAR: Bool](Movable):
         if s == e:
             raise Error("Expr.lit natVal invalid")
         # Accumulate base-10^9 chunks into 32-bit limbs, then pack to 64 bits.
-        var limbs32 = List[UInt32]()
+        var limbs32 = List[UInt32](capacity=8)
         var i = s
         var first = (e - s) % 9
         if first == 0:
@@ -2187,7 +2778,7 @@ struct Parser[PAR: Bool](Movable):
             d.hint = HINT_OPAQUE
         elif self._str_is(h, "abbrev"):
             d.hint = HINT_ABBREV
-        elif self.doc.kind[h] == T_OBJ:
+        elif self.doc.kind(h) == T_OBJ:
             var r = self.doc.field(h, "regular")
             if r < 0 or (self.v32 and self.doc.num_fields(h) != 1):
                 raise Error("defnInfo invalid")
@@ -2253,7 +2844,7 @@ struct Parser[PAR: Bool](Movable):
         var types = self._req(o, "types")
         var ctors = self._req(o, "ctors")
         var recs = self._req(o, "recs")
-        if self.doc.kind[types] != 2 or self.doc.kind[ctors] != 2 or self.doc.kind[recs] != 2:
+        if self.doc.kind(types) != 2 or self.doc.kind(ctors) != 2 or self.doc.kind(recs) != 2:
             raise Error("inductive invalid")
         var block = self.env.num_blocks
         self.env.num_blocks += 1
@@ -2307,7 +2898,7 @@ struct Parser[PAR: Bool](Movable):
             d.k = self._req_bool(r, "k")
             d.safety = UNSAFE if self._req_bool(r, "isUnsafe") else SAFE
             var rules = self._req(r, "rules")
-            if self.doc.kind[rules] != 2:
+            if self.doc.kind(rules) != 2:
                 raise Error("recursorInfo invalid")
             d.list_off = UInt32(len(self.env.rules) // 3)
             var n = 0
@@ -2340,11 +2931,19 @@ struct Parser[PAR: Bool](Movable):
             self.doc.ints_only = self.v32
             if not self.v32:
                 self.expr_map = List[UInt32](length=size // 40 + 1024, fill=NONE)
-            if self.record_deps:
-                self.dsum = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(self.st[].cap * 4))
             pos = find_line_end(p, 0, size)
             if pos >= size:
                 return
+            if self.v32:
+                self.layouts = _layouts()
+                self.heads = _heads()
+                self.binder_layouts = _binder_layouts()
+                self.type_layouts = _type_layouts()
+                self.us_masks = List[UInt8](length=32, fill=255)
+                self.us_masks.resize(64, 0)
+                self.us_lists = List[LevelText](length=1 << 12, fill=LevelText(Bytes32(0), 0, False))
+                # lines of mathlib have 63 bytes on average
+                open_copies(self.st, size // 56)
             pos += 1
             stop = size
         var dropped = pos
@@ -2356,11 +2955,15 @@ struct Parser[PAR: Bool](Movable):
                         pos = self._node_lines(pos)
                         if pos >= stop:
                             break
+                        var q = self._name_lines(pos)
+                        if q != pos:
+                            pos = q
+                            continue
                 line = pos
                 self.line_no += 1
                 self.lines += 1
                 var end: Int
-                if pos + 160 <= size and self._fast_win(pos) != 0:
+                if not self.v32 and pos + 160 <= size and self._fast_win(pos) != 0:
                     self.fast_lines += 1
                     end = self.line_end
                 elif self._fast(pos, size):
@@ -2398,9 +3001,6 @@ struct Parser[PAR: Bool](Movable):
                     self._slow(pos, end)
                     pos = end + 1
         comptime if not Self.PAR:
-            if self.record_deps:
-                release(Int(self.dsum), self.st[].cap * 4)
-            self.dstamp = List[UInt32]()
             self.expr_map = List[UInt32]()
             self.name_map = List[UInt32]()
             self.level_map = List[UInt32]()

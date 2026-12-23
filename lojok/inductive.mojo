@@ -21,7 +21,7 @@ from lojok.expr import (
     mk_app_n, get_app_fn, get_app_args, instantiate1, instantiate_rev,
     instantiate_rev_n, abstract, instantiate_lparams, expr_eq, let_nondep,
 )
-from lojok.fast import FastChecker
+from lojok.fast import fast_check_decl
 from lojok.kernel import TypeChecker, TMP_BLOCK, intern_name
 from lojok.level import SPtr, mk_param, is_not_zero, is_equivalent, is_geq, normalizes_to_zero
 from lojok.memo import Memo, MISS
@@ -62,8 +62,8 @@ struct IndDecl(Copyable, Movable):
     var flags: List[IndFlags]
 
     def __init__(out self):
-        self.names = List[UInt32]()
-        self.types = List[UInt32]()
+        self.names = List[UInt32](capacity=8)
+        self.types = List[UInt32](capacity=8)
         self.c_names = List[List[UInt32]]()
         self.c_types = List[List[UInt32]]()
         self.flags = List[IndFlags]()
@@ -85,7 +85,7 @@ def _visit_consts(s: SPtr, e: UInt32, names: List[UInt32], prefix: UInt32) raise
     NONE) a constant or projection whose name starts with `prefix`. NONE if
     there is none."""
     var seen = Set[UInt32]()
-    var stack = List[UInt32]()
+    var stack = List[UInt32](capacity=32)
     stack.append(e)
     while len(stack) > 0:
         var t = stack.pop()
@@ -116,7 +116,7 @@ def _visit_consts(s: SPtr, e: UInt32, names: List[UInt32], prefix: UInt32) raise
 
 def _has_binder(s: SPtr, e: UInt32) -> Bool:
     var seen = Set[UInt32]()
-    var stack = List[UInt32]()
+    var stack = List[UInt32](capacity=32)
     stack.append(e)
     while len(stack) > 0:
         var t = stack.pop()
@@ -136,7 +136,7 @@ def _has_binder(s: SPtr, e: UInt32) -> Bool:
 
 def has_let(s: SPtr, e: UInt32) -> Bool:
     var seen = Set[UInt32]()
-    var stack = List[UInt32]()
+    var stack = List[UInt32](capacity=32)
     stack.append(e)
     while len(stack) > 0:
         var t = stack.pop()
@@ -287,7 +287,7 @@ def _uniform_occs(
     if seen.get(key) != MISS:
         return
     seen.put(key, 1)
-    var args = List[UInt32]()
+    var args = List[UInt32](capacity=8)
     var f = get_app_args(s, e, args)
     var descend = True
     if kind(s, f) == E_CONST:
@@ -351,8 +351,8 @@ struct CtorWalk(Copyable, Movable):
     var rec_indices: List[List[UInt32]]
 
     def __init__(out self):
-        self.fields = List[UInt32]()
-        self.types = List[UInt32]()
+        self.fields = List[UInt32](capacity=8)
+        self.types = List[UInt32](capacity=8)
         self.result = NONE
         self.rec_fields = List[UInt32]()
         self.rec_args = List[List[UInt32]]()
@@ -391,21 +391,21 @@ struct AddInd(Movable):
     def __init__(out self, var d: IndDecl, lparams: List[UInt32], nparams: Int, nnested: Int):
         self.d = d^
         self.lparams = lparams.copy()
-        self.levels = List[UInt32]()
+        self.levels = List[UInt32](capacity=8)
         self.ll = 0
         self.nparams = nparams
         self.nnested = nnested
         self.nindices = List[Int]()
         self.result_level = 0
         self.is_not_zero = False
-        self.params = List[UInt32]()
-        self.ind_consts = List[UInt32]()
+        self.params = List[UInt32](capacity=8)
+        self.ind_consts = List[UInt32](capacity=8)
         self.elim_level = 0
         self.elim_param = NONE
         self.k_target = False
-        self.C = List[UInt32]()
+        self.C = List[UInt32](capacity=8)
         self.indices = List[List[UInt32]]()
-        self.major = List[UInt32]()
+        self.major = List[UInt32](capacity=8)
         self.minors = List[List[UInt32]]()
         self.walks = List[List[CtorWalk]]()
         self.prefix = List[UInt32]()
@@ -563,7 +563,7 @@ def declare_inductive_types(mut tc: TypeChecker, mut st: AddInd) raises:
 
 def _valid_ind_app_at(mut tc: TypeChecker, st: AddInd, t: UInt32, i: Int) raises -> Bool:
     var s = tc.s
-    var args = List[UInt32]()
+    var args = List[UInt32](capacity=8)
     var I = get_app_args(s, t, args)
     if not expr_eq(s, I, st.ind_consts[i]) or len(args) != st.nparams + st.nindices[i]:
         return False
@@ -619,10 +619,6 @@ def _check_positivity(mut tc: TypeChecker, st: AddInd, t0: UInt32, cnstr: UInt32
         raise _kerr(_arg_msg(tc, cnstr, arg_idx) + "contains a non valid occurrence of the datatypes being declared")
 
 
-comptime _FPtr = Pointer[FastChecker[False], MutUntrackedOrigin]
-comptime _FPtrV = Pointer[FastChecker[True], MutUntrackedOrigin]
-
-
 def _fast_ctor_type(mut tc: TypeChecker, st: AddInd, n: UInt32, t: UInt32) raises -> Bool:
     """Whether the fast engine accepts t, the type of constructor n, as a
     type, in place of tc.check(t). Only in a block without nested
@@ -648,10 +644,7 @@ def _fast_ctor_type(mut tc: TypeChecker, st: AddInd, n: UInt32, t: UInt32) raise
     var reason0 = tc.reason
     var ru0 = tc.read_unverified
     try:
-        if tc.verify:
-            _FPtrV(unsafe_from_address=tc.fast)[].check_decl(ax)
-        else:
-            _FPtr(unsafe_from_address=tc.fast)[].check_decl(ax)
+        fast_check_decl(tc, ax)
         return True
     except e:
         if String(e).startswith("cancel:"):
@@ -699,7 +692,7 @@ def check_constructors(mut tc: TypeChecker, mut st: AddInd) raises:
                 _ = tc.check(t)
             var i = 0
             var w = CtorWalk()
-            var xs = List[UInt32]()
+            var xs = List[UInt32](capacity=8)
             while kind(s, t) == E_PI:
                 var dom = instantiate_rev(s, s[].a(t), xs)
                 if i < st.nparams:
@@ -762,7 +755,7 @@ def _elim_only_at_universe_zero(mut tc: TypeChecker, st: AddInd) raises -> Bool:
         return False
     var ty = st.d.c_types[0][0]
     var i = 0
-    var to_check = List[UInt32]()
+    var to_check = List[UInt32](capacity=8)
     while kind(s, ty) == E_PI:
         var fvar = _local_for(tc, ty)
         if i >= st.nparams:
@@ -771,7 +764,7 @@ def _elim_only_at_universe_zero(mut tc: TypeChecker, st: AddInd) raises -> Bool:
                 to_check.append(fvar)
         ty = instantiate1(s, s[].b(ty), fvar)
         i += 1
-    var result_args = List[UInt32]()
+    var result_args = List[UInt32](capacity=8)
     _ = get_app_args(s, ty, result_args)
     for a in range(len(to_check)):
         var found = False
@@ -871,7 +864,7 @@ def _get_I_indices(mut tc: TypeChecker, st: AddInd, t: UInt32, mut indices: List
     var r = _valid_ind_app(tc, st, t)
     if r < 0:
         tc.unsupported("internal: expected an application of a type being declared")
-    var args = List[UInt32]()
+    var args = List[UInt32](capacity=8)
     _ = get_app_args(tc.s, t, args)
     for i in range(st.nparams, len(args)):
         indices.append(args[i])
@@ -893,7 +886,7 @@ def mk_rec_infos(mut tc: TypeChecker, mut st: AddInd) raises:
     for d_idx in range(st.ntypes()):
         var t = tc.whnf(st.d.types[d_idx])
         var i = 0
-        var indices = List[UInt32]()
+        var indices = List[UInt32](capacity=8)
         while kind(s, t) == E_PI:
             if i < st.nparams:
                 t = instantiate1(s, s[].b(t), st.params[i])
@@ -910,22 +903,22 @@ def mk_rec_infos(mut tc: TypeChecker, mut st: AddInd) raises:
         st.indices.append(indices^)
         st.major.append(major)
     for d_idx in range(st.ntypes()):
-        var minors = List[UInt32]()
+        var minors = List[UInt32](capacity=8)
         for j in range(len(st.d.c_names[d_idx])):
             ref w = st.walks[d_idx][j]
             for k in range(len(w.fields)):
                 if _is_rec_argument(tc, st, w.types[k]) >= 0:
                     w.rec_fields.append(w.fields[k])
-            var it_indices = List[UInt32]()
+            var it_indices = List[UInt32](capacity=8)
             var it_idx = _get_I_indices(tc, st, w.result, it_indices)
             var c_app = _apps(s, st.C[it_idx], it_indices)
             var intro_app = _apps(s, _apps(s, mk_const(s, st.d.c_names[d_idx][j], st.ll), st.params), w.fields)
             c_app = mk_app(s, c_app, intro_app)
-            var v = List[UInt32]()
+            var v = List[UInt32](capacity=8)
             for k in range(len(w.rec_fields)):
                 var u_k = w.rec_fields[k]
-                var xs = List[UInt32]()
-                var idx2 = List[UInt32]()
+                var xs = List[UInt32](capacity=8)
+                var idx2 = List[UInt32](capacity=8)
                 var it2 = _rec_arg_telescope(tc, st, u_k, xs, idx2)
                 var c2 = mk_app(s, _apps(s, st.C[it2], idx2), _apps(s, u_k, xs))
                 v.append(_local(tc, _pi(tc, xs, c2)))
@@ -940,7 +933,7 @@ def mk_rec_infos(mut tc: TypeChecker, mut st: AddInd) raises:
 def _rec_levels(tc: TypeChecker, st: AddInd) -> UInt32:
     if st.elim_param == NONE:
         return st.ll
-    var l = List[UInt32]()
+    var l = List[UInt32](capacity=8)
     l.append(st.elim_level)
     for i in range(len(st.levels)):
         l.append(st.levels[i])
@@ -948,7 +941,7 @@ def _rec_levels(tc: TypeChecker, st: AddInd) -> UInt32:
 
 
 def _rec_lparams(st: AddInd) -> List[UInt32]:
-    var l = List[UInt32]()
+    var l = List[UInt32](capacity=8)
     if st.elim_param != NONE:
         l.append(st.elim_param)
     for i in range(len(st.lparams)):
@@ -957,7 +950,7 @@ def _rec_lparams(st: AddInd) -> List[UInt32]:
 
 
 def _all_minors(st: AddInd) -> List[UInt32]:
-    var ms = List[UInt32]()
+    var ms = List[UInt32](capacity=8)
     for i in range(len(st.minors)):
         for j in range(len(st.minors[i])):
             ms.append(st.minors[i][j])
@@ -968,12 +961,12 @@ def _mk_rec_rules(mut tc: TypeChecker, st: AddInd, d_idx: Int, minors: List[UInt
     """The rules of recursor d_idx as (ctor, nfields, rhs) triples."""
     var s = tc.s
     var lvls = _rec_levels(tc, st)
-    var rules = List[UInt32]()
+    var rules = List[UInt32](capacity=8)
     if tc.v438 and not st.d.flags[0].large_elim:
         return rules^
     for j in range(len(st.d.c_names[d_idx])):
         ref w = st.walks[d_idx][j]
-        var v = List[UInt32]()
+        var v = List[UInt32](capacity=8)
         for k in range(len(w.rec_fields)):
             var rec_app = mk_const(s, mk_name_str(s, st.d.names[w.rec_types[k]], "rec"), lvls)
             rec_app = _apps(s, _apps(s, _apps(s, _apps(s, rec_app, st.params), st.C), minors), w.rec_indices[k])
@@ -1048,7 +1041,7 @@ def check_recursors(mut tc: TypeChecker, mut st: AddInd) raises:
         var rec_pre = _apps(s, _apps(s, _apps(s, mk_const(s, rec_name, _rec_levels(tc, st)), st.params), st.C), minors)
         for j in range(len(st.d.c_names[d_idx])):
             ref w = st.walks[d_idx][j]
-            var it_indices = List[UInt32]()
+            var it_indices = List[UInt32](capacity=8)
             _ = _get_I_indices(tc, st, w.result, it_indices)
             var intro_app = _apps(s, _apps(s, mk_const(s, st.d.c_names[d_idx][j], st.ll), st.params), w.fields)
             var lhs = mk_app(s, _apps(s, rec_pre, it_indices), intro_app)
@@ -1105,7 +1098,7 @@ struct Elim(Movable):
     var nparams: Int
 
     def __init__(out self, d: IndDecl, nparams: Int, lvls: UInt32):
-        self.params = List[UInt32]()
+        self.params = List[UInt32](capacity=8)
         self.nested_exprs = List[UInt32]()
         self.nested_names = List[UInt32]()
         self.lvls = lvls
@@ -1125,7 +1118,7 @@ def _count_params(s: SPtr, ty0: UInt32, nparams: Int) raises:
 def _get_params(mut tc: TypeChecker, ty0: UInt32, nparams: Int, mut params: List[UInt32]) raises -> UInt32:
     var s = tc.s
     var ty = ty0
-    var xs = List[UInt32]()
+    var xs = List[UInt32](capacity=8)
     for _ in range(nparams):
         if kind(s, ty) != E_PI:
             raise _kerr("invalid inductive datatype declaration, incorrect number of parameters")
@@ -1165,7 +1158,7 @@ def _is_nested_inductive_app(mut tc: TypeChecker, el: Elim, e: UInt32) raises ->
     var info = tc.decl(i)
     if info.kind != D_INDUCT:
         return NONE
-    var args = List[UInt32]()
+    var args = List[UInt32](capacity=8)
     _ = get_app_args(s, e, args)
     var nparams = Int(info.n0)
     if nparams > len(args):
@@ -1201,7 +1194,7 @@ def _replace_if_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: U
     if ii == NONE:
         return NONE
     var I_val = tc.decl(ii)
-    var args = List[UInt32]()
+    var args = List[UInt32](capacity=8)
     var f = get_app_args(s, e, args)
     var I_name = s[].a(f)
     var I_lvls = s[].b(f)
@@ -1233,8 +1226,8 @@ def _replace_if_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: U
         if J_name == I_name:
             var auxI = _apps(s, mk_const(s, auxJ_name, el.lvls), As)
             result = mk_app_n(s, auxI, args, I_nparams, len(args) - I_nparams)
-        var cn = List[UInt32]()
-        var ct = List[UInt32]()
+        var cn = List[UInt32](capacity=8)
+        var ct = List[UInt32](capacity=8)
         for c in range(Int(J_info.list_len)):
             var J_cnstr_name = tc.env[].ids[Int(J_info.list_off) + c]
             var J_cnstr_info = tc.get_const(J_cnstr_name)
@@ -1293,7 +1286,7 @@ def _may_nest(mut tc: TypeChecker, e: UInt32, names: List[UInt32], mut seen: Mem
             or (k != E_PROJ and _may_nest(tc, s[].b(e), names, seen))
             or (k == E_LET and _may_nest(tc, s[].c(e), names, seen))
         )
-    var args = List[UInt32]()
+    var args = List[UInt32](capacity=8)
     var f = get_app_args(s, e, args)
     var ind = False
     if kind(s, f) == E_CONST and s[].a(f) not in names:
@@ -1319,7 +1312,7 @@ def elim_nested(mut tc: TypeChecker, mut el: Elim) raises:
             if not nests:
                 _count_params(tc.s, el.new.c_types[qhead][j], el.nparams)
                 continue
-            var As = List[UInt32]()
+            var As = List[UInt32](capacity=8)
             var t = _get_params(tc, el.new.c_types[qhead][j], el.nparams, As)
             var memo = tc.s[].take_memo()
             var nt = _replace_all_nested(tc, el, As, t, memo)
@@ -1403,7 +1396,7 @@ def _restore_replace(
         if kind(s, hf) == E_CONST:
             var j = _nested_of_aux(el, s[].a(hf))
             if j >= 0:
-                var args = List[UInt32]()
+                var args = List[UInt32](capacity=8)
                 _ = get_app_args(s, e, args)
                 if len(args) < np:
                     raise _kerr("failed to restore nested inductive types, auxiliary type is not applied to all parameters")
@@ -1412,12 +1405,12 @@ def _restore_replace(
             else:
                 var jc = _nested_if_aux_ctor(rs, el, s[].a(hf))
                 if jc >= 0:
-                    var args = List[UInt32]()
+                    var args = List[UInt32](capacity=8)
                     _ = get_app_args(s, e, args)
                     if len(args) < np:
                         raise _kerr("failed to restore nested inductive types, auxiliary constructor is not applied to all parameters")
                     var new_nested = instantiate_rev(s, abstract(s, el.nested_exprs[jc], el.params, np), As)
-                    var I_args = List[UInt32]()
+                    var I_args = List[UInt32](capacity=8)
                     var I = get_app_args(s, new_nested, I_args)
                     if kind(s, I) != E_CONST:
                         raise _kerr("failed to restore nested inductive types, nested occurrence is not an inductive type application")
@@ -1446,7 +1439,7 @@ def _restore_replace(
 def _restore_nested(mut tc: TypeChecker, rs: Restore, el: Elim, e0: UInt32, use_rec_map: Bool) raises -> UInt32:
     var s = tc.s
     var e = e0
-    var As = List[UInt32]()
+    var As = List[UInt32](capacity=8)
     var is_pi = kind(s, e) == E_PI
     for _ in range(len(el.params)):
         var k = kind(s, e)
@@ -1472,7 +1465,7 @@ def _process_rec(mut tc: TypeChecker, rs: Restore, el: Elim, rec_name: UInt32, a
     var r = _push_ids(tc, all_names)
     d.all_off = r[0]
     d.all_len = r[1]
-    var rules = List[UInt32]()
+    var rules = List[UInt32](capacity=8)
     for j in range(Int(ri.list_len)):
         var rl = tc.rule(ri, j)
         var c = rl[0]
@@ -1529,7 +1522,7 @@ def add_inductive(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparam
         for j in range(len(d.c_names[i])):
             if _visit_consts(s, d.c_types[i][j], List[UInt32](), tc.n_nested) != NONE:
                 raise _kerr("invalid declaration '" + s[].name_to_string(d.c_names[i][j]) + "', it uses the reserved prefix '_nested'")
-    var lvls = List[UInt32]()
+    var lvls = List[UInt32](capacity=8)
     for i in range(len(lparams)):
         lvls.append(mk_param(s, lparams[i]))
     var ll = s[].level_list(lvls)
@@ -1560,7 +1553,7 @@ def add_inductive(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparam
             rs.rec_new.append(name_append_after(s, mk_name_str(s, main_name, "rec"), next_idx))
             next_idx += 1
     _drop_tmp(tc)
-    var new_recs = List[UInt32]()
+    var new_recs = List[UInt32](capacity=8)
     if tc.v438:
         for i in range(ntypes):
             _add_restored_type(tc, rs, d, i, out)
