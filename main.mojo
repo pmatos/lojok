@@ -3,7 +3,7 @@ from std.sys import argv, exit
 from lojok.dump import dump_decls
 from lojok.check import CheckResult, check_env
 from lojok.exit_codes import ACCEPT, REJECT, DECLINE, ERROR
-from lojok.io import MappedFile, max_rss_bytes, monotonic_ns
+from lojok.io import MappedFile, max_rss_bytes, monotonic_ns, restart
 from lojok.env import Env
 from lojok.loader import Parser
 from lojok.prelude import print_digests
@@ -141,6 +141,7 @@ def main():
     try:
         store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES)
     except e:
+        restart()
         print("error:", e)
         exit(ERROR)
     var sp = Pointer[Store, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=store)))
@@ -157,8 +158,9 @@ def main():
             fallback = String(e)
         end_search(Int(sr))
         _ = search^
+        store.leave_nodes()
         try:
-            store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES)
+            store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES, nodes_ready=True)
         except e:
             print("error:", e)
             exit(ERROR)

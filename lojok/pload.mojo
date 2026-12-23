@@ -70,7 +70,7 @@ def _finish(ctx: Int, t: Int):
     """The second thread."""
     var c = Pointer[_Ctx, MutUntrackedOrigin](unsafe_from_address=ctx)
     var st = c[].st
-    var reps = st[].reps
+    var reps = st[].reps.words
     try:
         var e0 = 0
         for i in range(c[].chunks):
@@ -82,12 +82,19 @@ def _finish(ctx: Int, t: Int):
             var t0 = monotonic_ns()
             st[].finish_range(e0, e1)
             for e in range(e0, e1):
-                reps[unsafe_offset=e] = UInt32(e)
+                reps[unsafe_offset=e] = UInt64(e) << 32
             c[].search[].give(e1)
             c[].finish_ns += monotonic_ns() - t0
             e0 = e1
     except:
         Atomic[Int64].store(c[].abort, 1)
+
+
+def _finish_node(st: StorePtr, e: Int) raises:
+    try:
+        st[].finish(e)
+    except why:
+        raise why.error()
 
 
 def _last_expr(p: BytePtr, size: Int) -> Int:
@@ -212,7 +219,7 @@ struct _Commit:
             var e = Int(c.c_fix_sort[k])
             var x = st[].node(UInt32(e))
             st[].set_node(e, x.info, _map(self.lm, x.a), x.b, x.c)
-            st[].finish(e)
+            _finish_node(st, e)
         for k in range(len(c.c_fix_const)):
             var e = Int(c.c_fix_const[k])
             var x = st[].node(UInt32(e))
@@ -222,7 +229,7 @@ struct _Commit:
             for j in range(len_):
                 self.lv.append(_map(self.lm, c.c_lists[o + j]))
             st[].set_node(e, x.info, _map(self.nm, x.a), st[].level_list(self.lv), x.c)
-            st[].finish(e)
+            _finish_node(st, e)
         for k in range(len(c.c_fix_proj)):
             var e = Int(c.c_fix_proj[k])
             var x = st[].node(UInt32(e))
@@ -235,7 +242,7 @@ struct _Commit:
             for j in range(Int(c.c_nat_len[Int(x.a)])):
                 self.limbs.append(c.c_nat_limbs[o + j])
             st[].set_node(e, x.info, st[].nat_pool_add(self.limbs), x.b, x.c)
-            st[].finish(e)
+            _finish_node(st, e)
         for k in range(len(c.c_fix_str)):
             var e = Int(c.c_fix_str[k])
             var x = st[].node(UInt32(e))
@@ -245,7 +252,7 @@ struct _Commit:
                 length=Int(c.c_str_len[Int(x.a)]),
             )
             st[].set_node(e, x.info, st[].str_pool_add(sp), x.b, x.c)
-            st[].finish(e)
+            _finish_node(st, e)
 
     def _decls(mut self, c: Parser[True], mut env: Env) raises:
         for k in range(len(c.env.decls)):
@@ -323,7 +330,7 @@ def load_parallel(
         0,
     )
     stats.phase_ns = List[Int](length=6, fill=0)
-    reserve_reps(st, st[].cap)
+    reserve_reps(st)
     search[].start(_last_expr(p, size) + 1)
     var t0 = monotonic_ns()
     var pool = Pool(n, threads, Int(Pointer(to=ctx)), _parse_chunk)

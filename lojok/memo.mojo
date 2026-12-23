@@ -7,31 +7,46 @@ generation, and reset() empties a table in constant time."""
 comptime MISS: UInt32 = 0xFFFF_FFFF
 
 
+struct Slot(TrivialRegisterPassable):
+    var key: UInt64
+    var val: UInt32
+    var gen: UInt32
+
+    @always_inline
+    def __init__(out self, key: UInt64, val: UInt32, gen: UInt32):
+        self.key = key
+        self.val = val
+        self.gen = gen
+
+
 struct Memo(Movable):
     """Maps 64-bit keys to 32-bit values other than MISS. Nothing is
     allocated until the first insertion."""
 
-    var keys: List[UInt64]
-    var vals: List[UInt32]
-    var gens: List[UInt32]
+    var slots: List[Slot]
     var gen: UInt32
-    var count: Int
+    var room: Int
+    """Insertions left before the table grows."""
     var mask: UInt64
 
     def __init__(out self):
-        self.keys = List[UInt64]()
-        self.vals = List[UInt32]()
-        self.gens = List[UInt32]()
+        self.slots = List[Slot]()
         self.gen = 1
-        self.count = 0
+        self.room = 0
         self.mask = 0
 
+    @always_inline
     def reset(mut self):
-        self.count = 0
+        if self.room != len(self.slots) // 2:
+            self._reset()
+
+    @no_inline
+    def _reset(mut self):
+        self.room = len(self.slots) // 2
         self.gen += 1
         if self.gen == 0:
-            for i in range(len(self.gens)):
-                self.gens[i] = 0
+            for i in range(len(self.slots)):
+                self.slots[i].gen = 0
             self.gen = 1
 
     @always_inline
@@ -41,47 +56,43 @@ struct Memo(Movable):
 
     @always_inline
     def get(self, key: UInt64) -> UInt32:
-        if self.count == 0:
+        if self.mask == 0:
             return MISS
         var i = self._slot(key)
         while True:
-            if self.gens.unsafe_get(i) != self.gen:
+            var x = self.slots.unsafe_get(i)
+            if x.gen != self.gen:
                 return MISS
-            if self.keys.unsafe_get(i) == key:
-                return self.vals.unsafe_get(i)
+            if x.key == key:
+                return x.val
             i = Int(UInt64(i + 1) & self.mask)
 
     def put(mut self, key: UInt64, v: UInt32):
-        if (self.count + 1) * 2 > len(self.keys):
+        if self.room == 0:
             self._grow()
         var i = self._slot(key)
         while True:
-            if self.gens.unsafe_get(i) != self.gen:
-                self.gens.unsafe_set(i, self.gen)
-                self.keys.unsafe_set(i, key)
-                self.vals.unsafe_set(i, v)
-                self.count += 1
+            var x = self.slots.unsafe_get(i)
+            if x.gen != self.gen:
+                self.slots.unsafe_set(i, Slot(key, v, self.gen))
+                self.room -= 1
                 return
-            if self.keys.unsafe_get(i) == key:
-                self.vals.unsafe_set(i, v)
+            if x.key == key:
+                self.slots.unsafe_set(i, Slot(key, v, self.gen))
                 return
             i = Int(UInt64(i + 1) & self.mask)
 
     def _grow(mut self):
-        var cap = max(16, len(self.keys) * 2)
-        var old_keys = self.keys^
-        var old_vals = self.vals^
-        var old_gens = self.gens^
-        self.keys = List[UInt64](length=cap, fill=0)
-        self.vals = List[UInt32](length=cap, fill=0)
-        self.gens = List[UInt32](length=cap, fill=0)
+        var cap = max(16, len(self.slots) * 2)
+        var old = self.slots^
+        self.slots = List[Slot](length=cap, fill=Slot(0, 0, 0))
         self.mask = UInt64(cap - 1)
-        for j in range(len(old_keys)):
-            if old_gens.unsafe_get(j) == self.gen:
-                var k = old_keys.unsafe_get(j)
-                var i = self._slot(k)
-                while self.gens.unsafe_get(i) == self.gen:
+        self.room = cap // 2
+        for j in range(len(old)):
+            var x = old.unsafe_get(j)
+            if x.gen == self.gen:
+                var i = self._slot(x.key)
+                while self.slots.unsafe_get(i).gen == self.gen:
                     i = Int(UInt64(i + 1) & self.mask)
-                self.gens.unsafe_set(i, self.gen)
-                self.keys.unsafe_set(i, k)
-                self.vals.unsafe_set(i, old_vals.unsafe_get(j))
+                self.slots.unsafe_set(i, x)
+                self.room -= 1

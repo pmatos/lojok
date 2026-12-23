@@ -26,7 +26,7 @@ from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
 from lojok.expr import expr_eq, expr_eq_known, show
-from lojok.fast import FastChecker, TPtr, env_int
+from lojok.fast import FastChecker, TPtr, env_int, fast_check_decl
 from lojok.memo import Memo
 from lojok.io import monotonic_ns, thread_cpu_ns
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
@@ -47,8 +47,6 @@ comptime ERROR = 5
 comptime NOT_RUN = 6
 comptime CANCELLED = 7
 
-comptime FPtr = Pointer[FastChecker[False], MutUntrackedOrigin]
-comptime FPtrV = Pointer[FastChecker[True], MutUntrackedOrigin]
 comptime FAST_ACCEPTED = 1
 comptime FAST_FELL_BACK = 2
 
@@ -122,7 +120,7 @@ def _check_decl(mut tc: TypeChecker, d: Decl) raises:
 
 
 def _ids(env: EPtr, off: UInt32, n: UInt32) -> List[UInt32]:
-    var out = List[UInt32]()
+    var out = List[UInt32](capacity=8)
     for i in range(Int(n)):
         out.append(env[].ids[Int(off) + i])
     return out^
@@ -325,8 +323,8 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
             if tc.v438:
                 raise Error("kernel: Invalid inductive type " + s[].name_to_string(t.name))
             tc.unsupported("types of a block disagree on parameters")
-        var cn = List[UInt32]()
-        var ct = List[UInt32]()
+        var cn = List[UInt32](capacity=8)
+        var ct = List[UInt32](capacity=8)
         for c in range(Int(t.list_len)):
             var name = env[].ids[Int(t.list_off) + c]
             var j = env[].lookup(name)
@@ -438,10 +436,7 @@ def _check_rec_type(mut tc: TypeChecker, j: Int) raises:
     tc.begin(UInt32(j), lps)
     var accepted = False
     try:
-        if tc.verify:
-            FPtrV(unsafe_from_address=tc.fast)[].check_decl(ax)
-        else:
-            FPtr(unsafe_from_address=tc.fast)[].check_decl(ax)
+        fast_check_decl(tc, ax)
         accepted = True
     except err:
         if String(err).startswith("cancel:"):
@@ -515,10 +510,7 @@ def _check_decl_fast(mut tc: TypeChecker, d: Decl, i: Int) raises -> Int:
     var accepted = False
     var why = String()
     try:
-        if tc.verify:
-            FPtrV(unsafe_from_address=tc.fast)[].check_decl(d)
-        else:
-            FPtr(unsafe_from_address=tc.fast)[].check_decl(d)
+        fast_check_decl(tc, d)
         accepted = True
     except e:
         why = String(e)
@@ -983,9 +975,10 @@ def _check_seq[V: Bool](
     """The sequential loop of check_env, with the fast engine's cache
     verification compiled in only when V."""
     var n = len(env[].decls)
-    var fc = FastChecker[V](TPtr(unsafe_from_address=Int(Pointer(to=tc))))
+    var fc = FastChecker[V, True].place(TPtr(unsafe_from_address=Int(Pointer(to=tc))))
+    tc.fast_one = True
     if tc.engine != 0:
-        tc.fast = Int(Pointer(to=fc))
+        tc.fast = Int(fc)
     tc.persist = True
     var i = 0
     while i < n:
@@ -1007,12 +1000,10 @@ def _check_seq[V: Bool](
         var o = _check_item(tc, i, next, d, False)
         _record(tc, d, o.status, block_status, quot_status)
         if _absorb(res, o, s, d, i, next, keep_going, failures):
-            _ = fc.accepts
             return res^
         i = next
     if tc.fast_log:
-        fc.report()
-    _ = fc.accepts
+        fc[].report()
     return _finish(res^, s, env, tc, block_status, quot_status, only_given, keep_going, failures)
 
 
@@ -1118,12 +1109,10 @@ def _check_parallel[V: Bool](
         t.engine = tc.engine
         t.fast_log = tc.fast_log
         tcs.append(t^)
-    var fcs = List[FastChecker[V]](capacity=w)
     for k in range(w):
-        fcs.append(FastChecker[V](TPtr(unsafe_from_address=Int(tcs.unsafe_ptr()) + k * size_of[TypeChecker]()), w))
-    for k in range(w):
+        var fc = FastChecker[V, False].place(TPtr(unsafe_from_address=Int(tcs.unsafe_ptr()) + k * size_of[TypeChecker]()), w)
         if tc.engine != 0:
-            tcs[k].fast = Int(fcs.unsafe_ptr()) + k * size_of[FastChecker[V]]()
+            tcs[k].fast = Int(fc)
     var pstore = Store(fork_of=s[], base=loaded, size=region, copy_names=True)
     var penv = env[].copy()
     var psp = SPtr(unsafe_from_address=Int(Pointer(to=pstore)))
@@ -1220,7 +1209,6 @@ def _check_parallel[V: Bool](
     _ = clocks^
     _ = tasks^
     _ = runs^
-    _ = fcs^
     _ = tcs^
     _ = stores^
     _ = mtc^

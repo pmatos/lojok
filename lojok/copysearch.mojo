@@ -11,11 +11,13 @@ from std.sys import CompilationTarget
 from std.sys._assembly import inlined_assembly
 from std.sys.intrinsics import prefetch
 
-from lojok.copies import U32s, U64s, _BINDER, _PROJ, ranks
+from lojok.copies import U64s, _BINDER, _PROJ, ranks
 from lojok.io import release, reserve
 from lojok.level import SPtr
-from lojok.store import E_APP, E_BVAR, E_LAM, E_PI, E_PROJ
+from lojok.store import E_APP, E_BVAR, E_LAM, E_PI, E_PROJ, Reps, node_ptr
 from lojok.threads import Pool, nap_us
+
+comptime U32s = Pointer[UInt32, MutUntrackedOrigin]
 
 comptime MAX_COPIES = (1 << 31) - 1
 
@@ -55,28 +57,22 @@ def _is_unique(m: UInt64) -> Bool:
 
 
 @always_inline
-def _first(reps: U32s, i: Int) -> UInt64:
-    """The first node of node i plus one, in the high half."""
-    return UInt64(reps[unsafe_offset=i] + 1) << 32
-
-
-@always_inline
-def _parts(words: U64s, masks: U64s, reps: U32s, i: Int, m: UInt64, w0: UInt64) -> _Key:
+def _parts(words: U64s, masks: U64s, reps: U64s, i: Int, m: UInt64, w0: UInt64) -> _Key:
     """The parts of node i of a kind that is looked up. Its mask is m, its
     first word w0, and its operands are done."""
     var a = Int(w0 >> 32)
     var kd = UInt32(w0) & 0xF
     var w1 = words[unsafe_offset=2 * i + 1]
-    var pa = _first(reps, a) | ranks(masks[unsafe_offset=a], m)
+    var pa = reps[unsafe_offset=a] | ranks(masks[unsafe_offset=a], m)
     if kd == E_PROJ:
         return _Key(pa | _PROJ, w1)
     var b = Int(UInt32(w1))
     if kd == E_APP:
-        return _Key(pa, _first(reps, b) | ranks(masks[unsafe_offset=b], m))
+        return _Key(pa, reps[unsafe_offset=b] | ranks(masks[unsafe_offset=b], m))
     # the node's own variable is the body's first
     return _Key(
         pa | _BINDER | (w0 << 63),
-        _first(reps, b) | ranks(masks[unsafe_offset=b], (m << 1) | 1),
+        reps[unsafe_offset=b] | ranks(masks[unsafe_offset=b], (m << 1) | 1),
     )
 
 
@@ -89,9 +85,9 @@ struct _Copies(Movable):
     var tab: U32s
     """An open-addressed table of the first nodes, five words for each: both
     parts of the node, which say all about it but its numbering, and its
-    number plus one. A part is an operand's first node plus one, and the
-    variables that the operand reads, counted among the ones that the node
-    reads."""
+    number. A part is an operand's first node and the variables that the
+    operand reads, counted among the ones that the node reads. A free place
+    has node 0, which is not looked up."""
     var used: Int
     var bvar: UInt32
 
@@ -113,10 +109,10 @@ struct _Copies(Movable):
         self.tab = U32s(unsafe_from_address=reserve(_ENTRY * self.size))
         for i in range(n):
             var o = _Entry(old, i)
-            if o.a() == 0:
+            if o.node() == 0:
                 continue
             var j = _place(o.a(), o.b(), UInt64(self.size))
-            while _Entry(self.tab, j).a() != 0:
+            while _Entry(self.tab, j).node() != 0:
                 j += 1
                 if j == self.size:
                     j = 0
@@ -131,12 +127,12 @@ struct _Copies(Movable):
         while self.used + (e1 - e0) >= self.size - (self.size >> 3):
             self._grow()
         var tab = self.tab
-        var reps = s[].reps
+        var reps = s[].reps.words
         var size = self.size
         var used = self.used
         var bvar = self.bvar
         var masks = s[].masks
-        var words = s[].nodes.unsafe_bitcast[UInt64]()
+        var words = node_ptr().unsafe_bitcast[UInt64]()
         for i in range(e0, e1):
             # first what the operands have, then the place in the table
             comptime NEAR = 32
@@ -163,23 +159,23 @@ struct _Copies(Movable):
                 ):
                     var q = _parts(words, masks, reps, g, m, w0)
                     prefetch(tab.unsafe_offset(5 * _place(q.a, q.b, UInt64(size))))
-            var first = UInt32(i + 1)
+            var first = UInt32(i)
             var m = masks[unsafe_offset=i]
             var w0 = words[unsafe_offset=2 * i]
-            if _is_unique(m):
+            if _is_unique(m) or i == 0:
                 pass
             elif (_LOOKED_UP >> (UInt32(w0) & 0xF)) & 1 != 0:
                 var q = _parts(words, masks, reps, i, m, w0)
                 var j = _place(q.a, q.b, UInt64(size))
                 while True:
                     var o = _Entry(tab, j)
-                    var oa = o.a()
-                    if oa == q.a and o.b() == q.b:
-                        first = o.node()
-                        break
-                    if oa == 0:
+                    var known = o.node()
+                    if known == 0:
                         o.set(q.a, q.b, first)
                         used += 1
+                        break
+                    if o.a() == q.a and o.b() == q.b:
+                        first = known
                         break
                     j += 1
                     if j == size:
@@ -188,7 +184,7 @@ struct _Copies(Movable):
                 if bvar == 0:
                     bvar = first
                 first = bvar
-            reps[unsafe_offset=i] = first - 1
+            reps[unsafe_offset=i] = UInt64(first) << 32
         self.used = used
         self.bvar = bvar
 
@@ -207,7 +203,6 @@ struct _Entry(TrivialRegisterPassable):
 
     @always_inline
     def a(self) -> UInt64:
-        """0 in a free place."""
         return self._word(0).unsafe_load[alignment=4]()
 
     @always_inline
@@ -225,12 +220,10 @@ struct _Entry(TrivialRegisterPassable):
         self.tab[unsafe_offset=5 * self.j + 4] = node
 
 
-def reserve_reps(s: SPtr, n: Int) raises:
-    """Make room in s.reps for n nodes."""
-    if s[].num_reps > 0:
-        release(Int(s[].reps), s[].num_reps * 4)
-    s[].num_reps = max(n, 1)
-    s[].reps = U32s(unsafe_from_address=reserve(s[].num_reps * 4))
+def reserve_reps(s: SPtr) raises:
+    """Make room in s.reps for every node that fits the store."""
+    s[].reps_cap = max(s[].cap, 1)
+    s[].reps = Reps(U64s(unsafe_from_address=reserve(s[].reps_cap * 8)))
 
 
 comptime _MORE = 0
