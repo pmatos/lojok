@@ -8,8 +8,8 @@ checker for the full range of rules it implements.
 
 ## Build and run
 
-On Linux x86-64, install [uv](https://docs.astral.sh/uv/), a C toolchain,
-and the GMP development library (`libgmp-dev` on Ubuntu).
+On Linux x86-64, install [uv](https://docs.astral.sh/uv/) and a C toolchain,
+which Mojo uses to link.
 `scripts/build.sh` installs the locked Mojo and MAX nightly toolchain with uv.
 Run it from the lojok checkout and keep the binary's path for the steps below.
 

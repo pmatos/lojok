@@ -229,9 +229,13 @@ scratch nodes.
 At `-j 8`, a first version used 8.8 GiB on mathlib. Each worker kept the
 hash-cons table it had grown for its largest declaration, and the main
 thread's copy of the names held a table sized for the whole file. Now a
-worker replaces a table larger than 8 M slots after such a declaration and
-calls `malloc_trim`, and the names copy gets a table of fitting size. Peak
+worker replaces a table larger than 8 M slots after such a declaration,
+and the names copy gets a table of fitting size. Peak
 RSS at `-j 8` varies between runs: 6.87 and 7.56 GiB on mathlib.
+
+That version also called glibc's `malloc_trim`. It had no effect and is gone:
+Mojo allocates with its runtime's own TCMalloc, which had returned 1.7 GB to
+the system as soon as a test freed it. `malloc_trim` then found 20 KB.
 
 ## Cache verification with threads
 

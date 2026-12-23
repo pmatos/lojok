@@ -54,6 +54,7 @@ The byte loop alone would cost a tenth of the leaders' whole `init` budget
 ## Bignum (D3)
 
 - libgmp works through `external_call` (`__gmpz_*`) with `-Xlinker -lgmp`, both locally and in the arena's nix shell, which provides `gmp`.
+- (Since 2026-12-22 lojok has its own arithmetic and does not link GMP.)
 - D3 stays open until M3 can compare GMP with our own limbs on real Nat-heavy declarations.
 - Either way, small values need a fast path that avoids allocation.
 

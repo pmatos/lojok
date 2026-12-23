@@ -24,9 +24,5 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
-      - name: Install GMP development files
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgmp-dev
       - name: Check the repository and fixtures
         run: uvx pre-commit@4.6.2 run --all-files --show-diff-on-failure

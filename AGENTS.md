@@ -65,6 +65,7 @@ These are not negotiable. A false accept is the worst possible outcome.
 - Every cache needs a verify mode that recomputes each hit without the cache and counts mismatches. Mismatches must be zero over all of `tests/` and the large corpora. On the corpora use `--verify-fresh 1` (recomputation against empty caches) together with `--verify-shallow 1`, and on `tests/` also `--verify-caches` (recomputation without caches). Where a fresh run cannot finish (reachability, a few mathlib declarations), add `--verify-budget 10000` and report the abandoned count. With `-j N` the verify modes run on N checker threads; `LOJOK_SHARD=K/N` can still split a run across processes. Each mode misses a kind of bug that another finds; see [docs/m4-parity.md](docs/m4-parity.md) and [docs/m5-scale.md](docs/m5-scale.md).
 - Every soundness change runs the full reject suite. A false accept only shows up on input that must be rejected.
 - Treat the input as untrusted. Bounds-check every id, count and offset.
+- A wrong digit in `lojok/nat.mojo`, `lojok/bignum.mojo` or `lojok/transform.mojo` can prove anything. Run `scripts/test_nat.py` after every change there, and with several `--seed`s after a change to an algorithm.
 - Do not add native reduction for anything the official kernel does not accelerate. The official kernel accelerates only Nat, String and ByteArray literals.
 - Never trust a constant by its name alone. lojok uses literals and native operations only when the file's own definitions justify them, and so deliberately rejects some files that `leanchecker` accepts. See "Trusted names" in [docs/m3-inductive.md](docs/m3-inductive.md).
 
@@ -111,6 +112,7 @@ LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whos
 scripts/pgo.sh build [OUT]          # profile-guided build with pgo/lojok.profdata (arena-build.sh does this)
 scripts/pgo-train.sh                # retrain pgo/lojok.profdata with nixpkgs' LLVM 23 (D7), in Docker
 build/lojok --prelude-digests FILE  # digests of the file's native operations
+scripts/test_nat.py                 # big-number arithmetic vs Python's integers
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
 scripts/gen_prelude_tests.py        # rewrite tests/prelude
 scripts/gen_key_tests.py tests/keys  # rewrite tests/keys
@@ -126,7 +128,8 @@ scripts/arena_baseline.py           # the arena numbers we compete against
 ## Runtime facts (from the M0 spikes, docs/m0-spikes.md)
 
 - Every Mojo `main()` starts the runtime's worker pool. Run with `MODULAR_THREAD_BUSY_WAIT_US=0`, or idle workers spin and add about 16 M instructions at startup.
-- `max.algorithm.parallelize` workers have small fixed stacks. lojok uses its own pthread pool, created through `external_call` with `abi("C")` worker functions and an explicit stack size.
+- `max.algorithm.parallelize` workers have small fixed stacks. lojok uses its own pthread pool, created through `external_call` with `abi("C")` worker functions and an explicit stack size. Rechecked on 2026-12-22 with the pinned nightly: `parallelize` still crashes between 30k and 40k frames, and Mojo's library cannot start a thread with a given stack size.
+- lojok is pure Mojo: the pthread calls in `lojok/threads.mojo` are its only calls into C, and it links no C library of its own. Do not add others. Linux system calls go through `lojok/syscall.mojo`.
 - Inside the arena's nix shell the binary links against nix's glibc loader. `scripts/build.sh` adds the RPATH it needs; keep that logic when changing the build.
 - For the nightly's stdlib API, read `Mojo/stdlib/std/` in `github.com/modular/modular` at a commit from the nightly's date. Older local sources differ.
 
