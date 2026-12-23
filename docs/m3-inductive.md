@@ -223,7 +223,7 @@ it is faster. Instructions per operation, result allocation included
   here, and less in GMP, so the gap grows with the size.
 
 A wrong digit could make lojok accept a wrong proof. `scripts/test_nat.py`
-checks 15,905 results against Python's integers, with operands chosen to
+checks 45,905 results against Python's integers, with operands chosen to
 reach the rare carries and quotient corrections; pre-commit and CI run it.
 During development, 20 million random cases also agreed with GMP.
 
