@@ -144,6 +144,25 @@ function that polls for a failure elsewhere, 0.4 G and as much as 0.2 G more
 in its callers. A step now makes that call only when a poll is due, every
 4,096 steps and once at the start of each declaration.
 
+**With the faster engine of the seventh round** (docs/m7-instructions.md),
+same desktop, mathlib, medians of three runs:
+
+| Build | Wall | User instructions |
+|---|---:|---:|
+| `-j 8`, without runs, pages and polling | 18.6 s | 245.6 G |
+| `-j 8`, with them | 15.6 s | 210.7 G |
+| `-j 1`, either | 48.8 and 48.3 s | 109.2 and 109.1 G |
+
+The gap to `-j 1` grew to 93%, because the engine got faster only there. The
+workers' checker had become an instance of its own, `FastChecker[V, False]`,
+which the profile's training on one thread never reached, so LLVM compiled
+it as cold code. `scripts/pgo.sh train` now also checks its files with
+`-j 4`. Those runs count a quarter for that instance and a twentieth for the
+code that both share, so that `-j 1` does not pay for it. On m2, the start of
+mathlib, `-j 4` takes 8.77 G instead of 9.59 G (without clearing memory), and
+`-j 1` 0.1% less than before. Most of what is left over `-j 1` there, 2 G of
+3.6 G, is the parallel loader, which still reads lines the old way.
+
 ## Verification
 
 `scripts/compare_jobs.py` now compares the deterministic `--stats` lines

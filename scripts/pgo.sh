@@ -88,19 +88,36 @@ case "$mode" in
     runs() {  # runs BINARY PREFIX
       for f in "${files[@]}"; do
         LLVM_PROFILE_FILE="$work/$2-%p.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 "$1" "$f" > /dev/null
+        # code that no run reaches is compiled for size: threads have their own
+        # loader and their own instance of the checker, FastChecker[V, False]
+        LLVM_PROFILE_FILE="$work/par-$2-%p.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 "$1" -j 4 "$f" > /dev/null
       done
     }
+    # Merges the profiles of the runs. Those with threads count a quarter as
+    # much as the others for the threads' checker, and little for the rest, so
+    # that they don't make the code of one thread slower.
+    profiles() {  # profiles PREFIX OUT INPUT...
+      local prefix="$1" out="$2" own='ONE=false'
+      shift 2
+      llvm-profdata merge -function="$own" -o "$work/own.profdata" "$work/par-$prefix"-*.profraw
+      llvm-profdata merge -no-function="$own" -o "$work/shared.profdata" "$work/par-$prefix"-*.profraw
+      local one=()
+      for f in "$work/$prefix"-*.profraw; do one+=("-weighted-input=20,$f"); done
+      llvm-profdata merge -o "$out" "$@" "${one[@]}" "-weighted-input=5,$work/own.profdata" "$work/shared.profdata"
+    }
+    # threads that count in the same place at the same time lose no counts
+    gen=(-instrprof-atomic-counter-update-all)
     files=("$@")
-    compile "$work/lojok.ll" "$work/gen.o" -pgo-kind=pgo-instr-gen-pipeline
+    compile "$work/lojok.ll" "$work/gen.o" -pgo-kind=pgo-instr-gen-pipeline "${gen[@]}"
     "${CLANG:-clang}" -fprofile-generate "$work/gen.o" "${link[@]}" -o "$work/lojok-gen"
     runs "$work/lojok-gen" run
-    llvm-profdata merge -o "$work/stage1.profdata" "$work"/run-*.profraw
+    profiles run "$work/stage1.profdata"
     compile "$work/lojok.ll" "$work/cs.o" -pgo-kind=pgo-instr-use-pipeline -profile-file="$work/stage1.profdata" \
-      -cspgo-kind=cspgo-instr-gen-pipeline -cs-profilegen-file="$work/cs-%p.profraw"
+      -cspgo-kind=cspgo-instr-gen-pipeline -cs-profilegen-file="$work/cs-%p.profraw" "${gen[@]}"
     "${CLANG:-clang}" -fprofile-generate "$work/cs.o" "${link[@]}" -o "$work/lojok-cs"
     runs "$work/lojok-cs" cs
     mkdir -p pgo
-    llvm-profdata merge -o pgo/lojok.profdata "$work/stage1.profdata" "$work"/cs-*.profraw
+    profiles cs pgo/lojok.profdata "$work/stage1.profdata"
     ;;
   *)
     echo "unknown mode: $mode" >&2
