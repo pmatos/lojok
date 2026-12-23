@@ -74,6 +74,7 @@ comptime CHECK: UInt64 = 1
 comptime MAX_VALUES = 1 << 27
 comptime DECL_VALUES = 1 << 25
 comptime DECL_STEPS = 1 << 26
+comptime NO_POLL = Int.MAX
 # steps a same-head argument comparison may take before both sides unfold
 # instead; heads that are not regular definitions give up sooner
 comptime PROBE_BUDGET = 16384
@@ -686,8 +687,10 @@ struct FastChecker[V: Bool](Movable):
     var step_cap: Int
     """tick fails once steps passes this: DECL_STEPS, or probe_end."""
     var step_trip: Int
-    """step_cap, or 0 to have every tick call _over_budget (tc_slow)."""
-    var tc_slow: Bool
+    """The lower of step_cap and poll_at."""
+    var poll_at: Int
+    """The steps after which a tick next calls the TypeChecker's _slow_tick:
+    NO_POLL unless its slow_tick is set."""
     var probe_hit: Bool
     var n_probe_out: Int
     var x_budget: Int
@@ -901,7 +904,7 @@ struct FastChecker[V: Bool](Movable):
         self.probe_end = 0
         self.step_cap = DECL_STEPS
         self.step_trip = DECL_STEPS
-        self.tc_slow = False
+        self.poll_at = NO_POLL
         self.probe_hit = False
         self.n_probe_out = 0
         self.x_budget = PROBE_BUDGET
@@ -1078,7 +1081,7 @@ struct FastChecker[V: Bool](Movable):
         self.sb_base = 0
         self.depth = 0
         self.steps = 0
-        self.tc_slow = self.tc[].slow_tick
+        self.poll_at = 0 if self.tc[].slow_tick else NO_POLL
         self._set_probe(False, 0)
         self.eager = False
         self.decl_start = len(self.vals)
@@ -1233,11 +1236,13 @@ struct FastChecker[V: Bool](Movable):
 
     @no_inline
     def _over_budget(mut self) raises Fault:
-        if self.tc_slow:
+        if self.steps > self.poll_at:
             try:
-                self.tc[]._tick()
+                self.tc[]._slow_tick()
             except e:
                 raise self.wrap(e)
+            self.poll_at = self.steps + self.tc[].poll_n - 1
+            self.step_trip = min(self.step_cap, self.poll_at)
         if self.steps <= self.step_cap:
             return
         if self.steps > DECL_STEPS:
@@ -1254,7 +1259,7 @@ struct FastChecker[V: Bool](Movable):
         self.in_probe = on
         self.probe_end = self.steps + left
         self.step_cap = min(DECL_STEPS, self.probe_end) if on else DECL_STEPS
-        self.step_trip = 0 if self.tc_slow else self.step_cap
+        self.step_trip = min(self.step_cap, self.poll_at)
 
     def lparams_id(mut self, d: Decl) raises Fault -> UInt64:
         """A small id for d's universe parameter names, equal for equal lists
