@@ -182,7 +182,7 @@ struct TypeChecker(Movable):
     var nat_max: UInt64
     var nat_ops: Int
     """Nat literal operations computed, and how many had an operand or
-    result of more than one 64-bit limb (the GMP path)."""
+    result of more than one 64-bit limb."""
     var nat_big_ops: Int
     var v438: Bool
     """Store.v438: check by the rules of the 4.38 kernel."""

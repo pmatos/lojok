@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The arena's build step: fetch a pinned uv, then build lojok with the
 # pinned Mojo nightly. The arena runs this inside its `nix develop` shell,
-# which provides python3, a C toolchain and gmp but not uv.
+# which provides python3 and a C toolchain but not uv.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"

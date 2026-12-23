@@ -244,8 +244,24 @@ on the cloud machine, `before` being PR 14 with the same engine:
 The rest of the wall time is loading, which here depends on how much of the
 file is still in memory: 3.4 s in the first run and 7 to 9 s in the others.
 At `-j 8` both need about 14 GB, and some runs are killed on this machine.
-The `-j 1` counts by callgrind equal those of PR 14 within 0.01% on init and
+The `-j 1` counts by callgrind equal those of PR 14 within 0.02% on init and
 m2.
+
+On the desktop CPU, with the faster engine (medians of three runs at `-j 8`,
+one run at `-j 1`):
+
+| Build | Wall | User instructions | Loading | Peak memory |
+|---|---:|---:|---:|---:|
+| `-j 8`, PR 14 | 15.2 s | 192.8 G | 2.2 s | 13.8 GB |
+| `-j 8`, with this section too | 11.2 s | 147.4 G | 1.2 s | 14.1 GB |
+| `-j 1`, PR 14 | 48.4 s | 109.0 G | 7.0 s | 11.7 GB |
+| `-j 1`, with this section too | 48.6 s | 109.0 G | 7.1 s | 11.7 GB |
+
+The 45 G less are not in the checking. On mathlib, the threads of both builds
+check the same 812,809 declarations in the same number of steps (within 0.1% at
+`-j 4` and `-j 6`). By callgrind, loading takes 43 G less. By the
+counts on m2, hashing only the terms that need it saves about 8 G more, and
+the search for copies takes about 6 G more than the single-threaded one.
 
 The runs of neighbours above are part of the difference in the first table. Without them,
 the changes of this section took one run from 46.2 to 43.0 s.
@@ -326,9 +342,13 @@ scratch nodes.
 At `-j 8`, a first version used 8.8 GiB on mathlib. Each worker kept the
 hash-cons table it had grown for its largest declaration, and the main
 thread's copy of the names held a table sized for the whole file. Now a
-worker replaces a table larger than 8 M slots after such a declaration and
-calls `malloc_trim`, and the names copy gets a table of fitting size. Peak
+worker replaces a table larger than 8 M slots after such a declaration,
+and the names copy gets a table of fitting size. Peak
 RSS at `-j 8` varies between runs: 6.87 and 7.56 GiB on mathlib.
+
+That version also called glibc's `malloc_trim`. It had no effect and is gone:
+Mojo allocates with its runtime's own TCMalloc, which had returned 1.7 GB to
+the system as soon as a test freed it. `malloc_trim` then found 20 KB.
 
 ## Cache verification with threads
 
