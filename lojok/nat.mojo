@@ -4,6 +4,7 @@ with no leading zero limb; zero is the empty list. Single-limb and bitwise
 operations are done here, the rest in bignum.mojo.
 """
 
+from std.bit import pop_count
 from std.os import getenv
 from std.sys import CompilationTarget, llvm_intrinsic
 from std.sys.intrinsics import _RegisterPackType
@@ -206,47 +207,67 @@ def nat_pow(base: List[UInt64], k: UInt64) -> List[UInt64]:
     return big_pow(base, k)
 
 
+@always_inline
+def _bitwise[op: Int](a: List[UInt64], b: List[UInt64], n: Int, mut out: List[UInt64]):
+    """out[0..n) = a & b, a | b or a ^ b for op = 0, 1, 2."""
+    var p = a.unsafe_ptr()
+    var q = b.unsafe_ptr()
+    var r = out.unsafe_ptr()
+    for i in range(n):
+        comptime if op == 0:
+            r[unsafe_offset=i] = p[unsafe_offset=i] & q[unsafe_offset=i]
+        elif op == 1:
+            r[unsafe_offset=i] = p[unsafe_offset=i] | q[unsafe_offset=i]
+        else:
+            r[unsafe_offset=i] = p[unsafe_offset=i] ^ q[unsafe_offset=i]
+
+
 def nat_land(a: List[UInt64], b: List[UInt64]) -> List[UInt64]:
     var n = min(len(a), len(b))
-    var out = List[UInt64](capacity=n)
-    for i in range(n):
-        out.append(a[i] & b[i])
+    var out = List[UInt64](unsafe_uninit_length=n)
+    _bitwise[0](a, b, n, out)
     _norm(out)
     return out^
 
 
 def nat_lor(a: List[UInt64], b: List[UInt64]) -> List[UInt64]:
-    var n = max(len(a), len(b))
-    var out = List[UInt64](capacity=n)
-    for i in range(n):
-        out.append((a[i] if i < len(a) else 0) | (b[i] if i < len(b) else 0))
+    if len(a) < len(b):
+        return nat_lor(b, a)
+    var out = a.copy()
+    _bitwise[1](a, b, len(b), out)
     return out^
 
 
 def nat_xor(a: List[UInt64], b: List[UInt64]) -> List[UInt64]:
-    var n = max(len(a), len(b))
-    var out = List[UInt64](capacity=n)
-    for i in range(n):
-        out.append((a[i] if i < len(a) else 0) ^ (b[i] if i < len(b) else 0))
+    if len(a) < len(b):
+        return nat_xor(b, a)
+    var out = a.copy()
+    _bitwise[2](a, b, len(b), out)
     _norm(out)
     return out^
 
 
 def nat_shl(a: List[UInt64], k: UInt64) -> List[UInt64]:
-    if len(a) == 0:
+    var n = len(a)
+    if n == 0:
         return List[UInt64]()
     var limbs = Int(k // 64)
     var bits = k % 64
-    var out = List[UInt64](length=limbs, fill=0)
-    var carry = UInt64(0)
-    for i in range(len(a)):
-        if bits == 0:
-            out.append(a[i])
-        else:
-            out.append((a[i] << bits) | carry)
-            carry = a[i] >> (64 - bits)
-    if carry != 0:
-        out.append(carry)
+    var out = List[UInt64](capacity=limbs + n + 1)
+    out.resize(limbs, 0)
+    out.resize(unsafe_uninit_length=limbs + n)
+    var p = a.unsafe_ptr()
+    var r = out.unsafe_ptr().unsafe_offset(limbs)
+    if bits == 0:
+        for i in range(n):
+            r[unsafe_offset=i] = p[unsafe_offset=i]
+        return out^
+    r[] = p[] << bits
+    for i in range(1, n):
+        r[unsafe_offset=i] = (p[unsafe_offset=i] << bits) | (p[unsafe_offset=i - 1] >> (64 - bits))
+    var top = p[unsafe_offset=n - 1] >> (64 - bits)
+    if top != 0:
+        out.append(top)
     return out^
 
 
@@ -258,15 +279,149 @@ def nat_shr(a: List[UInt64], s: List[UInt64]) -> List[UInt64]:
         return List[UInt64]()
     var limbs = Int(k // 64)
     var bits = k % 64
-    var out = List[UInt64](capacity=len(a) - limbs)
-    for i in range(limbs, len(a)):
-        var lo = a[i] >> bits if bits != 0 else a[i]
-        var hi = UInt64(0)
-        if bits != 0 and i + 1 < len(a):
-            hi = a[i + 1] << (64 - bits)
-        out.append(lo | hi)
+    var n = len(a) - limbs
+    var out = List[UInt64](unsafe_uninit_length=n)
+    var p = a.unsafe_ptr().unsafe_offset(limbs)
+    var r = out.unsafe_ptr()
+    if bits == 0:
+        for i in range(n):
+            r[unsafe_offset=i] = p[unsafe_offset=i]
+        return out^
+    for i in range(n - 1):
+        r[unsafe_offset=i] = (p[unsafe_offset=i] >> bits) | (p[unsafe_offset=i + 1] << (64 - bits))
+    r[unsafe_offset=n - 1] = p[unsafe_offset=n - 1] >> bits
     _norm(out)
     return out^
+
+
+# The operations of reduce_nat by number: Nat.add, sub, mul, pow, gcd, mod,
+# div, beq, ble, land, lor, xor, shiftLeft and shiftRight, as listed by
+# kernel.nat_op_names, then Nat.succ and the ones on byte arrays.
+comptime OP_ADD: UInt32 = 0
+comptime OP_SUB: UInt32 = 1
+comptime OP_MUL: UInt32 = 2
+comptime OP_POW: UInt32 = 3
+comptime OP_GCD: UInt32 = 4
+comptime OP_MOD: UInt32 = 5
+comptime OP_DIV: UInt32 = 6
+comptime OP_BEQ: UInt32 = 7
+comptime OP_BLE: UInt32 = 8
+comptime OP_LAND: UInt32 = 9
+comptime OP_LOR: UInt32 = 10
+comptime OP_XOR: UInt32 = 11
+comptime OP_SHL: UInt32 = 12
+comptime OP_SHR: UInt32 = 13
+comptime OP_SUCC: UInt32 = 14
+comptime OP_BYTES: UInt32 = 15
+
+comptime NAT_MAX_FAST = UInt64(1024)
+"""With a limit of at least so many bytes, no operation of op_word or op_wide
+is one that the kernel refuses because of its size."""
+
+
+@always_inline
+def op_word(op: UInt32, x: UInt64, y: UInt64, mut r: UInt64) -> Bool:
+    """r = operation op on x and y, 1 or 0 for a comparison. False if it is
+    not one of the binary operations, if the result needs more than 64 bits,
+    or if y is an exponent above 2^32, which the kernel refuses."""
+    if op == OP_ADD:
+        r = x + y
+        return r >= x
+    if op == OP_SUB:
+        r = x - y if x > y else 0
+    elif op == OP_MUL:
+        var p = x.cast[DType.uint128]() * y.cast[DType.uint128]()
+        r = p.cast[DType.uint64]()
+        return (p >> 64) == 0
+    elif op == OP_DIV:
+        r = x // y if y != 0 else 0
+    elif op == OP_MOD:
+        r = x % y if y != 0 else x
+    elif op == OP_BEQ:
+        r = UInt64(1) if x == y else 0
+    elif op == OP_BLE:
+        r = UInt64(1) if x <= y else 0
+    elif op == OP_LAND:
+        r = x & y
+    elif op == OP_LOR:
+        r = x | y
+    elif op == OP_XOR:
+        r = x ^ y
+    elif op == OP_SHL:
+        if x == 0:
+            r = 0
+            return True
+        if y >= 64:
+            return False
+        r = x << y
+        return (r >> y) == x
+    elif op == OP_SHR:
+        r = x >> y if y < 64 else 0
+    elif op == OP_GCD:
+        r = gcd_1(x, y)
+    elif op == OP_POW:
+        return _pow_word(x, y, r)
+    else:
+        return False
+    return True
+
+
+@no_inline
+def _pow_word(x: UInt64, y: UInt64, mut r: UInt64) -> Bool:
+    if y > 0xFFFF_FFFF:
+        return False
+    if y == 0 or x <= 1:
+        r = 1 if y == 0 else x
+        return True
+    if y >= 64:
+        return False
+    r = 1
+    for _ in range(Int(y)):
+        var p = r.cast[DType.uint128]() * x.cast[DType.uint128]()
+        if (p >> 64) != 0:
+            return False
+        r = p.cast[DType.uint64]()
+    return True
+
+
+def op_wide(op: UInt32, x: UInt128, y: UInt128, mut r: UInt128) -> Bool:
+    """op_word for 128 bits. Also False for powers, gcds, and divisions by
+    anything but a power of two."""
+    if op == OP_ADD:
+        r = x + y
+        return r >= x
+    if op == OP_SUB:
+        r = x - y if x > y else 0
+    elif op == OP_MUL:
+        r = x * y
+        return (x >> 64) == 0 and (y >> 64) == 0
+    elif op == OP_MOD or op == OP_DIV:
+        if y == 0 or (y & (y - 1)) != 0:
+            return False
+        r = x & (y - 1) if op == OP_MOD else x >> UInt128(pop_count(y - 1))
+    elif op == OP_BEQ:
+        r = UInt128(1) if x == y else 0
+    elif op == OP_BLE:
+        r = UInt128(1) if x <= y else 0
+    elif op == OP_LAND:
+        r = x & y
+    elif op == OP_LOR:
+        r = x | y
+    elif op == OP_XOR:
+        r = x ^ y
+    elif op == OP_SHL:
+        if x == 0:
+            r = 0
+            return True
+        if y >= 128:
+            return False
+        r = x << y
+        return (r >> y) == x
+    elif op == OP_SHR:
+        r = x >> y if y < 128 else 0
+    else:
+        return False
+    return True
 
 
 def lit_limbs(s: SPtr, e: UInt32) -> List[UInt64]:

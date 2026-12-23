@@ -116,6 +116,7 @@ scripts/test_nat.py                 # big-number arithmetic vs Python's integers
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
 scripts/gen_prelude_tests.py        # rewrite tests/prelude
 scripts/gen_key_tests.py tests/keys  # rewrite tests/keys
+scripts/gen_number_tests.py         # rewrite tests/numbers, proofs by computation on 64 and 128 bit numbers
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker for the file's format (cached)
 scripts/gen_challenge.py [PROBLEM...]    # Lean Kernel Challenge examples -> tests/generated/challenge
 scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecker v4.37.0

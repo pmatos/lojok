@@ -24,6 +24,8 @@ comptime ONES = ~UInt64(0)
 comptime KARATSUBA_MUL = 32
 comptime KARATSUBA_SQR = 112
 """Limbs from which one Karatsuba step beats the schoolbook method."""
+comptime SQUARE = 8
+"""Limbs from which a product of equal factors is computed as a square."""
 comptime TRANSFORM_MUL = 88
 comptime TRANSFORM_SQR = 112
 """Limbs of the smaller factor from which transforms win. Squares skip
@@ -577,7 +579,9 @@ def _divide_1(a: List[UInt64], d: UInt64, want_quotient: Bool) -> List[UInt64]:
 def big_mul(a: List[UInt64], b: List[UInt64]) -> List[UInt64]:
     """a * b, for a, b != 0."""
     var out = List[UInt64](unsafe_uninit_length=len(a) + len(b))
-    if len(a) >= len(b):
+    if len(a) == len(b) and len(a) >= SQUARE and _cmp(_limbs(a), _limbs(b), len(a)) == 0:
+        _sqr(_limbs(out), _limbs(a), len(a))
+    elif len(a) >= len(b):
         _mul(_limbs(out), _limbs(a), len(a), _limbs(b), len(b))
     else:
         _mul(_limbs(out), _limbs(b), len(b), _limbs(a), len(a))

@@ -63,6 +63,31 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Number paths on 2026-12-23
+
+The changes for arithmetic-heavy proofs in
+[lean-kernel-challenge.md](lean-kernel-challenge.md) also run on mathlib,
+which computes little. Counted with callgrind at `-j 1`, with a profile
+retrained on m2:
+
+| Corpus | Before | After | Change |
+|---|---:|---:|---:|
+| init | 6.41 G | 6.30 G | −1.8% |
+| m2 | 5.30 G | 5.28 G | −0.5% |
+| mathlib | 107.5 G | 107.1 G | −0.4% |
+
+A gain this small can be register allocation. Plain builds gave −1.2% on init
+and +0.1% on m2, so the change is at least not slower.
+
+A profile trained on m2 and three arithmetic cases saves another 1 to 6% on
+those, but costs 0.3% on m2 and 0.2% on init. The arena ranks by mathlib, so
+the profile stays trained on m2 alone.
+
+Tried and rejected: replacing a variable's value by its number, once known,
+when a rule fires. It turned more operations into numbers at once, but terms
+that differ only in how far they are computed were no longer shared, and
+Keccak-256 H2-0 rose from 584 M to 861 M.
+
 ### Longer sessions on 2026-12-23
 
 A count of every table's lookups, misses and probes on mathlib at `-j 1`
