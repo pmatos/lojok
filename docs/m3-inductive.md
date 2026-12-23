@@ -237,6 +237,13 @@ During development, 20 million random cases also agreed with GMP.
   (rejected), `isReflexive` and `numNested` (accepted), a dropped recursor
   (accepted officially, declined by lojok), a dropped constructor record
   (rejected) and a wrong `Quot.lift` type (rejected).
+- `tests/inductive/uniform_*` changes a type's own parameter in one
+  recursive occurrence, either in a constructor of the nested type or in one
+  of the container it is nested in. The containers store the parameter, have
+  it only in the type, recurse under a Pi, have an index, or are mutual. 60
+  such files, made from exports of ten valid types, got the same verdict and
+  the same message from lojok and from leanchecker 4.38.0-rc1; 17 of them
+  are kept, with three of the valid types.
 - `scripts/diff_oracle.py` finds no disagreement on the 313 small tests
   and fixtures, nor on the 31 corner cases.
 - For each bad test whose first official error differs from lojok's, the
