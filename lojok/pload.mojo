@@ -19,7 +19,7 @@ from std.atomic import Atomic
 from lojok.copysearch import CopySearch, reserve_reps
 from lojok.env import Env, Decl, D_INDUCT, D_CTOR, D_REC
 from lojok.io import BytePtr, drop_pages, monotonic_ns, thread_cpu_ns
-from lojok.loader import Parser, Track, find_line_end, read_format
+from lojok.loader import LineTables, Parser, Track, find_line_end, read_format
 from lojok.store import Store, NONE, N_STR, L_PARAM, L_SUCC
 from lojok.threads import Pool, nap_us
 
@@ -311,9 +311,12 @@ def load_parallel(
     if n == 0:
         return
     var parsers = List[Parser[True]](capacity=n)
+    var tables = LineTables()
     for i in range(n):
         var stop = starts[i + 1] if i + 1 < n else size
         parsers.append(Parser[True](p, size, st, starts[i], stop))
+        if st[].v438:
+            parsers[i].tables = Int(Pointer(to=tables))
     var done = List[Int64](length=n, fill=0)
     var abort = List[Int64](length=1, fill=0)
     var ends = List[Int64](length=n, fill=0)
@@ -364,6 +367,7 @@ def load_parallel(
     stats.phase_ns[0] = monotonic_ns() - t0
     _ = ctx.parsers  # keeps ctx and the flags alive while workers use them
     _ = len(parsers)
+    _ = len(tables.layouts)
     _ = done[0]
     _ = abort[0]
     _ = ends[0]

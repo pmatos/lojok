@@ -168,6 +168,12 @@ declaration came near the end. So the work went into the one-thread parts:
   tables: with the larger table, mathlib ran out of 15 GB.
 - **Terms are hashed on demand** also with threads. Two workers may hash the
   same term at once, but they write the same value, with atomic stores.
+- **Chunks are read by layouts too.** `_chunk_lines` gives runs of app, lambda
+  and Pi lines to `_term_lines`, which `-j 1` uses
+  ([m1-loader.md](m1-loader.md)). It starts after the chunk's first
+  expression, whose id is checked when the chunk is taken, and it leaves the
+  nodes for the second thread to finish. Loading mathlib with 4 threads takes
+  8.8 s of CPU instead of 11.2.
 - **Two workers start late.** The search and the main thread's blocks each
   need a CPU at first. So the last worker starts after the search, and the
   one before it after the blocks.
