@@ -87,7 +87,7 @@ level list cache is four times as large and `evp` twice.
 | Mathlib | Before | After |
 |---|---:|---:|
 | Steps, `-j 1` | 251.5 M | 244.4 M |
-| Instructions, `-j 1`, callgrind | 109.4 G | 107.5 G |
+| Instructions, `-j 1`, callgrind | 109.1 G | 107.5 G |
 | Peak anonymous memory, `-j 1` | 11.3 GB | 11.7 GB |
 | Peak anonymous memory, `-j 4` | 11.8 GB | 9.5 GB |
 | Peak anonymous memory, `-j 6` | 11.6 GB | 9.7 GB |
