@@ -117,6 +117,31 @@ session also gave its tables back and took fresh ones. On inputs of at least
 clears them in place. System time on mathlib at `-j 8` fell from 37 to 22 s.
 `-j 1` does neither, because page faults cost no user instructions.
 
+**Timings.** Mathlib on a desktop with 6 fast and 2 slow cores, with the
+committed profile:
+
+| Build | Wall | User instructions | Peak memory |
+|---|---:|---:|---:|
+| `-j 8`, before | 18.9 s | 268.3 G | 13.7 GB |
+| `-j 8`, runs and pages | 16.6 to 17.7 s | 236.3 G | 13.7 GB |
+| the same, runs of 4,096 | 16.3 to 17.0 s | 232.8 G | 13.7 GB |
+| the same, sessions half as long | 17.0 to 18.2 s | 240.8 G | 11.2 GB |
+| the same, sessions twice as long | 18.0 to 18.8 s | 232.5 G | 18.4 GB |
+| `-j 1`, before | 58.3 s | 164.9 G | 11.5 GB |
+| `-j 1`, after | 58.1 s | 164.6 G | 11.5 GB |
+
+Longer sessions save instructions and still lose time, so memory traffic
+counts for more than repeated steps there.
+
+**The other instructions.** `-j 8` takes 16% more steps than `-j 1` but 44%
+more instructions. Callgrind on init (13.9 G against 9.9 G, without the
+clearing of memory, where it counts every byte) shows why: the parallel
+loader costs 1.5 G more than the sequential one, hashing every loaded
+expression before the workers start costs 0.5 G, and every step called the
+function that polls for a failure elsewhere, 0.4 G and as much as 0.2 G more
+in its callers. A step now makes that call only when a poll is due, every
+4,096 steps and once at the start of each declaration.
+
 ## Verification
 
 `scripts/compare_jobs.py` now compares the deterministic `--stats` lines
