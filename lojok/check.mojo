@@ -19,11 +19,13 @@ from std.atomic import Atomic
 from std.os import getenv
 from std.sys import size_of
 
+from lojok.copies import find_copies, verify_copies
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
-from lojok.expr import expr_eq, show
+from lojok.expr import expr_eq, expr_eq_known, show
 from lojok.fast import FastChecker, TPtr
+from lojok.memo import Memo
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
@@ -112,12 +114,6 @@ def _check_decl(mut tc: TypeChecker, d: Decl) raises:
         raise Error("kernel: declaration type mismatch")
 
 
-def _same_term(mut tc: TypeChecker, a: UInt32, b: UInt32) raises -> Bool:
-    """Replay's `==` on expressions: structural, ignoring binder names and
-    binder info, comparing `let` nondep flags."""
-    return expr_eq(tc.s, a, b)
-
-
 def _ids(env: EPtr, off: UInt32, n: UInt32) -> List[UInt32]:
     var out = List[UInt32]()
     for i in range(Int(n)):
@@ -125,8 +121,11 @@ def _ids(env: EPtr, off: UInt32, n: UInt32) -> List[UInt32]:
     return out^
 
 
-def _same_generated(mut tc: TypeChecker, g: Decl, e: Decl) raises -> Bool:
-    """ConstructorVal / RecursorVal equality, as derived by `deriving BEq`."""
+def _same_generated(mut tc: TypeChecker, g: Decl, e: Decl, mut known: Memo) raises -> Bool:
+    """ConstructorVal / RecursorVal equality, as derived by `deriving BEq`.
+    Terms are compared as replay's `==` does: structurally, ignoring binder
+    names and binder info, but not `let` nondep flags. known holds the equal
+    pairs of terms from earlier calls for the same block."""
     if e.kind != g.kind or tc.decl_lparams(e) != tc.decl_lparams(g):
         return False
     if e.n0 != g.n0 or e.n1 != g.n1 or e.n2 != g.n2 or e.n3 != g.n3:
@@ -136,7 +135,7 @@ def _same_generated(mut tc: TypeChecker, g: Decl, e: Decl) raises -> Bool:
             return False
         if _ids(tc.env, e.all_off, e.all_len) != _ids(tc.env, g.all_off, g.all_len):
             return False
-    if not _same_term(tc, g.type, e.type):
+    if not expr_eq_known(tc.s, g.type, e.type, known):
         return False
     if g.kind == D_REC:
         for j in range(Int(g.list_len)):
@@ -144,7 +143,7 @@ def _same_generated(mut tc: TypeChecker, g: Decl, e: Decl) raises -> Bool:
             var re = tc.rule(e, j)
             if rg[0] != re[0] or rg[1] != re[1]:
                 return False
-            if not _same_term(tc, rg[2], re[2]):
+            if not expr_eq_known(tc.s, rg[2], re[2], known):
                 return False
     return True
 
@@ -237,6 +236,7 @@ def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises
                 published.verified.append(True)
                 s[].reset(mark)
             res.checked += 1
+        var known = Memo()
         for kind_id in range(2):
             ref names = plan.constructors if kind_id == 0 else plan.recursors
             var what = "constructor" if kind_id == 0 else "recursor"
@@ -246,7 +246,7 @@ def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises
                 var e = export[].decls[Int(export[].lookup(n))]
                 if j == NONE or published.decls[Int(j)].kind != e.kind:
                     raise Error("kernel: No such " + what + " " + s[].name_to_string(n))
-                if not _same_generated(tc, published.decls[Int(j)], e):
+                if not _same_generated(tc, published.decls[Int(j)], e, known):
                     raise Error("kernel: Invalid " + what + " " + s[].name_to_string(n))
         for n in [tc.n_quot, tc.n_quot_mk, tc.n_quot_lift, tc.n_quot_ind]:
             var i = export[].lookup(n)
@@ -260,7 +260,7 @@ def _check_replay(s: SPtr, export: EPtr, setup: TypeChecker, trace: Bool) raises
                 raise Error("kernel: could not find quotient constant")
             var e = export[].decls[Int(i)]
             var g = published.decls[Int(j)]
-            if e.quot_kind != g.quot_kind or not _same_generated(tc, g, e):
+            if e.quot_kind != g.quot_kind or not _same_generated(tc, g, e, known):
                 raise Error("kernel: Quotient constant mismatch")
     except err:
         var m = String(err)
@@ -340,6 +340,7 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
     var gen = add_inductive(tc, d, lparams, nparams)
     var missing = String()
     var keep = List[Decl]()
+    var known = s[].take_memo()
     for i in range(len(gen)):
         var g = gen[i]
         if g.kind == D_INDUCT:
@@ -366,7 +367,7 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
         var what = "constructor" if g.kind == D_CTOR else "recursor"
         if e.kind != g.kind:
             _differs(tc, "No such " + what + " " + s[].name_to_string(g.name))
-        if not _same_generated(tc, g, e):
+        if not _same_generated(tc, g, e, known):
             if getenv("LOJOK_DEBUG_IND").byte_length() > 0:
                 print("generated:", show(s, g.type, 40))
                 print("exported: ", show(s, e.type, 40))
@@ -377,6 +378,7 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
                 print("g", g.n0, g.n1, g.n2, g.n3, g.k, "e", e.n0, e.n1, e.n2, e.n3, e.k)
             _differs(tc, "Invalid " + what + " " + s[].name_to_string(g.name))
         env[].verified[Int(j)] = True
+    s[].give_memo(known^)
     # the official environment holds the computed metadata
     for i in range(len(gen)):
         var g = gen[i]
@@ -871,10 +873,16 @@ def check_env(
     s[].track_masks = False
     if only.byte_length() == 0 and needs_replay(s, env, tc):
         return _check_replay(s, env, tc, trace)
+    var bad_copies = 0
+    if tc.engine != 0:
+        find_copies(s)
+        if verify:
+            bad_copies = verify_copies(s)
     if threads > 1 and not trace and only.byte_length() == 0:
         if tc.verify:
             var rv = _check_parallel[True](s, env, tc, sel, threads, keep_going)
             if not rv.missing_ref:
+                rv.cache_mismatches += bad_copies
                 return rv^
         else:
             var r = _check_parallel[False](s, env, tc, sel, threads, keep_going)
@@ -884,6 +892,7 @@ def check_env(
         # export lacks, which some item uses: check again on one thread
         return check_env(s, env, verify, trace, only, verify_every, vmode, verify_budget, 1)
     if tc.verify:
+        res.cache_mismatches += bad_copies
         return _check_seq[True](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
     return _check_seq[False](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
 

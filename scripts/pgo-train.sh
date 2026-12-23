@@ -4,7 +4,7 @@
 # Runs the working tree, uncommitted changes included, in Ubuntu 22.04 with
 # the arena's nix shell.
 #   scripts/pgo-train.sh [ARENA_REV] [FILE...]
-# The default training inputs are tests/generated/init.ndjson and std.ndjson.
+# The default training input is tests/generated/init.ndjson.
 # Needs docker. Retrain after changing the source or the Mojo nightly.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -12,7 +12,7 @@ arena_rev="${1:-54aba96}"
 nixpkgs_rev="$(sed -n 's/^NIXPKGS_REV=//p' "$root/scripts/arena-build.sh")"
 shift || true
 inputs=("$@")
-[[ ${#inputs[@]} -gt 0 ]] || inputs=("$root/tests/generated/init.ndjson" "$root/tests/generated/std.ndjson")
+[[ ${#inputs[@]} -gt 0 ]] || inputs=("$root/tests/generated/init.ndjson")
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/src" "$work/in" "$work/out"

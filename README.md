@@ -79,7 +79,7 @@ explains how to interpret the axiom list.
 uv tool install pre-commit
 pre-commit install --install-hooks
 pre-commit run --all-files
-python3 scripts/run_tests.py --jobs 2 tests/inductive tests/loader tests/parallel tests/prelude tests/v438
+python3 scripts/run_tests.py --jobs 2 tests/copies tests/inductive tests/loader tests/parallel tests/prelude tests/v438
 ```
 
 Use Conventional Commit messages and PR titles. Changes to `main` go

@@ -206,14 +206,28 @@ def _pi(mut tc: TypeChecker, fvars: List[UInt32], e: UInt32) raises -> UInt32:
     return tc.mk_binding(fvars, e, False, False)
 
 
-def _pi1(mut tc: TypeChecker, fvar: UInt32, e: UInt32) raises -> UInt32:
-    var l = List[UInt32]()
-    l.append(fvar)
-    return tc.mk_binding(l, e, False, False)
-
-
 def _lam(mut tc: TypeChecker, fvars: List[UInt32], e: UInt32) raises -> UInt32:
     return tc.mk_binding(fvars, e, True, False)
+
+
+def _concat(a: List[UInt32], b: List[UInt32]) -> List[UInt32]:
+    var r = a.copy()
+    for i in range(len(b)):
+        r.append(b[i])
+    return r^
+
+
+def _close_rec(mut tc: TypeChecker, st: AddInd, fvars: List[UInt32], e: UInt32, k: UInt32) raises -> UInt32:
+    """e under binders of kind k for st.prefix, which every recursor type and
+    rule starts with, and then for fvars."""
+    var s = tc.s
+    var n = len(st.prefix)
+    var all = _concat(st.prefix, fvars)
+    var r = abstract(s, e, all, len(all))
+    for i in reversed(range(len(all))):
+        var ty = st.prefix_types[i] if i < n else abstract(s, tc.fv_type[Int(s[].a(all[i]))], all, i)
+        r = mk_binder(s, k, ty, r)
+    return r
 
 
 def _apps(s: SPtr, f: UInt32, args: List[UInt32]) raises -> UInt32:
@@ -321,6 +335,31 @@ def check_uniform_ind_occs(mut tc: TypeChecker, d: IndDecl, nparams: Int, ll: UI
 # add_inductive_fn
 
 
+struct CtorWalk(Copyable, Movable):
+    """A constructor's fields as locals, their types before annotations are
+    dropped, and its result type. check_constructors makes them, and the
+    recursors use the same ones."""
+
+    var fields: List[UInt32]
+    var types: List[UInt32]
+    var result: UInt32
+    # one entry for each recursive field: the field, its own arguments, the
+    # type it is in and that type's indices
+    var rec_fields: List[UInt32]
+    var rec_args: List[List[UInt32]]
+    var rec_types: List[Int]
+    var rec_indices: List[List[UInt32]]
+
+    def __init__(out self):
+        self.fields = List[UInt32]()
+        self.types = List[UInt32]()
+        self.result = NONE
+        self.rec_fields = List[UInt32]()
+        self.rec_args = List[List[UInt32]]()
+        self.rec_types = List[Int]()
+        self.rec_indices = List[List[UInt32]]()
+
+
 struct AddInd(Movable):
     var d: IndDecl
     var lparams: List[UInt32]
@@ -341,6 +380,11 @@ struct AddInd(Movable):
     var indices: List[List[UInt32]]
     var major: List[UInt32]
     var minors: List[List[UInt32]]
+    var walks: List[List[CtorWalk]]
+    # the parameters, motives and minor premises, and their types with the
+    # ones before them abstracted
+    var prefix: List[UInt32]
+    var prefix_types: List[UInt32]
     var is_rec: Bool
     var is_reflexive: Bool
 
@@ -363,6 +407,9 @@ struct AddInd(Movable):
         self.indices = List[List[UInt32]]()
         self.major = List[UInt32]()
         self.minors = List[List[UInt32]]()
+        self.walks = List[List[CtorWalk]]()
+        self.prefix = List[UInt32]()
+        self.prefix_types = List[UInt32]()
         self.is_rec = False
         self.is_reflexive = False
 
@@ -538,6 +585,10 @@ def _valid_ind_app(mut tc: TypeChecker, st: AddInd, t: UInt32) raises -> Int:
 
 def _is_rec_argument(mut tc: TypeChecker, st: AddInd, t0: UInt32) raises -> Int:
     var s = tc.s
+    # reduction can't bring in the block's types: earlier constants don't
+    # mention them
+    if not _has_ind_occ(tc, st, t0):
+        return -1
     var t = tc.whnf(t0)
     while kind(s, t) == E_PI:
         var local = _local_for(tc, t)
@@ -551,6 +602,9 @@ def _arg_msg(tc: TypeChecker, cnstr: UInt32, arg_idx: Int) -> String:
 
 def _check_positivity(mut tc: TypeChecker, st: AddInd, t0: UInt32, cnstr: UInt32, arg_idx: Int) raises:
     var s = tc.s
+    # as in _is_rec_argument
+    if not _has_ind_occ(tc, st, t0):
+        return
     var t = tc.whnf(t0)
     if not _has_ind_occ(tc, st, t):
         return
@@ -633,6 +687,7 @@ def check_constructors(mut tc: TypeChecker, mut st: AddInd) raises:
     var any_level = st.d.flags[0].impredicative if tc.v438 else normalizes_to_zero(s, st.result_level)
     for idx in range(st.ntypes()):
         var found = Set[UInt32]()
+        var walks = List[CtorWalk]()
         for j in range(len(st.d.c_names[idx])):
             var n = st.d.c_names[idx][j]
             if n in found:
@@ -643,6 +698,7 @@ def check_constructors(mut tc: TypeChecker, mut st: AddInd) raises:
             if not _fast_ctor_type(tc, st, n, t):
                 _ = tc.check(t)
             var i = 0
+            var w = CtorWalk()
             var xs = List[UInt32]()
             while kind(s, t) == E_PI:
                 var dom = instantiate_rev(s, s[].a(t), xs)
@@ -658,12 +714,18 @@ def check_constructors(mut tc: TypeChecker, mut st: AddInd) raises:
                             + "' is too big for the corresponding inductive datatype"
                         )
                     _check_positivity(tc, st, dom, n, i)
-                    xs.append(_local(tc, dom))
+                    var l = _local(tc, dom)
+                    w.fields.append(l)
+                    w.types.append(dom)
+                    xs.append(l)
                 t = s[].b(t)
                 i += 1
             t = instantiate_rev(s, t, xs)
             if not _valid_ind_app_at(tc, st, t, idx):
                 raise _kerr("invalid return type for '" + s[].name_to_string(n) + "'")
+            w.result = t
+            walks.append(w^)
+        st.walks.append(walks^)
 
 
 def declare_constructors(mut tc: TypeChecker, mut st: AddInd) raises:
@@ -816,30 +878,6 @@ def _get_I_indices(mut tc: TypeChecker, st: AddInd, t: UInt32, mut indices: List
     return r
 
 
-def _ctor_fields(mut tc: TypeChecker, st: AddInd, t0: UInt32, mut b_u: List[UInt32], mut u: List[UInt32], want_rec: Bool) raises -> UInt32:
-    """Walk a constructor type: parameters become st.params, every other
-    binder a new local in b_u; recursive ones also go to u."""
-    var s = tc.s
-    var t = t0
-    var i = 0
-    # one instantiate_rev per binder domain and one for the result builds the
-    # same terms as instantiating the body after every binder
-    var xs = List[UInt32]()
-    while kind(s, t) == E_PI:
-        if i < st.nparams:
-            xs.append(st.params[i])
-        else:
-            var dom = instantiate_rev(s, s[].a(t), xs)
-            var l = _local(tc, dom)
-            b_u.append(l)
-            if want_rec and _is_rec_argument(tc, st, dom) >= 0:
-                u.append(l)
-            xs.append(l)
-        t = s[].b(t)
-        i += 1
-    return instantiate_rev(s, t, xs)
-
-
 def _rec_arg_telescope(mut tc: TypeChecker, st: AddInd, u_i: UInt32, mut xs: List[UInt32], mut it_indices: List[UInt32]) raises -> Int:
     var s = tc.s
     var u_i_ty = tc.whnf(tc.infer(u_i))
@@ -867,30 +905,34 @@ def mk_rec_infos(mut tc: TypeChecker, mut st: AddInd) raises:
             t = tc.whnf(t)
         var major = _local(tc, _apps(s, _apps(s, st.ind_consts[d_idx], st.params), indices))
         var c_ty = mk_sort(s, st.elim_level)
-        c_ty = _pi1(tc, major, c_ty)
-        c_ty = _pi(tc, indices, c_ty)
+        c_ty = _pi(tc, _concat(indices, [major]), c_ty)
         st.C.append(_local(tc, c_ty))
         st.indices.append(indices^)
         st.major.append(major)
     for d_idx in range(st.ntypes()):
         var minors = List[UInt32]()
         for j in range(len(st.d.c_names[d_idx])):
-            var b_u = List[UInt32]()
-            var u = List[UInt32]()
-            var t = _ctor_fields(tc, st, st.d.c_types[d_idx][j], b_u, u, True)
+            ref w = st.walks[d_idx][j]
+            for k in range(len(w.fields)):
+                if _is_rec_argument(tc, st, w.types[k]) >= 0:
+                    w.rec_fields.append(w.fields[k])
             var it_indices = List[UInt32]()
-            var it_idx = _get_I_indices(tc, st, t, it_indices)
+            var it_idx = _get_I_indices(tc, st, w.result, it_indices)
             var c_app = _apps(s, st.C[it_idx], it_indices)
-            var intro_app = _apps(s, _apps(s, mk_const(s, st.d.c_names[d_idx][j], st.ll), st.params), b_u)
+            var intro_app = _apps(s, _apps(s, mk_const(s, st.d.c_names[d_idx][j], st.ll), st.params), w.fields)
             c_app = mk_app(s, c_app, intro_app)
             var v = List[UInt32]()
-            for k in range(len(u)):
+            for k in range(len(w.rec_fields)):
+                var u_k = w.rec_fields[k]
                 var xs = List[UInt32]()
                 var idx2 = List[UInt32]()
-                var it2 = _rec_arg_telescope(tc, st, u[k], xs, idx2)
-                var c2 = mk_app(s, _apps(s, st.C[it2], idx2), _apps(s, u[k], xs))
+                var it2 = _rec_arg_telescope(tc, st, u_k, xs, idx2)
+                var c2 = mk_app(s, _apps(s, st.C[it2], idx2), _apps(s, u_k, xs))
                 v.append(_local(tc, _pi(tc, xs, c2)))
-            var minor_ty = _pi(tc, b_u, _pi(tc, v, c_app))
+                w.rec_args.append(xs^)
+                w.rec_types.append(it2)
+                w.rec_indices.append(idx2^)
+            var minor_ty = _pi(tc, _concat(w.fields, v), c_app)
             minors.append(_local(tc, minor_ty))
         st.minors.append(minors^)
 
@@ -930,22 +972,17 @@ def _mk_rec_rules(mut tc: TypeChecker, st: AddInd, d_idx: Int, minors: List[UInt
     if tc.v438 and not st.d.flags[0].large_elim:
         return rules^
     for j in range(len(st.d.c_names[d_idx])):
-        var b_u = List[UInt32]()
-        var u = List[UInt32]()
-        _ = _ctor_fields(tc, st, st.d.c_types[d_idx][j], b_u, u, True)
+        ref w = st.walks[d_idx][j]
         var v = List[UInt32]()
-        for k in range(len(u)):
-            var xs = List[UInt32]()
-            var it_indices = List[UInt32]()
-            var it_idx = _rec_arg_telescope(tc, st, u[k], xs, it_indices)
-            var rec_app = mk_const(s, mk_name_str(s, st.d.names[it_idx], "rec"), lvls)
-            rec_app = _apps(s, _apps(s, _apps(s, _apps(s, rec_app, st.params), st.C), minors), it_indices)
-            rec_app = mk_app(s, rec_app, _apps(s, u[k], xs))
-            v.append(_lam(tc, xs, rec_app))
-        var e_app = _apps(s, _apps(s, minors[minor_idx], b_u), v)
-        var rhs = _lam(tc, st.params, _lam(tc, st.C, _lam(tc, minors, _lam(tc, b_u, e_app))))
+        for k in range(len(w.rec_fields)):
+            var rec_app = mk_const(s, mk_name_str(s, st.d.names[w.rec_types[k]], "rec"), lvls)
+            rec_app = _apps(s, _apps(s, _apps(s, _apps(s, rec_app, st.params), st.C), minors), w.rec_indices[k])
+            rec_app = mk_app(s, rec_app, _apps(s, w.rec_fields[k], w.rec_args[k]))
+            v.append(_lam(tc, w.rec_args[k], rec_app))
+        var e_app = _apps(s, _apps(s, minors[minor_idx], w.fields), v)
+        var rhs = _close_rec(tc, st, w.fields, e_app, E_LAM)
         rules.append(st.d.c_names[d_idx][j])
-        rules.append(UInt32(len(b_u)))
+        rules.append(UInt32(len(w.fields)))
         rules.append(rhs)
         minor_idx += 1
     return rules^
@@ -954,15 +991,14 @@ def _mk_rec_rules(mut tc: TypeChecker, st: AddInd, d_idx: Int, minors: List[UInt
 def declare_recursors(mut tc: TypeChecker, mut st: AddInd) raises:
     var s = tc.s
     var minors = _all_minors(st)
+    st.prefix = _concat(_concat(st.params, st.C), minors)
+    for i in range(len(st.prefix)):
+        st.prefix_types.append(abstract(s, tc.fv_type[Int(s[].a(st.prefix[i]))], st.prefix, i))
     var minor_idx = 0
     var rec_lps = _rec_lparams(st)
     for d_idx in range(st.ntypes()):
         var c_app = mk_app(s, _apps(s, st.C[d_idx], st.indices[d_idx]), st.major[d_idx])
-        var rec_ty = _pi1(tc, st.major[d_idx], c_app)
-        rec_ty = _pi(tc, st.indices[d_idx], rec_ty)
-        rec_ty = _pi(tc, minors, rec_ty)
-        rec_ty = _pi(tc, st.C, rec_ty)
-        rec_ty = _pi(tc, st.params, rec_ty)
+        var rec_ty = _close_rec(tc, st, _concat(st.indices[d_idx], [st.major[d_idx]]), c_app, E_PI)
         var rules = _mk_rec_rules(tc, st, d_idx, minors, minor_idx)
         var rec_name = mk_name_str(s, st.d.names[d_idx], "rec")
         check_name(tc, rec_name)
@@ -1011,12 +1047,10 @@ def check_recursors(mut tc: TypeChecker, mut st: AddInd) raises:
             _ = tc.check(rec_ci.type)
         var rec_pre = _apps(s, _apps(s, _apps(s, mk_const(s, rec_name, _rec_levels(tc, st)), st.params), st.C), minors)
         for j in range(len(st.d.c_names[d_idx])):
-            var b_u = List[UInt32]()
-            var u = List[UInt32]()
-            var t = _ctor_fields(tc, st, st.d.c_types[d_idx][j], b_u, u, False)
+            ref w = st.walks[d_idx][j]
             var it_indices = List[UInt32]()
-            _ = _get_I_indices(tc, st, t, it_indices)
-            var intro_app = _apps(s, _apps(s, mk_const(s, st.d.c_names[d_idx][j], st.ll), st.params), b_u)
+            _ = _get_I_indices(tc, st, w.result, it_indices)
+            var intro_app = _apps(s, _apps(s, mk_const(s, st.d.c_names[d_idx][j], st.ll), st.params), w.fields)
             var lhs = mk_app(s, _apps(s, rec_pre, it_indices), intro_app)
             tc.clear_caches()
             var expected = tc.infer(lhs)
@@ -1078,6 +1112,14 @@ struct Elim(Movable):
         self.new = d.copy()
         self.next_idx = 1
         self.nparams = nparams
+
+
+def _count_params(s: SPtr, ty0: UInt32, nparams: Int) raises:
+    var ty = ty0
+    for _ in range(nparams):
+        if kind(s, ty) != E_PI:
+            raise _kerr("invalid inductive datatype declaration, incorrect number of parameters")
+        ty = s[].b(ty)
 
 
 def _get_params(mut tc: TypeChecker, ty0: UInt32, nparams: Int, mut params: List[UInt32]) raises -> UInt32:
@@ -1235,6 +1277,34 @@ def _replace_all_nested(mut tc: TypeChecker, mut el: Elim, As: List[UInt32], e: 
     return r
 
 
+def _may_nest(mut tc: TypeChecker, e: UInt32, names: List[UInt32], mut seen: Memo) raises -> Bool:
+    """False only if _replace_all_nested would leave e as it is: no
+    inductive type outside names has an argument that mentions one of them."""
+    if not _mentions_any(tc, e, names) or seen.get(UInt64(e)) != MISS:
+        return False
+    seen.put(UInt64(e), 1)
+    var s = tc.s
+    var k = kind(s, e)
+    if k == E_CONST:
+        return False
+    if k != E_APP:
+        return (
+            _may_nest(tc, s[].a(e), names, seen)
+            or (k != E_PROJ and _may_nest(tc, s[].b(e), names, seen))
+            or (k == E_LET and _may_nest(tc, s[].c(e), names, seen))
+        )
+    var args = List[UInt32]()
+    var f = get_app_args(s, e, args)
+    var ind = False
+    if kind(s, f) == E_CONST and s[].a(f) not in names:
+        var i = tc.find_const(s[].a(f))
+        ind = i != NONE and tc.decl(i).kind == D_INDUCT
+    for a in args:
+        if _mentions_any(tc, a, names) and (ind or _may_nest(tc, a, names, seen)):
+            return True
+    return _may_nest(tc, f, names, seen)
+
+
 def elim_nested(mut tc: TypeChecker, mut el: Elim) raises:
     if len(el.new.names) == 0:
         raise _kerr("invalid empty (mutual) inductive datatype declaration, it must contain at least one inductive type.")
@@ -1243,6 +1313,12 @@ def elim_nested(mut tc: TypeChecker, mut el: Elim) raises:
     while qhead < len(el.new.names):
         var n = len(el.new.c_types[qhead])
         for j in range(n):
+            var seen = tc.s[].take_memo()
+            var nests = _may_nest(tc, el.new.c_types[qhead][j], el.new.names, seen)
+            tc.s[].give_memo(seen^)
+            if not nests:
+                _count_params(tc.s, el.new.c_types[qhead][j], el.nparams)
+                continue
             var As = List[UInt32]()
             var t = _get_params(tc, el.new.c_types[qhead][j], el.nparams, As)
             var memo = tc.s[].take_memo()

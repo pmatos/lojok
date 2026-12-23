@@ -10,11 +10,11 @@ Structural equality is `expr_eq`.
 
 from lojok.memo import Memo, MISS
 
-from lojok.level import SPtr
+from lojok.level import SPtr, lkind, la
 from lojok.level import instantiate as level_instantiate
 from lojok.store import (
     NONE, NONDEP_INFO, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES,
-    E_PROJ, E_FVAR, F_LPARAM, F_FVAR,
+    E_PROJ, E_FVAR, F_LPARAM, F_FVAR, L_PARAM,
 )
 
 
@@ -211,12 +211,18 @@ struct Subst(TrivialRegisterPassable):
 def _inst(s: SPtr, e: UInt32, offset: UInt32, sub: Subst, items: List[UInt32], mut memo: Memo) raises -> UInt32:
     if offset >= s[].lbr(e):
         return e
+    var k = kind(s, e)
+    var x = s[].node(e)
+    if k == E_BVAR:
+        var idx = Int(x.a) - Int(offset)
+        if idx < sub.n:
+            var v = sub.one if sub.use_one else items[sub.base + (sub.n - 1 - idx if sub.rev else idx)]
+            if not has_loose_bvars(s, v):
+                return v
     var key = _key(e, offset)
     var hit = memo.get(key)
     if hit != MISS:
         return hit
-    var k = kind(s, e)
-    var x = s[].node(e)
     var r: UInt32
     if k == E_BVAR:
         var idx = Int(x.a) - Int(offset)
@@ -478,6 +484,14 @@ def _inst_lp(
 def instantiate_lparams(s: SPtr, e: UInt32, ps: List[UInt32], ls: List[UInt32]) raises -> UInt32:
     if not has_lparam(s, e):
         return e
+    # most blocks instantiate a declaration at its own parameters
+    var same = True
+    for i in range(min(len(ps), len(ls))):
+        if lkind(s, ls[i]) != L_PARAM or la(s, ls[i]) != ps[i]:
+            same = False
+            break
+    if same:
+        return e
     var memo = s[].take_memo()
     var r = _inst_lp(s, e, ps, ls, memo)
     s[].give_memo(memo^)
@@ -555,6 +569,12 @@ def expr_eq(s: SPtr, a: UInt32, b: UInt32) raises -> Bool:
     var r = _eq(s, a, b, memo)
     s[].give_memo(memo^)
     return r
+
+
+def expr_eq_known(s: SPtr, a: UInt32, b: UInt32, mut known: Memo) raises -> Bool:
+    """expr_eq, with the pairs found equal so far in known. Their nodes must
+    stay in the store as long as known is used."""
+    return _eq(s, a, b, known)
 
 
 def show(s: SPtr, e: UInt32, depth: Int = 8) -> String:
