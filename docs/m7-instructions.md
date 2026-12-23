@@ -63,6 +63,111 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Status on 2026-12-23, third round
+
+Measured like the second round, with the profile retrained at the end, now
+on init alone.
+
+| Corpus (Lean 4.38.0-rc1) | Before | After | Change |
+|---|---:|---:|---:|
+| init | 13.17 G | 12.49 G | −5.2% |
+| std | 23.29 G | 22.37 G | −4.0% |
+| m2 | 11.01 G | 9.88 G | −10.3% |
+| mathlib | 232.6 G | 217.3 G | −6.6% |
+
+The changes, in order, with the total on m2 of a build without a profile:
+
+| Change | m2 |
+|---|---:|
+| Before | 12.81 G |
+| Application and binder lines read with vector instructions | 12.60 G |
+| Fewer types computed while comparing | 12.39 G |
+| Inductive blocks | 11.69 G |
+| A lambda and its type walked together | 11.56 G |
+| Nine-digit ids, larger evaluation and inference caches | 11.57 G |
+
+- **Fewer types while comparing.** Proof irrelevance needs to know whether
+  a term is a proof. For applications of constants and projections the
+  declared type often says so for all arguments, and that answer is kept
+  per constant and argument count. The type of an application is computed
+  without the Pi values between its arguments.
+- **Inductive blocks.** The constructor fields are opened once and shared
+  by the constructor checks, the derived recursor and its rules. Pairs
+  found equal while comparing the exported recursor stay known for the
+  rest of the block. Walks stop at terms that do not mention the block's
+  types.
+- **A lambda and its type.** A definition's type is no longer turned into
+  one Pi value per binder. Its nodes are followed next to the lambda's,
+  and only the domains and the final codomain are evaluated.
+- **Nine-digit ids.** Mathlib has more than 10^8 expressions, so its last
+  12% of the lines have ids of nine digits, which took the slow path.
+- **Larger caches.** At `-j 1` the evaluation and inference caches hold
+  twice as many entries, about 600 MB more. On mathlib this avoids 1 to 2%
+  of the misses.
+- **Training on init alone.** With the same code, a profile from init gives
+  9.88 G on m2, one from m2 itself 9.88 G, one from init and std 9.98 G and
+  one from std 10.03 G. The difference is mostly in `_infer_miss`. On
+  mathlib, init and std gave 219.0 G and init alone 217.3 G; std itself is
+  0.6% worse for it.
+
+#### Comparing types before evaluating them: rejected
+
+bee-lean's description on the arena page says that it states a type as a
+node of the file with an environment, compares two such nodes once and
+keeps the comparison as a short program. [Diesis](https://github.com/michaelreaton/Diesis)
+(Apache-2.0) describes a related check of an argument's type against the
+unevaluated domain. Three versions of that idea, written from those
+descriptions, all accept m2 without a fallback, and all cost more:
+
+| Version | m2 |
+|---|---:|
+| Without it | 11.69 G |
+| Result types unevaluated, compiled comparisons where both sides are nodes | 11.99 G |
+| Constant, local and result types unevaluated, compiled comparisons | 12.49 G |
+| The same, and arguments referred to as nodes too | 16.81 G |
+
+In lojok a type comparison is mostly one comparison of two ids, because
+equal values are the same value: of about 6 M argument checks on m2, all
+but 0.8 M end there. A compiled comparison costs 150 to 290 instructions
+each time and about 1,200 to compile, and about a third of the nested ones
+run only once. The third version did cut everything outside the checks
+from 8.6 to 5.3 G, but the checks then cost 6.1 G, and the arguments were
+evaluated anyway for the comparisons it left open. The idea fits an
+engine without shared values. None of it is in the code.
+
+Also tried and rejected, with the change on m2:
+
+- Finding applications that read one or two variables by those variables'
+  values: 0.7 to 3.6% worse.
+- Comparing the arguments of two applications last to first, as Diesis
+  does: 4.6% worse.
+- Checking a result type against the expected one before evaluating it:
+  0.9 to 5.5% worse.
+- Leaving function types unevaluated while arguments are applied: 0.5%
+  worse.
+- Not checking an application or Pi again when its value was already
+  checked through another expression: 1.4% better. It is sound only for
+  terms whose evaluation drops nothing (no `let`, projection or applied
+  lambda) and that use no other universe parameters, and a mistake there
+  accepts a wrong proof. The gain is too small for that risk.
+- Sessions of 2^26 values: mathlib runs out of 15 GB.
+- Compiler settings: higher inlining thresholds for hot calls, no inlining
+  of cold ones, jump threading, GVN hoisting and sinking, interprocedural
+  register allocation, no cost for callee-saved registers, no cmov
+  conversion. All within 0.2% of the default or worse.
+
+Verification of the code, in a plain build: all 984 fixtures and small
+arena tests give the expected verdict, also with `LOJOK_ENGINE=both`, and
+so do the 48 `perf/` tests. `--verify-caches` is clean on the 566 fixtures,
+and `compare_jobs.py` finds no mismatch on them. 3,000 randomly corrupted
+exports get the same exit code from the old and new checkers, and
+775 corrupted files load the same with and without the vector line reader.
+A dump of all of mathlib is unchanged. `--verify-shallow 1` and
+`--verify-fresh 1` found no mismatch on init (31 M hits), m2 (24 M), std
+(51 M) and mathlib (541 M). Mathlib is accepted with no fallbacks, at
+10.3 GB peak RSS in those runs. The optimised build passed the same tests,
+the checks on init and m2, and 1,500 more corrupted exports.
+
 ### Page faults on 2026-12-22
 
 The arena counts user-space instructions, so page faults do not affect the
@@ -78,8 +183,8 @@ when the system has none.
 
 These are single runs on a 4-core virtual machine, so the walls are rough;
 an earlier pair of init runs gave 12.7 s and 7.8 s. User-space instructions
-on the mathlib slice rise by 0.13% (11.013 to 11.027 G), with a profile
-that was not retrained for this change.
+on the mathlib slice rose by 0.13% (11.013 to 11.027 G) before the profile
+was retrained.
 
 ### Status on 2026-12-22, second round
 
@@ -772,7 +877,8 @@ Tried and rejected:
   measurements: LLVM 23 saved 0.6 G against LLVM 21 on an earlier source.
   Training the profile on mathlib as well as init and std saved 0.8 G on
   an earlier source, but on the 2026-11-28 code it gave 4.3 G more than
-  init and std alone, so the profile is trained on init and std.
+  init and std alone. Since 2026-12-23 it is trained on init alone (see
+  that day's status).
 
 ## Lean 4.38 exports (2026-12-22)
 
