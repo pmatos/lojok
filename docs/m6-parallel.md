@@ -144,6 +144,26 @@ function that polls for a failure elsewhere, 0.4 G and as much as 0.2 G more
 in its callers. A step now makes that call only when a poll is due, every
 4,096 steps and once at the start of each declaration.
 
+**With the faster engine of the seventh round** (docs/m7-instructions.md),
+same desktop, mathlib, medians of three runs:
+
+| Build | Wall | User instructions |
+|---|---:|---:|
+| `-j 8`, without runs, pages and polling | 18.6 s | 245.6 G |
+| `-j 8`, with them | 15.6 s | 210.7 G |
+| `-j 1`, either | 48.8 and 48.3 s | 109.2 and 109.1 G |
+
+The gap to `-j 1` grew to 93%, because the engine got faster only there. The
+workers' checker had become an instance of its own, `FastChecker[V, False]`,
+which the profile's training on one thread never reached, so LLVM compiled
+it as cold code. `scripts/pgo.sh train` now also checks its files with
+`-j 4`. Those runs count a quarter for that instance and a twentieth for the
+code that both share, so that `-j 1` does not pay for it. On m2, the start of
+mathlib, `-j 4` takes 8.77 G instead of 9.59 G (without clearing memory), and
+`-j 1` 0.1% less than before. Most of what is left over `-j 1` there, 2 G of
+3.6 G, is the parallel loader, which still read lines the old way (the next section
+changes that).
+
 ### Less work on one thread (2026-12-23)
 
 With a build without a profile, a mathlib run at `-j 4` spent 18 of its 64 s
@@ -178,10 +198,7 @@ declaration came near the end. So the work went into the one-thread parts:
   need a CPU at first. So the last worker starts after the search, and the
   one before it after the blocks.
 
-`-j 1` still runs `find_copies` as before. The PGO training also loads its
-file with threads, because LLVM compiles code that no run reached for size.
-These runs weigh a twentieth of the others: with equal weight they changed
-how the `-j 1` loader was compiled and cost it 0.3%.
+`-j 1` still finds copies while it reads the file.
 
 The words that the search shares with other threads are outside its struct.
 At first they were fields. A method with `mut self` may keep fields in
@@ -214,14 +231,34 @@ at `-j 1`):
 | `-j 1`, PR 13 | 57.6 s | 164.9 G | 11.5 GB |
 | `-j 1`, with this section too | 57.2 s | 164.9 G | 11.5 GB |
 
+Both tables are from before the faster engine of the seventh round. With it,
+on the cloud machine, `before` being PR 14 with the same engine:
+
+| Run | Wall | Checking | User | Peak RSS |
+|---|---:|---:|---:|---:|
+| `-j 4`, before | 30.0 and 37.0 s | 26.6 and 28.0 s | 89 and 94 s | 12.2 GB |
+| `-j 4`, now | 28.9 and 28.3 s | 20.8 and 20.3 s | 91 and 89 s | 12.1 GB |
+| `-j 6`, before | 37.3 s | 29.7 s | 100 s | 11.9 GB |
+| `-j 6`, now | 31.4 s | 24.2 s | 105 s | 11.9 GB |
+
+The rest of the wall time is loading, which here depends on how much of the
+file is still in memory: 3.4 s in the first run and 7 to 9 s in the others.
+At `-j 8` both need about 14 GB, and some runs are killed on this machine.
+The `-j 1` counts by callgrind equal those of PR 14 within 0.01% on init and
+m2.
+
 The runs of neighbours above are part of the difference in the first table. Without them,
 the changes of this section took one run from 46.2 to 43.0 s.
 
-`scripts/compare_jobs.py` at `-j 3` and `-j 8` found no difference from `-j 1`
-in the 1,085 tests outside `perf/`, and all 1,137 tests are right at `-j 1`
-and `-j 4`. On init and std, the thread's copies equal those of `find_copies`
-for every node, and `--verify-shallow 1` and `--verify-fresh 1` at `-j 4` found no
-mismatch.
+`scripts/compare_jobs.py` found no difference from `-j 1` in the 1,167 tests
+outside `perf/`, and all 1,219 tests are right at `-j 1`, `-j 4` and `-j 8`.
+On init and std, the thread's copies equal those of `find_copies` for every
+node, and `--verify-shallow 1` and `--verify-fresh 1` at `-j 4` found no
+mismatch on init, std and mathlib. For the reader, 213,540 damaged versions of
+one small export (29 bytes put in or exchanged at every place of each kind of
+line, and random damage) and 510 of a 120 MB one were loaded with one thread
+and with several: the parallel loader took none that `-j 1` refuses, and the
+terms of the others were equal.
 
 ## Verification
 
