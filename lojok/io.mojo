@@ -1,4 +1,6 @@
 from std.ffi import external_call, c_int
+from std.os import getenv, setenv
+from std.sys import argv, exit
 
 comptime BytePtr = Pointer[UInt8, ImmUntrackedOrigin]
 
@@ -7,6 +9,11 @@ comptime _SEEK_END = 2
 comptime _PROT_READ = 1
 comptime _MAP_PRIVATE = 2
 comptime _MADV_SEQUENTIAL = 2
+
+
+# Where to map a file if nothing is there: past the largest array of nodes
+# (store.NODES_AT). Under valgrind a large file would take the nodes' place.
+comptime _FILE_AT = 1 << 37
 
 
 struct MappedFile(Movable):
@@ -28,7 +35,7 @@ struct MappedFile(Movable):
         var addr = 0
         if size > 0:
             addr = external_call["mmap", Int](
-                Int(0), size, c_int(_PROT_READ), c_int(_MAP_PRIVATE), fd, Int(0)
+                _FILE_AT, size, c_int(_PROT_READ), c_int(_MAP_PRIVATE), fd, Int(0)
             )
             if addr == -1:
                 _ = external_call["close", c_int](fd)
@@ -70,6 +77,7 @@ def thread_cpu_ns() -> Int:
 
 comptime _PROT_RW = 3
 comptime _MAP_ANON_NORESERVE = 0x02 | 0x20 | 0x4000
+comptime _MAP_FIXED_NOREPLACE = 0x100000
 comptime _MADV_DONTNEED = 4
 comptime _MADV_HUGEPAGE = 14
 
@@ -88,8 +96,54 @@ def reserve(bytes: Int) raises -> Int:
     return addr
 
 
+def reserve_at(at: Int, bytes: Int) raises:
+    """reserve, at a given address where nothing is mapped yet."""
+    var addr = external_call["mmap", Int](
+        at, bytes, c_int(_PROT_RW), c_int(_MAP_ANON_NORESERVE | _MAP_FIXED_NOREPLACE), c_int(-1), Int(0)
+    )
+    if addr != at:
+        raise Error("resource: cannot reserve memory")
+    if bytes >= (1 << 21):
+        _ = external_call["madvise", c_int](addr, bytes, c_int(_MADV_HUGEPAGE))
+
+
+comptime _RESTARTS = "LOJOK_RESTARTS"
+comptime _MAX_RESTARTS = 20
+
+
+def restart():
+    """Run this program again with the same arguments, for a new memory
+    layout: the allocator maps memory at random addresses before main runs,
+    and may have taken the place `reserve_at` needs. Returns if that did
+    not help 20 times, or if the program can't be started."""
+    var tries = 0
+    try:
+        tries = Int(getenv(_RESTARTS, "0"))
+    except:
+        return
+    if tries >= _MAX_RESTARTS or not setenv(_RESTARTS, String(tries + 1)):
+        return
+    var words = List[String]()
+    for a in argv():
+        words.append(String(a))
+    var ptrs = List[Int]()
+    for i in range(len(words)):
+        ptrs.append(Int(words[i].as_c_string_span().ptr()))
+    ptrs.append(0)
+    var exe = String("/proc/self/exe")
+    _ = external_call["execv", c_int](exe.as_c_string_span().ptr(), ptrs.unsafe_ptr())
+    _ = words
+
+
 def release(addr: Int, bytes: Int):
     _ = external_call["munmap", c_int](addr, bytes)
+
+
+def release_pages(addr: Int, bytes: Int):
+    """Empty pages of `reserve`: they read as zeros again."""
+    if external_call["madvise", c_int](addr, bytes, c_int(_MADV_DONTNEED)) != 0:
+        print("resource: cannot clear memory")
+        exit(3)
 
 
 def drop_pages(addr: Int, bytes: Int):

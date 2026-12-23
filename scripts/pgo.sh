@@ -21,12 +21,24 @@ lib="$(.venv/bin/python -c 'import modular, os; print(os.path.join(list(modular.
 
 # Mojo's IR can carry attributes newer than the LLVM that reads it; they are
 # optimisation hints, so dropping them is safe.
-.venv/bin/mojo build -O3 -I "$root" --emit llvm main.mojo -o "$work/raw.ll"
+# Mojo's library picks vector widths by processor, and a profile only fits code
+# with the same ones. So every machine that can run it builds for x86-64-v3,
+# which the profile is trained for and callgrind can count.
+cpu=()
+if [[ "$(uname -m)" == x86_64 ]] && grep -qw avx2 /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo; then
+  cpu=(--target-cpu x86-64-v3)
+fi
+# shellcheck disable=SC2086
+.venv/bin/mojo build -O3 -I "$root" "${cpu[@]}" ${MOJO_FLAGS:-} --emit llvm main.mojo -o "$work/raw.ll"
+# The features that are switched off only make LLVM add instructions that some
+# processors run faster with.
+tuning=-false-deps-lzcnt,-false-deps-tzcnt,-false-deps-popcnt,-vzeroupper,-slow-3ops-lea
 # Newer LLVM also dropped the size operand of the lifetime intrinsics; -1
 # is "unknown size" to an older one.
 sed -E -e 's/ nocreateundeforpoison//g' \
   -e 's/^(declare void @llvm\.lifetime\.(start|end)\.p0)\(ptr/\1(i64 immarg, ptr/' \
   -e 's/(call void @llvm\.lifetime\.(start|end)\.p0)\(ptr/\1(i64 -1, ptr/g' \
+  -e "s/(\"target-features\"=\"[^\"]*)\"/\1,$tuning\"/" \
   "$work/raw.ll" > "$work/lojok.ll"
 
 link=(-L"$lib" -lKGENCompilerRTShared -lAsyncRTMojoBindings -lm -lgmp -Wl,-rpath,"$lib")
@@ -34,11 +46,19 @@ if stdcxx="$(cc -print-file-name=libstdc++.so.6 2>/dev/null)" && [[ "$stdcxx" ==
   link+=(-Wl,--disable-new-dtags -Wl,-rpath,"$(dirname "$stdcxx")")
 fi
 
+# Chosen by callgrind counts, see docs/m7-instructions.md.
+late='function(sink,instcombine<no-verify-fixpoint>,simplifycfg)'
+llc_flags=(-O3 -filetype=obj -relocation-model=pic -non-global-value-max-name-size=1000000
+  -tail-dup-size=32 -tail-dup-placement-threshold=32 -tail-dup-placement-aggressive-threshold=40
+  -disable-cgp-select2branch -disable-machine-licm -disable-constant-hoisting
+  -split-threshold-for-reg-with-hint=100 -enable-ext-tsp-block-placement -pre-RA-sched=list-burr)
+
 compile() {  # compile IR-FILE OBJ OPT-FLAGS...
   local ll="$1" obj="$2"
   shift 2
   # shellcheck disable=SC2086
-  if ! opt -passes='default<O3>' ${OPT_FLAGS:-} "$@" "$ll" -o "$work/opt.bc" 2> "$work/opt.err"; then
+  if ! opt -S -passes="default<O3>,$late" ${OPT_FLAGS:-} "$@" "$ll" \
+    -o "$work/opt.ll" 2> "$work/opt.err"; then
     cat "$work/opt.err" >&2
     return 1
   fi
@@ -47,7 +67,8 @@ compile() {  # compile IR-FILE OBJ OPT-FLAGS...
   if [[ "$stale" -gt 0 ]]; then
     echo "pgo: $stale functions changed since the profile was trained; run scripts/pgo-train.sh" >&2
   fi
-  llc -O3 -filetype=obj -relocation-model=pic "$work/opt.bc" -o "$obj"
+  .venv/bin/python scripts/sink_addresses.py "$work/opt.ll" "$work/sunk.ll"
+  llc "${llc_flags[@]}" "$work/sunk.ll" -o "$obj"
 }
 
 case "$mode" in

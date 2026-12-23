@@ -113,6 +113,7 @@ scripts/pgo-train.sh                # retrain pgo/lojok.profdata with nixpkgs' L
 build/lojok --prelude-digests FILE  # digests of the file's native operations
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
 scripts/gen_prelude_tests.py        # rewrite tests/prelude
+scripts/gen_key_tests.py tests/keys  # rewrite tests/keys
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker for the file's format (cached)
 scripts/gen_challenge.py [PROBLEM...]    # Lean Kernel Challenge examples -> tests/generated/challenge
 scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecker v4.37.0

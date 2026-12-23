@@ -122,7 +122,10 @@ struct _Commit:
         self._operands(c, st)
         stats.phase_ns[2] += monotonic_ns() - t
         t = monotonic_ns()
-        st[].finish_range(Int(e0), Int(self.next_e))
+        try:
+            st[].finish_range(Int(e0), Int(self.next_e))
+        except why:
+            raise why.error()
         st[].count = Int(self.next_e)
         stats.phase_ns[3] += monotonic_ns() - t
         t = monotonic_ns()
