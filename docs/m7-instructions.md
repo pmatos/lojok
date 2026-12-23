@@ -63,6 +63,57 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Longer sessions on 2026-12-23
+
+A count of every table's lookups, misses and probes on mathlib at `-j 1`
+showed three things.
+
+- The hash tables that make values unique were nearly empty: 1 of 14 slots
+  held a closure, 1 of 44 a value, 1 of 129 a suspended evaluation. All their
+  pages were in use all the same.
+- Sessions ended because of their 2^25 spine items, with 10 million values
+  out of a possible 32 million. That gave 7 sessions, and each one starts
+  with empty caches.
+- Direct-mapped caches lose little to collisions. All of them twice as large
+  saves 0.8% of the steps for 1.7 GB. `evp`, `lltab`, `lvtab` and `projtab`
+  eight times as large, with `eqtab` and `trimtab` four times, saves 0.45%.
+
+So the tables start smaller, `etab` fills up to three quarters, three rarely
+missed caches (`deltab`, `insttab`, `ctytab`) are a half or a quarter as
+large, and the memory goes into sessions of 3 * 2^25 spine items
+(`LOJOK_X_ITEMS`) or 2^25 environments. Mathlib then takes 3 sessions. The
+level list cache is four times as large and `evp` twice.
+
+| Mathlib | Before | After |
+|---|---:|---:|
+| Steps, `-j 1` | 251.5 M | 244.4 M |
+| Instructions, `-j 1`, callgrind | 109.1 G | 107.5 G |
+| Peak anonymous memory, `-j 1` | 11.3 GB | 11.7 GB |
+| Peak anonymous memory, `-j 4` | 11.8 GB | 9.5 GB |
+| Peak anonymous memory, `-j 6` | 11.6 GB | 9.7 GB |
+
+The steps are those of a build before the last two cache sizes. init, std and
+m2 fit in one session, so they gain nothing (init +0.25%, m2 the same).
+Workers keep their session length, 2^25 spine items shared between them, and
+only get the smaller tables. The longer sessions stay within the old limits
+on ids. `envs` has room for 2^28 records, twice what it had, because `etab`
+may now hold up to 2^27 * 3/4 of them.
+
+More would save little and need more than the 15 GB of the arena's machine:
+sessions half as long cost 2.8% of the steps, and two sessions run out of
+memory.
+
+The idea to spend memory on shorter probe chains is from lean-meat's public
+description in the arena. Its other ideas on that list give nothing here:
+
+- Shorter probe chains by themselves: all tables together took 15 million
+  extra probes on mathlib, about 0.1% of the instructions.
+- Digests of number literals and vector instructions for bitwise operations:
+  hashing literals doesn't show in the profile, and mathlib has next to no
+  large bitwise operations. Multiplying large numbers is 0.6%.
+- Exact keys for comparisons, and keys for short substitutions without a copy:
+  lojok has both. A substitution's levels are compared in place.
+
 ### Status on 2026-12-23, sixth round
 
 Measured like the fifth round, with the profile trained on m2, the slice of
@@ -1103,10 +1154,11 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   fixed, and a fallback count above zero on mathlib is now treated as a
   bug.
 - **Sessions.** Values and caches live for a session of up to 31/32 of
-  2^25 values and 2^25 spine items (2^24 values until 2026-11-30). With
+  2^25 values, 3 * 2^25 spine items and 2^25 environments. With
   N worker threads each worker gets 2^(25 − ⌈log2 N⌉) values, at least
-  2^20. A cache entry may serve any later-checked declaration: it is a
-  definitional fact about constants that the declaration can already see.
+  2^20, and as many spine items. A cache entry may serve any later-checked
+  declaration: it is a definitional fact about constants that the declaration
+  can already see.
 - **Derived rules** (on by default, `LOJOK_X_RULES=0` turns them off). A definition
   unfolded 32 times in a session gets a decision tree of constructor
   guards with reducts at the leaves. Reduction commutes with
@@ -1156,8 +1208,8 @@ Tried and rejected:
   reference engine's and the level memo's. The flags select one mode
   each; the last one given wins, so shallow and fresh are separate runs.
 - Sessions end at 31/32 of their value limit or at the spine limit
-  (`LOJOK_X_VSLACK`, default 32; `LOJOK_X_SPX`, default 0), which keeps
-  every table at its initial size. On 2026-11-30 the human raised the
+  (`LOJOK_X_VSLACK`, default 32; `LOJOK_X_ITEMS`, default 3 with one thread,
+  in units of 2^25), which keeps every table at its initial size. On 2026-11-30 the human raised the
   memory target to 12 GB, later 24 GB, and adopted sessions of 2^25
   values (Roadmap D6). Measured on mathlib at `-j 1` before that ruling:
 

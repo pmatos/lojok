@@ -114,7 +114,11 @@ comptime MAX_STACK = 1 << 26
 # byte shuffles in FastChecker.packs
 comptime PACKS = 5 * 16
 comptime MAX_RECS = 1 << 29
-comptime MAX_ENVS = 1 << 27
+comptime MAX_ENVS = 1 << 28
+# environments from which etab does not grow any more
+comptime ENV_LIMIT = 1 << 26
+# environments that end a session
+comptime SESSION_ENVS = 1 << 25
 comptime MAX_SUBS: UInt32 = 1 << 20
 
 # derived rules: a definition unfolded HOT times in a session gets a rule
@@ -524,7 +528,8 @@ struct Slot1(TrivialRegisterPassable):
 
 
 struct Tab1(Movable):
-    """Tab with one 64-bit key: 16-byte slots."""
+    """Tab with one 64-bit key: 16-byte slots, of which up to three quarters
+    are used."""
 
     var slots: ZArr[Slot1]
     var mask: Int
@@ -537,15 +542,15 @@ struct Tab1(Movable):
         self.slots = ZArr[Slot1](n)
         self.mask = n - 1
         self.shift = UInt64(32 - log2)
-        self.room = n // 2
+        self.room = n // 4 * 3
 
     def reset(mut self):
-        if self.room < (self.mask + 1) // 2:
+        if self.room < (self.mask + 1) // 4 * 3:
             self.slots.zero()
-            self.room = (self.mask + 1) // 2
+            self.room = (self.mask + 1) // 4 * 3
 
     def count(self) -> Int:
-        return (self.mask + 1) // 2 - self.room
+        return (self.mask + 1) // 4 * 3 - self.room
 
     @always_inline
     def find(self, a: UInt64) -> Int:
@@ -587,7 +592,7 @@ struct Tab1(Movable):
         self.slots.keep = old.keep
         self.mask = n - 1
         self.shift -= 1
-        self.room += n // 4
+        self.room += n // 8 * 3
         for j in range(len(old)):
             var o = old.unsafe_get(j)
             if o.val != 0:
@@ -843,25 +848,25 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     comptime O_INFTAB = Self.O_EVTAB - _room(24 << Self.L_INFTAB)
     comptime L_LVTAB = 16 + Self.XS
     comptime O_LVTAB = Self.O_INFTAB - _room(24 << Self.L_LVTAB)
-    comptime L_LLTAB = 16 + Self.XS
+    comptime L_LLTAB = 18 + Self.XS
     comptime O_LLTAB = Self.O_LVTAB - _room(24 << Self.L_LLTAB)
     comptime L_EQTAB = 20 + Self.XS
     comptime O_EQTAB = Self.O_LLTAB - _room(24 << Self.L_EQTAB)
     comptime L_FAILTAB = 18 + Self.XS
     comptime O_FAILTAB = Self.O_EQTAB - _room(24 << Self.L_FAILTAB)
-    comptime L_DELTAB = 20 + Self.XS
+    comptime L_DELTAB = 18 + Self.XS
     comptime O_DELTAB = Self.O_FAILTAB - _room(24 << Self.L_DELTAB)
-    comptime L_CTYTAB = 20 + Self.XS
+    comptime L_CTYTAB = 19 + Self.XS
     comptime O_CTYTAB = Self.O_DELTAB - _room(24 << Self.L_CTYTAB)
     comptime L_RHSTAB = 16 + Self.XS
     comptime O_RHSTAB = Self.O_CTYTAB - _room(24 << Self.L_RHSTAB)
-    comptime L_INSTTAB = 20 + Self.XS
+    comptime L_INSTTAB = 18 + Self.XS
     comptime O_INSTTAB = Self.O_RHSTAB - _room(24 << Self.L_INSTTAB)
     comptime L_CLTAB = 18 + Self.XS
     comptime O_CLTAB = Self.O_INSTTAB - _room(24 << Self.L_CLTAB)
     comptime L_TRIMTAB = 20 + Self.XS
     comptime O_TRIMTAB = Self.O_CLTAB - _room(24 << Self.L_TRIMTAB)
-    comptime L_EVP = 20 + Self.XS
+    comptime L_EVP = 20 + Self.XS + (1 if Self.ONE else 0)
     comptime O_EVP = Self.O_TRIMTAB - _room(32 << Self.L_EVP)
     comptime L_ZETATAB = 18 + Self.XS
     comptime O_ZETATAB = Self.O_EVP - _room(24 << Self.L_ZETATAB)
@@ -1064,7 +1069,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var dunf2: Dict[UInt32, Int]
     var st: List[Int]
     var fallbacks: Int
-    var x_spx: Int
+    var item_cap: Int
+    """How many spine items end a session."""
     var val_cap: Int
     var why: String
     """What the last Fault was about."""
@@ -1106,6 +1112,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         while (1 << lg) < self.loaded:
             lg += 1
         var tl = max(12, min(self.x_session + 1, lg + 2))
+        # a worker's sessions hold a third as much for their number of values
+        var less = 0 if Self.ONE else 1
         self.x_rules = String(getenv("LOJOK_X_RULES")) != "0"
         self.fv_on = False
         self.fv_depth = 0
@@ -1149,20 +1157,21 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.n_rule_checks = 0
         self.s = tc[].s
         self.vals = Recs[VRec](MAX_VALUES)
-        self.vtab = Tab[](tl)
+        self.vtab = Tab[](tl - 2 - less)
         self.sps = Recs[SpRec](MAX_SPINE_ID)
         self.sp_items = Recs[UInt32](MAX_ITEMS)
-        self.sp_slots = ZArr[UInt64](1 << (tl - 2))
-        self.sp_mask = (1 << (tl - 2)) - 1
-        self.sp_shift = UInt64(32 - (tl - 2))
+        var sl = tl - 1 - less
+        self.sp_slots = ZArr[UInt64](1 << sl)
+        self.sp_mask = (1 << sl) - 1
+        self.sp_shift = UInt64(32 - sl)
         self.sp_tail = ZArr[SIMD[DType.uint32, 4]](4)
         for i in range(4):
             for j in range(i + 1):
                 self.sp_tail.unsafe_get(i)[j] = 0xFFFF_FFFF
         self.clos = Recs[CRec](MAX_RECS)
-        self.ctab = Tab[LOW2](tl - 1)
+        self.ctab = Tab[LOW2](tl - 2 - less)
         self.lzs = Recs[ZRec](MAX_RECS)
-        self.ztab = Tab[LOW2](tl - 3)
+        self.ztab = Tab[LOW2](tl - 6)
         self.envs = {}
         self.esize = {}
         self.etab = Tab1(tl)
@@ -1268,8 +1277,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.st = List[Int](length=16, fill=0)
         self.fallbacks = 0
         self.why = String()
-        self.x_spx = env_int("LOJOK_X_SPX", 0)
-        # end a session before the value table reaches half load and doubles
+        self.item_cap = env_int("LOJOK_X_ITEMS", 3 if Self.ONE else 1) << self.x_session
         self.val_cap = (1 << self.x_session) - (1 << self.x_session) // env_int("LOJOK_X_VSLACK", 32)
 
     # ------------------------------------------------------------------
@@ -1353,8 +1361,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def begin(mut self, d: Decl) raises Fault:
         """Start a declaration. Values and caches persist across the
         declarations of a session (see docs/m7-instructions.md); the session
-        starts again once it holds 2^x_session values (LOJOK_X_SESSION)."""
-        if len(self.vals) == 0 or len(self.vals) > self.val_cap or len(self.u_poff) > Int(MAX_SUBS) // 2 or len(self.sp_items) > (1 << (self.x_session + self.x_spx)):
+        starts again once it holds about 2^x_session values (LOJOK_X_SESSION)
+        or item_cap spine items (LOJOK_X_ITEMS), or SESSION_ENVS environments."""
+        if len(self.vals) == 0 or len(self.vals) > self.val_cap or len(self.u_poff) > Int(MAX_SUBS) // 2 or len(self.sp_items) > self.item_cap or len(self.envs) > SESSION_ENVS:
             if self.prof_fd >= 0:
                 var i0 = self._instr()
                 self.begin_session()
@@ -1846,7 +1855,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         to.unsafe_offset(full).unsafe_store(last)
         self.sp_items.n = o + full + 4
         self.sp_slots.unsafe_set(slot, (h << 32) | UInt64(id))
-        if id * 2 > self.sp_mask:
+        if id * 8 > self.sp_mask * 5:
             self._grow_spines()
         return UInt32(id)
 
@@ -2061,8 +2070,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     @no_inline
     def _grow_envs(mut self) raises Fault:
-        # the records of a full table fit in envs
-        if len(self.envs) >= MAX_ENVS // 2:
+        # a full table has fewer than 2 * ENV_LIMIT records, half of what fits
+        # in envs. A caught fault can add more, one at a time.
+        if len(self.envs) >= ENV_LIMIT:
             raise self.fault("environment limit")
         self.etab._grow()
 
