@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Check lojok's multiplication, division, gcd and powers against Python's.
+"""Check lojok's arithmetic on natural numbers against Python's.
 
     scripts/test_nat.py [--seed N] [--rounds N]
 
-A wrong digit in lojok/bignum.mojo or lojok/transform.mojo can make lojok
-accept a wrong proof. Random numbers rarely reach the carries and quotient
+A wrong digit in lojok/nat.mojo, lojok/bignum.mojo or lojok/transform.mojo
+can make lojok accept a wrong proof. Random numbers rarely reach the carries and quotient
 corrections where such code goes wrong, so most of the operands here are
 built from limbs at the ends of their range, and most dividends are a
 multiple of the divisor give or take a little. Sizes surround the thresholds
@@ -12,6 +12,7 @@ between algorithms. The numbers depend only on the seed.
 """
 
 import argparse
+import itertools
 import math
 import pathlib
 import random
@@ -64,6 +65,17 @@ def divisions(rng, a, b):
     yield (b << k) - 1, b
     yield max((b << k) - number(rng, 1), 0), b
     yield ((b >> (b.bit_length() // 2)) << (b.bit_length() // 2 + k)) - 1, b
+
+
+def sums(rng, rounds):
+    """Additions and subtractions, many with a carry through every limb."""
+    for _ in range(rounds * 500):
+        a, b = number(rng, rng.choice(SMALL)), number(rng, rng.choice(SMALL))
+        top = 1 << 64 * rng.randint(1, 17)
+        for x, y in ((a, b), (b, a), (a, 0), (0, a), (a, a), (a, a + 1), (a + 1, a), (top - 1, a), (a, max(top - a, 0)), (a, max(top - a - 1, 0))):
+            yield "+", x, y, x + y
+            yield "-", x, y, max(x - y, 0)
+            yield "-", x + y, y, x
 
 
 def cases(rng, rounds):
@@ -121,7 +133,9 @@ def main():
     checker = ROOT / "build" / "check_nat"
     subprocess.run([ROOT / "scripts" / "build.sh", checker, "tests/nat/check.mojo"], check=True)
     with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
-        for op, a, b, r in cases(random.Random(args.seed), args.rounds):
+        for op, a, b, r in itertools.chain(
+            cases(random.Random(args.seed), args.rounds), sums(random.Random(args.seed), args.rounds)
+        ):
             f.write(f"{op} {a:x} {b:x} {r:x}\n")
         f.flush()
         sys.exit(subprocess.run([checker, f.name]).returncode)

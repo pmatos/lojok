@@ -5,7 +5,7 @@
 
 from std.sys import argv, exit
 
-from lojok.nat import nat_cmp, nat_div, nat_gcd, nat_mod, nat_mul, nat_pow
+from lojok.nat import nat_add, nat_cmp, nat_div, nat_gcd, nat_mod, nat_mul, nat_pow, nat_sub
 
 
 def parse(s: Span[UInt8, _]) -> List[UInt64]:
@@ -46,6 +46,10 @@ def main() raises:
             got = nat_mod(a, b)
         elif op == UInt8(ord("g")):
             got = nat_gcd(a, b)
+        elif op == UInt8(ord("+")):
+            got = nat_add(a, b)
+        elif op == UInt8(ord("-")):
+            got = nat_sub(a, b)
         else:
             got = nat_pow(a, b[0] if len(b) > 0 else 0)
         if nat_cmp(got, want) != 0:
