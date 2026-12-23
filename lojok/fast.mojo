@@ -713,8 +713,9 @@ struct FastChecker[V: Bool](Movable):
 
     def __init__(out self, tc: TPtr, workers: Int = 1):
         self.tc = tc
-        # one checker gets 2^25-value sessions and caches four times the base; workers
-        # share that budget, so memory does not grow with the thread count
+        # one checker gets 2^25-value sessions and caches four times the base
+        # (the two busiest eight times); workers share that budget, so memory
+        # does not grow with the thread count
         var wk = 0
         while (1 << wk) < workers:
             wk += 1
@@ -784,8 +785,8 @@ struct FastChecker[V: Bool](Movable):
         self.u_ll = List[UInt32]()
         self.utab = Tab(6)
         self.l_type = List[UInt32]()
-        self.evtab = Cache(22 + xs)
-        self.inftab = Cache(21 + xs)
+        self.evtab = Cache(22 + xs + (1 if workers <= 1 else 0))
+        self.inftab = Cache(21 + xs + (1 if workers <= 1 else 0))
         self.lvtab = Cache(16 + xs)
         self.lltab = Cache(16 + xs)
         self.eqtab = Cache(20 + xs)
