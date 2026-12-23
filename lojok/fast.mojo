@@ -13,7 +13,7 @@ that made it.
 """
 
 from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
-from std.memory import bitcast, pack_bits
+from std.memory import bitcast, pack_bits, unsafe_memset_zero
 from std.os import getenv
 from std.ffi import external_call
 from std.sys import CompilationTarget, size_of
@@ -21,7 +21,7 @@ from std.sys._assembly import inlined_assembly
 from std.time import perf_counter_ns
 
 from std.sys import exit
-from lojok.io import reserve, release
+from lojok.io import reserve, release, populate
 from lojok.env import Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_CTOR, D_INDUCT, D_REC, HINT_REGULAR
 from lojok.expr import has_loose_bvar, level_list_items, has_lparam, show
 from lojok.kernel import TypeChecker, L_TRUE, L_FALSE, L_UNDEF, R_CONTINUE, R_UNKNOWN, R_EQUAL, R_DIFF
@@ -81,6 +81,8 @@ comptime CHEAP_PROBE_BUDGET = 1024
 comptime PAST = 4
 comptime MAX_SPINE_ID = 1 << 28
 comptime MAX_ITEMS = 1 << 32
+# loaded nodes from which workers get all pages of their tables at once
+comptime OWN_PAGES_NODES = 1 << 22
 # argument words on the evaluation stack
 comptime MAX_STACK = 1 << 28
 comptime MAX_RECS = 1 << 29
@@ -102,7 +104,7 @@ comptime N_LEAF: UInt8 = 1
 comptime N_SPLIT: UInt8 = 2
 
 
-def _env_int(name: StringSlice, dflt: Int) -> Int:
+def env_int(name: StringSlice, dflt: Int) -> Int:
     var s = String(getenv(String(name)))
     if s.byte_length() == 0:
         return dflt
@@ -156,9 +158,12 @@ struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
 
     var p: Pointer[Self.T, MutUntrackedOrigin]
     var n: Int
+    var keep: Bool
+    """Whether zero() clears the memory in place (see keep_pages)."""
 
     def __init__(out self, n: Int):
         self.n = n
+        self.keep = False
         self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(n * size_of[Self.T]()))
 
     def __deinit__(deinit self):
@@ -175,11 +180,22 @@ struct ZArr[T: TrivialRegisterPassable](Movable, Sized):
     def unsafe_set(self, i: Int, v: Self.T):
         self.p[unsafe_offset=i] = v
 
+    def keep_pages(mut self):
+        """For an array that is still all zero, of a checker that runs beside
+        others: get its pages now, and keep them. A page that is first read
+        and then written costs two faults, and the second one interrupts
+        every CPU that runs a thread of this process."""
+        self.keep = True
+        populate(Int(self.p), self.n * size_of[Self.T]())
+
     @no_inline
     def zero(mut self):
         """All records zero again. A large array gets fresh memory, whose
         pages the system zeroes when they are first touched."""
         var bytes = self.n * size_of[Self.T]()
+        if self.keep:
+            unsafe_memset_zero(self.p, self.n)
+            return
         if bytes > (1 << 16):
             release(Int(self.p), bytes)
             self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(bytes))
@@ -335,6 +351,7 @@ struct Tab(Movable):
         var n = (self.mask + 1) * 2
         var old = self.slots^
         self.slots = ZArr[Slot](n)
+        self.slots.keep = old.keep
         self.mask = n - 1
         self.shift -= 1
         for j in range(len(old)):
@@ -406,6 +423,7 @@ struct Tab1(Movable):
         var n = (self.mask + 1) * 2
         var old = self.slots^
         self.slots = ZArr[Slot1](n)
+        self.slots.keep = old.keep
         self.mask = n - 1
         self.shift -= 1
         for j in range(len(old)):
@@ -747,6 +765,9 @@ struct FastChecker[V: Bool](Movable):
     var dummy: UInt32
     var accepts: Int
     var n_session_resets: Int
+    var own_pages: Bool
+    """Whether to call keep_pages: only for one of several workers, and for
+    an input large enough to fill the tables."""
     var prof_ns: Int
     var prof_fd: Int
     var prof_buf: List[UInt64]
@@ -769,12 +790,13 @@ struct FastChecker[V: Bool](Movable):
         var wk = 0
         while (1 << wk) < workers:
             wk += 1
-        var xs = _env_int("LOJOK_X_CSCALE", 2 if workers <= 1 else 0)
-        self.x_session = _env_int("LOJOK_X_SESSION", max(20, 25 - wk))
+        var xs = env_int("LOJOK_X_CSCALE", 2 if workers <= 1 else 0)
+        self.x_session = env_int("LOJOK_X_SESSION", max(20, 25 - wk))
         # the big tables start at about the size a session of this input
         # reaches, so they are not rehashed while they grow
         var lg = 0
-        while (1 << lg) < tc[].s[].count:
+        self.loaded = min(tc[].s[].count, tc[].s[].num_reps)
+        while (1 << lg) < self.loaded:
             lg += 1
         var tl = max(12, min(self.x_session + 1, lg + 2))
         self.x_rules = String(getenv("LOJOK_X_RULES")) != "0"
@@ -869,7 +891,6 @@ struct FastChecker[V: Bool](Movable):
         self.cltab = Cache(18 + xs)
         self.scope = ZArr[UInt32](SCOPE)
         self.depth = 0
-        self.loaded = min(tc[].s[].count, tc[].s[].num_reps)
         self.sup_p = Cache(4 + xs)
         self.masks = tc[].s[].masks
         self.reps = tc[].s[].reps
@@ -912,6 +933,7 @@ struct FastChecker[V: Bool](Movable):
         self.dummy = NONE
         self.accepts = 0
         self.n_session_resets = 0
+        self.own_pages = workers > 1 and self.loaded >= OWN_PAGES_NODES
         var pe = String(getenv("LOJOK_FAST_PROF"))
         self.prof_fd = -1
         self.prof_buf = List[UInt64](length=16, fill=0)
@@ -931,15 +953,17 @@ struct FastChecker[V: Bool](Movable):
         self.fallbacks = 0
         self.ll_buf = List[UInt32](capacity=16)
         self.why = String()
-        self.x_spx = _env_int("LOJOK_X_SPX", 0)
+        self.x_spx = env_int("LOJOK_X_SPX", 0)
         # end a session before the value table reaches half load and doubles
-        self.val_cap = (1 << self.x_session) - (1 << self.x_session) // _env_int("LOJOK_X_VSLACK", 32)
+        self.val_cap = (1 << self.x_session) - (1 << self.x_session) // env_int("LOJOK_X_VSLACK", 32)
 
     # ------------------------------------------------------------------
     # per-declaration state
 
     def begin_session(mut self) raises Fault:
         """Drop every value and cache: a new session."""
+        if self.own_pages and self.n_session_resets == 0:
+            self.keep_pages()
         self.vals.clear()
         self.vtab.reset()
         self.sps.clear()
@@ -1008,6 +1032,23 @@ struct FastChecker[V: Bool](Movable):
         self.b_id0.clear()
         self.b_node.clear()
         self.n_session_resets += 1
+
+    def keep_pages(mut self):
+        """ZArr.keep_pages for the large tables that every session fills."""
+        self.vtab.slots.keep_pages()
+        self.sp_slots.keep_pages()
+        self.ctab.slots.keep_pages()
+        self.ztab.slots.keep_pages()
+        self.etab.slots.keep_pages()
+        self.evtab.slots.keep_pages()
+        self.inftab.slots.keep_pages()
+        self.eqtab.slots.keep_pages()
+        self.deltab.slots.keep_pages()
+        self.ctytab.slots.keep_pages()
+        self.insttab.slots.keep_pages()
+        self.trimtab.slots.keep_pages()
+        self.evp.slots.keep_pages()
+        self.infp.slots.keep_pages()
 
     def begin(mut self, d: Decl) raises Fault:
         """Start a declaration. Values and caches persist across the

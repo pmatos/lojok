@@ -72,6 +72,7 @@ comptime _PROT_RW = 3
 comptime _MAP_ANON_NORESERVE = 0x02 | 0x20 | 0x4000
 comptime _MADV_DONTNEED = 4
 comptime _MADV_HUGEPAGE = 14
+comptime _MADV_POPULATE_WRITE = 23
 
 
 def reserve(bytes: Int) raises -> Int:
@@ -100,3 +101,9 @@ def drop_pages(addr: Int, bytes: Int):
     var stop = (addr + bytes) // page * page
     if stop > start:
         _ = external_call["madvise", c_int](start, stop - start, c_int(_MADV_DONTNEED))
+
+
+def populate(addr: Int, bytes: Int):
+    """Get writable pages for all of a reserved range at once. A kernel that
+    cannot do it (before Linux 5.14) gets them on first use, as usual."""
+    _ = external_call["madvise", c_int](addr, bytes, c_int(_MADV_POPULATE_WRITE))

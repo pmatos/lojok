@@ -74,8 +74,48 @@ end, so the parallel checker terminates whenever the sequential one does.
   error, never with a wrong verdict. The largest seen so far needs 197 M,
   on con-leche under `--verify-shallow 1`.
 - The roadmap's "work stealing" is a shared counter over the declarations
-  in file order. Every worker takes the next one, so no partition is fixed
-  in advance.
+  in file order. Every worker takes the next run of them (see below), so no
+  partition is fixed in advance.
+
+### Runs of neighbours (2026-12-23)
+
+Since M7 the caches live for a session of declarations, not for one, so it
+matters which worker checks what. Workers took one declaration at a time,
+which gave each of them every eighth declaration and a cold cache for work
+that a neighbour had just done. A worker now takes a **run** of up to 1,024
+neighbouring declarations (`LOJOK_X_RUN`). A run is never longer than the
+remaining declarations divided by four times the worker count, so the last
+ones are short. Each worker still goes forward in file order, so a cached
+fact serves only later declarations, as before.
+
+Mathlib (Lean 4.38.0-rc1) on a cloud machine with 4 CPUs, build without a
+profile. A step is one evaluation, inference or reduction that no cache
+answered:
+
+| Run | Steps | Over `-j 1` | Values made |
+|---|---:|---:|---:|
+| `-j 1` | 206.3 M | | 71.8 M |
+| `-j 8`, 1 (before) | 289.9 M | +41% | 109.2 M |
+| `-j 8`, 64 | 258.3 M | +25% | 95.3 M |
+| `-j 8`, 256 | 247.9 M | +20% | 90.7 M |
+| `-j 8`, 1,024 | 239.2 M | +16% | 86.6 M |
+| `-j 8`, 4,096 | 234.1 M | +14% | 84.5 M |
+| `-j 8`, 16,384 | 232.1 M | +13% | 83.3 M |
+| `-j 1` with a worker's session and cache sizes | 228.3 M | +11% | 81.9 M |
+
+The last row is what runs can reach at best: the rest is that eight workers
+share the memory budget, so each has smaller sessions and caches. That run
+took no more CPU time than `-j 1` with the large ones (170 and 177 s, one
+run each on a noisy machine). So sharing one set of caches between the
+workers, a much larger change that also needs a new soundness argument, was
+not tried.
+
+**Pages.** A table's page was read before it was written, which cost two
+faults, and the second one interrupts every CPU that runs a worker. A new
+session also gave its tables back and took fresh ones. On inputs of at least
+4 M expressions a worker now gets the pages of its large tables at once and
+clears them in place. System time on mathlib at `-j 8` fell from 37 to 22 s.
+`-j 1` does neither, because page faults cost no user instructions.
 
 ## Verification
 
