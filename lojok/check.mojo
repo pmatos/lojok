@@ -20,6 +20,7 @@ from std.ffi import external_call, c_int
 from std.os import getenv
 from std.sys import size_of
 
+from lojok.copies import find_copies, verify_copies
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
@@ -874,10 +875,16 @@ def check_env(
     s[].track_masks = False
     if only.byte_length() == 0 and needs_replay(s, env, tc):
         return _check_replay(s, env, tc, trace)
+    var bad_copies = 0
+    if tc.engine != 0:
+        find_copies(s)
+        if verify:
+            bad_copies = verify_copies(s)
     if threads > 1 and not trace and only.byte_length() == 0:
         if tc.verify:
             var rv = _check_parallel[True](s, env, tc, sel, threads, keep_going)
             if not rv.missing_ref:
+                rv.cache_mismatches += bad_copies
                 return rv^
         else:
             var r = _check_parallel[False](s, env, tc, sel, threads, keep_going)
@@ -887,6 +894,7 @@ def check_env(
         # export lacks, which some item uses: check again on one thread
         return check_env(s, env, verify, trace, only, verify_every, vmode, verify_budget, 1)
     if tc.verify:
+        res.cache_mismatches += bad_copies
         return _check_seq[True](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
     return _check_seq[False](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
 

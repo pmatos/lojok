@@ -295,6 +295,10 @@ struct Store(Movable):
     them: bit i for index i below 31, bit 31 for every index from 31 up.
     finish() fills it while track_masks is set (the loader's nodes)."""
     var track_masks: Bool
+    var reps: Pointer[UInt32, MutUntrackedOrigin]
+    """For each loaded node the first one that it is a copy of, once
+    copies.find_copies has run."""
+    var num_reps: Int
     var cap: Int
     """Reserved node slots; the loader may fill them up to here."""
     var limit: Int
@@ -345,6 +349,8 @@ struct Store(Movable):
         self.hashes = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
         self.masks = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
         self.track_masks = False
+        self.reps = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
+        self.num_reps = 0
         self.sc_slots = List[UInt64](length=1 << 16, fill=0)
         self.sc_mask = (1 << 16) - 1
         self.sc_gen = 1
@@ -404,6 +410,8 @@ struct Store(Movable):
         self.hashes = fork_of.hashes
         self.masks = fork_of.masks
         self.track_masks = False
+        self.reps = fork_of.reps
+        self.num_reps = fork_of.num_reps
         self.cap = fork_of.cap
         self.limit = base + size
         self.owns_nodes = False
@@ -677,6 +685,8 @@ struct Store(Movable):
         if self.owns_nodes and self.cap > 0:
             release(Int(self.nodes), self.cap * 16)
             release(Int(self.hashes), self.cap * 4)
+            if self.num_reps > 0:
+                release(Int(self.reps), self.num_reps * 4)
 
     def num_exprs(self) -> Int:
         return self.count

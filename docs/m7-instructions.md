@@ -63,6 +63,91 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Status on 2026-12-23, fourth round
+
+Measured like the third round, with the profile retrained on init.
+
+| Corpus (Lean 4.38.0-rc1) | Before | After | Change |
+|---|---:|---:|---:|
+| init | 12.49 G | 10.90 G | −12.7% |
+| std | 22.37 G | 19.39 G | −13.3% |
+| m2 | 9.88 G | 8.51 G | −13.9% |
+| mathlib | 217.3 G | 182.0 G | −16.3% |
+
+**Copies.** An export writes a term with other variable numbers under other
+binders, so many nodes are the same term up to numbering. `copies.mojo`
+finds, once after loading, the first node that each node is a copy of: the
+two are equal up to an order-preserving renaming of their loose variables.
+The fast engine then works on that first node. A lambda or Pi is evaluated
+and inferred there, in an environment that has the same values in the slots
+the first node reads. Until now the copies made different closures,
+although they mean the same, and everything done with those was repeated.
+The caches `evp` and `infp` also serve all copies of a term, and an
+application that reads one or two variables is found by their values.
+
+[Diesis](https://github.com/michaelreaton/Diesis) (Apache-2.0) names its
+loaded terms like this, and its notes give about 12% on mathlib for it.
+Only the idea is from there.
+
+`pext` and CRC32 are used where the build target has them, with portable
+code otherwise.
+
+With the total on m2 of a build without a profile:
+
+| Change | m2 |
+|---|---:|
+| Before | 11.57 G |
+| Lambdas and Pis on the first copy | 11.02 G |
+| `evp` and `infp` for all copies, closed terms left out | 10.27 G |
+| One or two variables looked up by value | 10.16 G |
+| Finding the copies: `pext`, table with tags | 10.08 G |
+| Finding the copies: table with both parts of a node, CRC32 | 9.94 G |
+| Two entries per term in `infp` | 9.89 G |
+
+Why it is sound:
+
+- Two nodes are matched by comparing them, never by a hash alone. A node is
+  described by its kind, the first copies of its operands and which of its
+  own variables, counted in order, each operand reads. By induction over
+  the operands, equal descriptions mean equal terms up to the renaming.
+- The description needs exact masks. A node that reads past variable 30 has
+  none and stands for itself, and so does a `let`.
+- Universe levels, constants and literals are closed, so they are equal
+  only as the same node.
+- `--verify-caches`, `--verify-shallow` and `--verify-fresh` check every
+  mask and every first copy again from the definition, with other code, and
+  count a wrong one as a cache mismatch.
+
+`tests/copies` holds 46 exports with terms that differ only in which
+variable they read where, with leanchecker's verdicts. Four mutations of
+`find_copies` (ignoring which variables the first or the second operand
+reads, the projection index, or the difference between a lambda and a Pi)
+are each caught by these tests, three by a wrong verdict and all by
+`--verify-caches`.
+
+Two smaller changes: `infp` keeps the last two results of a term, and the
+limbs of a large literal are hashed, compared and copied in tight loops.
+Hashing and copying them one by one was about 1% of mathlib.
+
+Tried and rejected: finding `infp` entries by the variables' values too (1%
+worse on m2), and two entries per term in `evp` (0.8% worse). Sharing
+inference results between declarations with other universe parameters could
+save at most 1.7% on m2, measured with an unsound build, before the cost of
+checking the parameters. Diesis reports 0.7% for it. Not done.
+
+Verification: all 1,041 fixtures and small arena tests give the expected
+verdict, also with `LOJOK_ENGINE=both`, and so do the 52 `perf/` tests.
+`--verify-caches` is clean on the 612 fixtures, and `compare_jobs.py` finds
+no mismatch on `tests/copies`, `tests/parallel` and `tests/v438`. 900
+randomly corrupted exports get the same exit code as before the third
+round, and 3,000 more did with the versions before the last steps.
+`--verify-shallow 1` and `--verify-fresh 1` found no mismatch on init, m2,
+std and mathlib (379 M hits). Mathlib is accepted with no fallbacks, at
+10.9 GB peak RSS in those runs, 0.6 GB more than before. The optimised
+build, made in the arena's shell, passed the same fixtures, the `perf/`
+tests and the checks on init. It takes 140 s for mathlib at `-j 1` on a
+cloud machine, where the third round took 165 s.
+
 ### Status on 2026-12-23, third round
 
 Measured like the second round, with the profile retrained at the end, now
@@ -756,7 +841,9 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   current side.
 - **Projected caches** (`evp`, `infp`). A result computed under one
   environment is reused under another that agrees on every slot the
-  expression reads. Evaluation and inference read no other slot.
+  expression reads, or, for a copy of the expression, holds the same
+  values in the slots the copy reads. Evaluation and inference read no
+  other slot.
 - **Argument skipping** (`cmp_mask`). An argument the body never reads
   cannot change the unfolding. A proof argument whose proposition depends
   only on compared or skipped arguments has a type that is equal on both
