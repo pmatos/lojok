@@ -750,6 +750,28 @@ struct TermTables(TrivialRegisterPassable):
             self.fill(at)
 
 
+    @always_inline
+    def put_raw(self, at: Int, kind: UInt32, ab: SIMD[DType.int32, 4]):
+        """Store.set_node for the kind and the operands ab[0] and ab[1]."""
+        var place = _place(self.nodes, 2 * at)
+        place.unsafe_store(SIMD[DType.uint32, 4](kind, UInt32(ab[0]) >> 2, UInt32(ab[1]) >> 2, 0))
+
+
+struct LineTables(Movable):
+    """The tables of _term_lines, which the parsers of all chunks share."""
+
+    var layouts: List[Layout]
+    var heads: List[BinderHead]
+    var binder_layouts: List[Layout]
+    var type_layouts: List[Layout]
+
+    def __init__(out self):
+        self.layouts = _layouts()
+        self.heads = _heads()
+        self.binder_layouts = _binder_layouts()
+        self.type_layouts = _type_layouts()
+
+
 @always_inline
 def _run(nd: UInt64, at: Int) -> Int:
     """Length of the digit run starting at window offset `at`, given the
@@ -929,6 +951,8 @@ struct Parser[PAR: Bool](Movable):
     var start: Int
     var stop: Int
     var failed: Bool
+    var tables: Int
+    """The address of the LineTables, or 0."""
     var tn: Track
     var tl: Track
     var te: Track
@@ -1014,6 +1038,7 @@ struct Parser[PAR: Bool](Movable):
         self.start = start
         self.stop = stop
         self.failed = False
+        self.tables = 0
         self.tn = Track()
         self.tl = Track()
         self.te = Track()
@@ -1544,6 +1569,46 @@ struct Parser[PAR: Bool](Movable):
         self.fast_lines += n
         return pos
 
+    @no_inline
+    def _chunk_lines(mut self, start: Int) -> Int:
+        """_node_lines for a chunk: read the run of usual app, forallE and lam
+        lines at `start`, once the chunk has bound an expression, and return
+        where it ends. The nodes are left as set_node leaves them."""
+        var next = Int(self.te.next)
+        var pos = start
+        # A run may go on for 10 lines after `end`, which have less than 1,200
+        # bytes, and _term_lines reads up to 256 bytes ahead.
+        var end = min(self.stop, self.size - 256) - 1200
+        if self.tables == 0 or not self.te.defined or next < 10 or pos > end:
+            return pos
+        # a line here has at least 35 bytes, so ids stay below the limits
+        end = min(end, pos + 35 * (min(self.st[].cap, 1_000_000_000) - next - 20))
+        if pos > end:
+            return pos
+        if self.id_of != UInt64(next):
+            if self.id_of + 1 == UInt64(next) and next % 10 != 0:
+                self.ie_text += self.ie_one
+            else:
+                self._spell_ie(UInt64(next))
+            self.id_of = UInt64(next)
+        if self.id_len > 9:
+            return pos
+        # The names that a line may name without a change to self.tn. A name
+        # has up to 8 digits there.
+        self.next_n = self.tn.next if self.tn.defined else (self.tn.pre_max + 1 if self.tn.has_pre else 0)
+        self.next_n = min(self.next_n, 1 << 29)
+        while pos <= end:
+            var q = self._term_lines(pos, end, next)
+            if q == pos:
+                break
+            pos = q
+        var n = next - Int(self.te.next)
+        self.te.next = UInt64(next)
+        self.id_of = UInt64(next)
+        self.lines += n
+        self.fast_lines += n
+        return pos
+
     @always_inline
     def _next_text(mut self, next: Int):
         """Turn ie_text from that of the id before `next` into that of next."""
@@ -1600,6 +1665,12 @@ struct Parser[PAR: Bool](Movable):
         var heads = Pointer[BinderHead, MutUntrackedOrigin](unsafe_from_address=Int(self.heads.unsafe_ptr()))
         var binders = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.binder_layouts.unsafe_ptr()))
         var types = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.type_layouts.unsafe_ptr()))
+        comptime if Self.PAR:
+            ref shared = Pointer[LineTables, MutUntrackedOrigin](unsafe_from_address=self.tables)[]
+            layouts = {unsafe_from_address = Int(shared.layouts.unsafe_ptr())}
+            heads = {unsafe_from_address = Int(shared.heads.unsafe_ptr())}
+            binders = {unsafe_from_address = Int(shared.binder_layouts.unsafe_ptr())}
+            types = {unsafe_from_address = Int(shared.type_layouts.unsafe_ptr())}
         var step = self.ie_size
         var text = self.ie_text
         var one = self.ie_one
@@ -1626,7 +1697,10 @@ struct Parser[PAR: Bool](Movable):
                 line = line.unsafe_offset(step)
                 if _none(bad | (x & whole)):
                     # another app line follows
-                    to.put_app(at, ab)
+                    comptime if Self.PAR:
+                        to.put_raw(at, E_APP, ab)
+                    else:
+                        to.put_app(at, ab)
                     at += 8
                     text += one
                     most += SIMD[DType.int32, 4](4, 4, 0, 0)
@@ -1640,7 +1714,10 @@ struct Parser[PAR: Bool](Movable):
                     line = line.unsafe_offset(-l.tail - step)
                     break
                 # the last app line of this run
-                to.last_app(at, ab)
+                comptime if Self.PAR:
+                    to.put_raw(at, E_APP, ab)
+                else:
+                    to.last_app(at, ab)
                 at += 8
                 text += one
                 most += SIMD[DType.int32, 4](4, 4, 0, 0)
@@ -1700,7 +1777,11 @@ struct Parser[PAR: Bool](Movable):
                 if done:
                     break
                 line = tail
-                to.put_binder(at, is_pi, values.slice[4, offset=4](), values.slice[4]())
+                comptime if Self.PAR:
+                    var ab = SIMD[DType.int32, 4](values[4], values[0], 0, 0)
+                    to.put_raw(at, E_PI if is_pi else E_LAM, ab)
+                else:
+                    to.put_binder(at, is_pi, values.slice[4, offset=4](), values.slice[4]())
                 at += 8
                 text += one
                 most += SIMD[DType.int32, 4](4, 4, 0, 0)
@@ -2959,6 +3040,10 @@ struct Parser[PAR: Bool](Movable):
                         if q != pos:
                             pos = q
                             continue
+                elif _LAYOUTS:
+                    pos = self._chunk_lines(pos)
+                    if pos >= stop:
+                        break
                 line = pos
                 self.line_no += 1
                 self.lines += 1

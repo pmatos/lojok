@@ -14,10 +14,10 @@ bound-variable range (21 bits); `a`, `b`, `c` are operands (see the E_*
 kinds). Binder names and binder info are not stored: the kernel never looks
 at them. `hashes` holds a structural hash per node that does not depend on
 id assignment. App, binder, let and projection nodes get theirs when
-hash() first asks (0 means not yet); hash_all() fills them in before
-threads share the store.
+hash() first asks (0 means not yet), also while threads share the store.
 """
 
+from std.atomic import Atomic, Ordering
 from std.sys.intrinsics import prefetch
 
 from std.memory import ArcPointer, bitcast
@@ -823,7 +823,7 @@ struct Store(Movable):
 
     @always_inline
     def hash(self, e: UInt32) -> UInt32:
-        var h = self.hashes[unsafe_offset=Int(e)]
+        var h = Atomic[UInt32].load[ordering=Ordering.relaxed](self.hashes.unsafe_offset(Int(e)))
         if h != 0:
             return h
         return self._hash_lazy(e)
@@ -831,8 +831,8 @@ struct Store(Movable):
     @inline(.never)
     def _hash_lazy(self, e: UInt32) -> UInt32:
         """Hash an app, lambda, pi, let or projection node that finish()
-        left at 0, operands first. Not thread-safe: hash_all() runs before
-        threads share the store."""
+        left at 0, operands first. Threads that share the store may do this
+        for the same node at once: they write the same value."""
         var n = node_ptr()[unsafe_offset=Int(e)]
         var k = n.info & 0xF
         var h = mix(0xB0, UInt64(k))
@@ -848,7 +848,7 @@ struct Store(Movable):
                 if (n.info & (F_NONDEP << _FLAG_SHIFT)) != 0:
                     h = mix(h, 1)
         var r = _nz(fold(h))
-        self.hashes[unsafe_offset=Int(e)] = r
+        Atomic[UInt32].store[ordering=Ordering.relaxed](self.hashes.unsafe_offset(Int(e)), r)
         return r
 
     def hash_all(self, e0: Int, e1: Int):
@@ -1025,22 +1025,38 @@ struct Store(Movable):
                     m = ~UInt64(0)
             self.masks[unsafe_offset=e] = m
 
+    @always_inline
+    def reads_pools(self, e: Int) -> Bool:
+        """Whether finish() reads the names, levels or literals for node e."""
+        var n = node_ptr()[unsafe_offset=e]
+        var k = n.info & 0xF
+        return k == E_SORT or k == E_CONST or k == E_STR or k == E_BYTES or (k == E_NAT and n.b != 0)
+
     def finish_range(self, e0: Int, e1: Int) raises NodeError:
-        """finish() every node in [e0, e1), prefetching the operands of
-        nodes a little ahead. Operands are often far back in the store, so
-        their cache misses dominate otherwise."""
+        """finish() the nodes in [e0, e1) but those of reads_pools(),
+        prefetching the operands of nodes a little ahead. Operands are often
+        far back in the store, so their cache misses dominate otherwise."""
         comptime AHEAD = 24
         var base = NODES_AT
-        var hbase = Int(self.hashes)
+        var mbase = Int(self.masks)
         for e in range(e0, e1):
             var f = e + AHEAD
             if f < e1:
                 var x = node_ptr()[unsafe_offset=f]
                 prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=base + Int(x.a) * 16))
                 prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=base + Int(x.b) * 16))
-                prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=hbase + Int(x.a) * 4))
-                prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=hbase + Int(x.b) * 4))
-            self.finish(e)
+                prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=mbase + Int(x.a) * 8))
+                prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=mbase + Int(x.b) * 8))
+            var n = node_ptr()[unsafe_offset=e]
+            var k = n.info & 0xF
+            if k == E_APP:
+                put_loaded[E_APP](node_ptr(), self.masks, e, UInt64(n.a), UInt64(n.b))
+            elif k == E_LAM:
+                put_loaded[E_LAM](node_ptr(), self.masks, e, UInt64(n.a), UInt64(n.b))
+            elif k == E_PI:
+                put_loaded[E_PI](node_ptr(), self.masks, e, UInt64(n.a), UInt64(n.b))
+            elif not self.reads_pools(e):
+                self.finish(e)
 
     # ------------------------------------------------------------------
     # nodes made while checking

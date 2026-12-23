@@ -161,7 +161,120 @@ it as cold code. `scripts/pgo.sh train` now also checks its files with
 code that both share, so that `-j 1` does not pay for it. On m2, the start of
 mathlib, `-j 4` takes 8.77 G instead of 9.59 G (without clearing memory), and
 `-j 1` 0.1% less than before. Most of what is left over `-j 1` there, 2 G of
-3.6 G, is the parallel loader, which still reads lines the old way.
+3.6 G, is the parallel loader, which still read lines the old way (the next section
+changes that).
+
+### Less work on one thread (2026-12-23)
+
+With a build without a profile, a mathlib run at `-j 4` spent 18 of its 64 s
+where only one thread worked: 11.5 s in `find_copies` (see
+[m7-instructions.md](m7-instructions.md)), 4.6 s in loading, which waited for
+its slowest single-thread stage, and 1.5 s in hashing every term. The workers themselves were well balanced: they waited
+10 ms for inductive blocks, ended within 1 ms of each other, and no long
+declaration came near the end. So the work went into the one-thread parts:
+
+- **Loading is a pipeline.** The main thread still takes the chunks in file
+  order, but only for names, levels, operands that refer to them, and
+  declarations. A second thread, one chunk behind, finishes the other nodes.
+  Chunks are 16 MiB instead of 64, so each stage starts early.
+- **Copies are found by a thread of its own** (`copysearch.mojo`), behind the
+  second one, and it goes on while the workers check. An item waits until the
+  search has passed every term that it can see. The wait saves time but the
+  verdict does not need it: the loader first writes each node's own number
+  as its representative, which is always right, since it only says that no
+  copy is known. The search fetches ahead what later nodes need, and its
+  table has 20 bytes for each of 0.75 places per node instead of 24 bytes for
+  each of 1 to 2 places. That matters because it overlaps with the workers'
+  tables: with the larger table, mathlib ran out of 15 GB.
+- **Terms are hashed on demand** also with threads. Two workers may hash the
+  same term at once, but they write the same value, with atomic stores.
+- **Chunks are read by layouts too.** `_chunk_lines` gives runs of app, lambda
+  and Pi lines to `_term_lines`, which `-j 1` uses
+  ([m1-loader.md](m1-loader.md)). It starts after the chunk's first
+  expression, whose id is checked when the chunk is taken, and it leaves the
+  nodes for the second thread to finish. Loading mathlib with 4 threads takes
+  8.8 s of CPU instead of 11.2.
+- **Two workers start late.** The search and the main thread's blocks each
+  need a CPU at first. So the last worker starts after the search, and the
+  one before it after the blocks.
+
+`-j 1` still finds copies while it reads the file.
+
+The words that the search shares with other threads are outside its struct.
+At first they were fields. A method with `mut self` may keep fields in
+registers and write them back, and `join` did: it put back an old count of
+finished nodes after the search had written a newer one, and the workers
+waited forever.
+
+`--stats` prints `threads_ms`: the setup, the blocks and the whole check,
+then, summed over the workers, the time they waited, the time between the
+end of each and of the last one, and their CPU time.
+
+Mathlib (Lean 4.38.0-rc1) on a cloud machine with 4 CPUs and 15 GB, builds
+with a profile, `before` being PR 13. All runs accept it:
+
+| Run | Wall | User | System | Peak RSS |
+|---|---:|---:|---:|---:|
+| `-j 4`, before | 41.7 and 41.1 s | 121 and 122 s | 13 and 14 s | 12.0 GB |
+| `-j 4`, now | 32.2 and 29.9 s | 121 and 107 s | 5 and 7 s | 11.9 GB |
+| `-j 8`, before | 47.7 s | 138 s | 22 s | 13.6 GB |
+| `-j 8`, now | 36.5 s | 129 s | 12 s | 13.7 GB |
+
+On a desktop CPU with 6 fast and 2 slow cores (three runs each at `-j 8`, one
+at `-j 1`):
+
+| Build | Wall, median | User instructions | Peak memory |
+|---|---:|---:|---:|
+| `-j 8`, PR 13 | 19.5 s | 268.0 G | 13.7 GB |
+| `-j 8`, with runs of neighbours (PR 14) | 17.0 s | 236.3 G | 13.5 GB |
+| `-j 8`, with this section too | 12.6 s | 227.2 G | 13.7 GB |
+| `-j 1`, PR 13 | 57.6 s | 164.9 G | 11.5 GB |
+| `-j 1`, with this section too | 57.2 s | 164.9 G | 11.5 GB |
+
+Both tables are from before the faster engine of the seventh round. With it,
+on the cloud machine, `before` being PR 14 with the same engine:
+
+| Run | Wall | Checking | User | Peak RSS |
+|---|---:|---:|---:|---:|
+| `-j 4`, before | 30.0 and 37.0 s | 26.6 and 28.0 s | 89 and 94 s | 12.2 GB |
+| `-j 4`, now | 28.9 and 28.3 s | 20.8 and 20.3 s | 91 and 89 s | 12.1 GB |
+| `-j 6`, before | 37.3 s | 29.7 s | 100 s | 11.9 GB |
+| `-j 6`, now | 31.4 s | 24.2 s | 105 s | 11.9 GB |
+
+The rest of the wall time is loading, which here depends on how much of the
+file is still in memory: 3.4 s in the first run and 7 to 9 s in the others.
+At `-j 8` both need about 14 GB, and some runs are killed on this machine.
+The `-j 1` counts by callgrind equal those of PR 14 within 0.02% on init and
+m2.
+
+On the desktop CPU, with the faster engine (medians of three runs at `-j 8`,
+one run at `-j 1`):
+
+| Build | Wall | User instructions | Loading | Peak memory |
+|---|---:|---:|---:|---:|
+| `-j 8`, PR 14 | 15.2 s | 192.8 G | 2.2 s | 13.8 GB |
+| `-j 8`, with this section too | 11.2 s | 147.4 G | 1.2 s | 14.1 GB |
+| `-j 1`, PR 14 | 48.4 s | 109.0 G | 7.0 s | 11.7 GB |
+| `-j 1`, with this section too | 48.6 s | 109.0 G | 7.1 s | 11.7 GB |
+
+The 45 G less are not in the checking. On mathlib, the threads of both builds
+check the same 812,809 declarations in the same number of steps (within 0.1% at
+`-j 4` and `-j 6`). By callgrind, loading takes 43 G less. By the
+counts on m2, hashing only the terms that need it saves about 8 G more, and
+the search for copies takes about 6 G more than the single-threaded one.
+
+The runs of neighbours above are part of the difference in the first table. Without them,
+the changes of this section took one run from 46.2 to 43.0 s.
+
+`scripts/compare_jobs.py` found no difference from `-j 1` in the 1,167 tests
+outside `perf/`, and all 1,219 tests are right at `-j 1`, `-j 4` and `-j 8`.
+On init and std, the thread's copies equal those of `find_copies` for every
+node, and `--verify-shallow 1` and `--verify-fresh 1` at `-j 4` found no
+mismatch on init, std and mathlib. For the reader, 213,540 damaged versions of
+one small export (29 bytes put in or exchanged at every place of each kind of
+line, and random damage) and 510 of a 120 MB one were loaded with one thread
+and with several: the parallel loader took none that `-j 1` refuses, and the
+terms of the others were equal.
 
 ## Verification
 

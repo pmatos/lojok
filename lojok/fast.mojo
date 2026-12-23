@@ -1361,8 +1361,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 print("session", self._instr() - i0)
             else:
                 self.begin_session()
-        self.sup_s.reset()
-        self.sup_lo_s.clear()
+        # entries of earlier declarations have another key and stay until
+        # they take up half of the room
+        if self.sup_s.count() * 4 > self.sup_s.mask:
+            self.sup_s.reset()
+            self.sup_lo_s.clear()
         self.derivations = 0
         self.fv_on = self.tc[].verify
         self.fv_depth = 0
@@ -2252,7 +2255,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def _sup_slow(mut self, e: UInt32) raises Fault -> UInt64:
         if self.elbr(e) == 0:
             return 0
-        var hit = self.sup_s.get(UInt64(e), 0)
+        var hit = self.sup_s.get(UInt64(e), UInt64(self.decl_no))
         if hit != NONE:
             return self.sup_lo_s.unsafe_get(Int(hit))
         var k = self.ek(e)
@@ -2268,7 +2271,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             m = self.sup(self.ea(e)) | self.sup(self.eb(e)) | _down(self.sup(self.ec(e)))
         elif k == E_PROJ:
             m = self.sup(self.ea(e))
-        self.sup_s.put(UInt64(e), 0, UInt32(len(self.sup_lo_s)))
+        self.sup_s.put(UInt64(e), UInt64(self.decl_no), UInt32(len(self.sup_lo_s)))
         self.sup_lo_s.append(m)
         return m
 
