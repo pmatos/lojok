@@ -350,9 +350,25 @@ def _nondigits32(p: BytePtr, pos: Int) -> UInt64:
     return UInt64(pack_bits[.uint32](x.gt(SIMD[DType.int8, 32](-128 + 9))))
 
 
+@always_inline
+def _nine(p: BytePtr, tab: Pointer[UInt64, MutUntrackedOrigin], pos: Int, n: Int, mut v: UInt64) -> Bool:
+    """Complete v, which _two_nums read from the last 8 of the n digits at
+    pos. False when there are more than 9, or for what _two_nums refuses."""
+    comptime if not CompilationTarget.has_avx2():
+        return False
+    if n != 9:
+        return n < 9 and v >= tab[unsafe_offset=n]
+    var d = UInt64(p[unsafe_offset=pos]) - 48
+    v += d * 100_000_000
+    return d != 0
+
+
 @inline(.never)
-def _long_nums(p: BytePtr, pa: Int, na: Int, pb: Int, nb: Int, mut a: UInt64, mut b: UInt64) -> Bool:
-    """_short_nums for what _two_nums does not read."""
+def _long_nums(p: BytePtr, tab: Pointer[UInt64, MutUntrackedOrigin], pa: Int, na: Int, pb: Int, nb: Int, mut a: UInt64, mut b: UInt64) -> Bool:
+    """_short_nums for what _two_nums does not read, from what it left in a
+    and b."""
+    if _nine(p, tab, pa, na, a) and _nine(p, tab, pb, nb, b):
+        return True
     return _short_nums(p, pa, na, pb, nb, a, b)
 
 
@@ -363,7 +379,7 @@ comptime _MASKS = 72
 def _digit_table() -> List[UInt64]:
     """Word n, up to 64, is the least number of n digits, or 2^64 - 1 for n
     without a _two_nums result. The 8 bytes at byte 8 * _MASKS + n are 15
-    where the last n of 8 bytes are, for n up to 8, and 0 before."""
+    where the last n of 8 bytes are, for n up to 9, and 0 before."""
     var t = List[UInt64](length=_MASKS + 10, fill=0xFFFF_FFFF_FFFF_FFFF)
     var v = UInt64(1)
     for n in range(1, 9):
@@ -371,6 +387,7 @@ def _digit_table() -> List[UInt64]:
         v *= 10
     t[_MASKS] = 0
     t[_MASKS + 1] = 0x0F0F_0F0F_0F0F_0F0F
+    t[_MASKS + 2] = 0x0F
     return t^
 
 
@@ -1229,7 +1246,7 @@ struct Parser[PAR: Bool](Movable):
                 var m = Int(count_trailing_zeros(nd >> UInt64((n + 6) & 63)))
                 if not _sep[',"fn":'](p, q + n):
                     break
-                if not _two_nums(p, tab, r + m, m, q + n, n, a, b) and not _long_nums(p, r, m, q, n, a, b):
+                if not _two_nums(p, tab, r + m, m, q + n, n, a, b) and not _long_nums(p, tab, r, m, q, n, a, b):
                     break
                 q = r + m
                 if _load_u64(p, q) != head:
@@ -1284,7 +1301,7 @@ struct Parser[PAR: Bool](Movable):
                     break
                 q += 8
                 n = Int(count_trailing_zeros(nd >> UInt64(n + 8)))
-                if not _two_nums(p, tab, q + n, n, body + ln, ln, a, b) and not _long_nums(p, q, n, body, ln, a, b):
+                if not _two_nums(p, tab, q + n, n, body + ln, ln, a, b) and not _long_nums(p, tab, q, n, body, ln, a, b):
                     break
                 q += n
                 if kind == E_LAM:
