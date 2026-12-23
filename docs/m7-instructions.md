@@ -63,6 +63,78 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Status on 2026-12-23, fifth round
+
+Measured like the fourth round, with the profile retrained on init.
+
+| Corpus (Lean 4.38.0-rc1) | Before | After | Change |
+|---|---:|---:|---:|
+| init | 10.90 G | 10.06 G | −7.7% |
+| std | 19.39 G | 17.25 G | −11.0% |
+| m2 | 8.51 G | 7.95 G | −6.6% |
+| mathlib | 182.0 G | 166.1 G | −8.7% |
+
+With the totals of a build without a profile:
+
+| Change | m2 | init |
+|---|---:|---:|
+| Before | 9.89 G | |
+| Four values per environment record | 9.56 G | |
+| File order | 9.39 G | 12.14 G |
+| Exact masks up to variable 62 | 9.22 G | 11.79 G |
+| CRC32 for the tables with two-word keys | 9.08 G | 11.67 G |
+
+- **Exact masks up to variable 62.** The mask of a node's loose variables
+  has 64 bits instead of 32. A node that read past variable 30 had no exact
+  mask, so it was never matched with its copies and its mask was looked up
+  in a table each time. On mathlib that was 8.6% of the nodes, 4.5% of the
+  evaluations and 11% of the inferences. A node that reads more than 30
+  variables still stands for itself, because a rank has 31 bits.
+- **Environments.** A record holds the last four values and the link four
+  steps out, so a variable is found without following the list one step at
+  a time, and two environments are compared four values at a time. Records
+  are 32 bytes instead of 16, and at most 2^29 of them fit in a session, so
+  the reserved address range stays the same.
+- **File order.** Checking in dependency order now saves only 0.5% of the
+  steps on mathlib, because copies of terms are shared wherever they are.
+  Working out the order cost more than that, about 3 G, and 450 MB. It is
+  removed, with the dependency summaries in the loader.
+- **CRC32** replaces two multiplications in the tables' hashes where the
+  build target has it.
+
+`tests/copies` has 43 more exports: variables around number 62, and terms
+that read 29 to 32 variables, with leanchecker's verdicts.
+
+Measured and not kept, on m2 or std:
+
+- Reusing judgments up to renamed locals: at most 3.6% of the steps.
+- One value for all that were proven equal: at most 2%.
+- Arguments evaluated only when a comparison opens them: below 2%. Most
+  are needed to tell whether two values are the same.
+- Proving an equation between two instance paths once for all arguments and
+  matching later pairs with it. Comparisons of values with different heads
+  are 27% of the steps on mathlib, but finding and matching the general
+  equations cost more than they saved in both versions tried.
+- Unfolding abbreviations and instance projections when a value is made:
+  20 to 37% fewer comparisons, but 1.2% worse on m2 and at best 1.5% better
+  on init.
+- Remembering a cache slot between looking up and storing: 1% worse.
+- Caches four times as large: 0.8% fewer steps on std for 5.7 GB. Sessions
+  of 2^24 instead of 2^25 values: 0.2% more steps.
+
+Verification: all 1,137 fixtures and arena tests, `perf/` included, give
+the expected verdict. `--verify-caches` is clean on the 655 fixtures, and
+`compare_jobs.py` finds no mismatch on `tests/copies`, `tests/parallel` and
+`tests/v438`. 2,400 randomly corrupted exports get the same exit code as
+before the fourth round. `--verify-shallow 1` and `--verify-fresh 1` found
+no mismatch on init, m2, std and mathlib (362 M hits), and mathlib is
+accepted with no fallbacks, at 11.4 GB peak RSS in those runs. Dumps of
+init and mathlib are unchanged. A build for plain `x86-64`, without `pext`
+and CRC32, passes the fixtures and the checks on init. Five planted bugs
+(no limit on the variables of a node, copies matched by inexact masks,
+three slots of four compared in two places, a cache key without the node)
+are each caught by `tests/copies` or by the verify modes.
+
 ### Status on 2026-12-23, fourth round
 
 Measured like the third round, with the profile retrained on init.
@@ -734,10 +806,13 @@ nano-lean was measured here with its features turned off one at a time:
   outliers such as `Std.WP.WP.noConfusionType` (330 M in a full run,
   0.55 M cold).
 
-### Reordering in lojok
+### Reordering in lojok (removed on 2026-12-23)
 
-At `-j 1` lojok checks the items (declarations, blocks, the quotient)
-in a dependency order (`LOJOK_REORDER=0` restores file order) and then absorbs their outcomes in file order, so
+Since the fifth round lojok always checks in file order. This section
+describes what it did before.
+
+At `-j 1` lojok checked the items (declarations, blocks, the quotient)
+in a dependency order (`LOJOK_REORDER=0` restored file order) and then absorbed their outcomes in file order, so
 the verdict and message are those of the first failure in file order.
 Without `LOJOK_KEEP_GOING`, no item after a failure is checked.
 
@@ -921,10 +996,9 @@ Tried and rejected:
   test except the large corpora.
 - nano-lean's derived rules are on by default. They are worth 1.6% on
   mathlib.
-- lojok reorders declarations at `-j 1` (user, 2026-11-27: speed
-  matters more than file order). `scripts/compare_jobs.py` runs its
-  `-j 1` reference in file order and requires the dependency-order run
-  to give the same verdict.
+- lojok reordered declarations at `-j 1` (user, 2026-11-27: speed
+  matters more than file order) until 2026-12-23, when it had stopped
+  paying.
 - The fast engine's caches have verify modes: `--verify-caches`,
   `--verify-sample`, `--verify-shallow` and `--verify-fresh` recompute
   fast-engine hits (eval, infer and the per-value memos) as well as the

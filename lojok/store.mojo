@@ -77,7 +77,7 @@ comptime MAX_LBR = (1 << 20) - 1
 comptime _KIND_BITS = 4
 comptime _FLAG_SHIFT = 4
 comptime _LBR_SHIFT = 11
-comptime MASK_WIDE: UInt32 = 0x8000_0000
+comptime MASK_WIDE: UInt64 = 1 << 63
 
 
 @always_inline
@@ -205,7 +205,7 @@ struct Names(Copyable, Movable):
 
 
 @always_inline
-def put_app(nodes: Pointer[Node, MutUntrackedOrigin], masks: Pointer[UInt32, MutUntrackedOrigin], e: Int, a: UInt64, b: UInt64):
+def put_app(nodes: Pointer[Node, MutUntrackedOrigin], masks: Pointer[UInt64, MutUntrackedOrigin], e: Int, a: UInt64, b: UInt64):
     """put_loaded for an application."""
     comptime HI = UInt32(0xFFFF_F800)
     var ia = nodes[unsafe_offset=Int(a)].info
@@ -225,7 +225,7 @@ def put_app(nodes: Pointer[Node, MutUntrackedOrigin], masks: Pointer[UInt32, Mut
 
 @always_inline
 def put_loaded[kind: UInt32](
-    nodes: Pointer[Node, MutUntrackedOrigin], masks: Pointer[UInt32, MutUntrackedOrigin], e: Int, a: UInt64, b: UInt64
+    nodes: Pointer[Node, MutUntrackedOrigin], masks: Pointer[UInt64, MutUntrackedOrigin], e: Int, a: UInt64, b: UInt64
 ):
     """Store.set_node and Store.finish in one step for the loader's
     applications, lambdas and pis, whose operands are finished nodes below e.
@@ -290,9 +290,9 @@ struct Store(Movable):
     # expressions
     var nodes: Pointer[Node, MutUntrackedOrigin]
     var hashes: Pointer[UInt32, MutUntrackedOrigin]
-    var masks: Pointer[UInt32, MutUntrackedOrigin]
+    var masks: Pointer[UInt64, MutUntrackedOrigin]
     """Each loaded node's loose bound variables, as the fast engine reads
-    them: bit i for index i below 31, bit 31 for every index from 31 up.
+    them: bit i for index i below 63, bit 63 for every index from 63 up.
     finish() fills it while track_masks is set (the loader's nodes)."""
     var track_masks: Bool
     var reps: Pointer[UInt32, MutUntrackedOrigin]
@@ -347,7 +347,7 @@ struct Store(Movable):
         self.count = 0
         self.nodes = Pointer[Node, MutUntrackedOrigin].unsafe_dangling()
         self.hashes = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
-        self.masks = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
+        self.masks = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
         self.track_masks = False
         self.reps = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
         self.num_reps = 0
@@ -366,7 +366,7 @@ struct Store(Movable):
         self.limit = expr_capacity
         self.nodes = Pointer[Node, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 16))
         self.hashes = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4))
-        self.masks = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4))
+        self.masks = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 8))
         self.track_masks = True
         # name 0 is anonymous, level 0 is zero, level list 0 is empty
         self.l_kind.append(L_ZERO)
@@ -807,7 +807,7 @@ struct Store(Movable):
             self.nodes[unsafe_offset=e] = Node(info, n.a, n.b, c)
             self.hashes[unsafe_offset=e] = 0
             if self.track_masks:
-                var m: UInt32 = 0
+                var m: UInt64 = 0
                 if (info >> _LBR_SHIFT) != 0:
                     var mb = self._cmask(n.b, e)
                     if k != E_APP:
@@ -818,8 +818,8 @@ struct Store(Movable):
         self._finish_other(e)
 
     @always_inline
-    def _cmask(self, c: UInt32, e: Int) -> UInt32:
-        return self.masks[unsafe_offset=Int(c)] if Int(c) < e else 0xFFFF_FFFF
+    def _cmask(self, c: UInt32, e: Int) -> UInt64:
+        return self.masks[unsafe_offset=Int(c)] if Int(c) < e else ~UInt64(0)
 
     @inline(.never)
     def _finish_other(self, e: Int) raises:
@@ -889,10 +889,10 @@ struct Store(Movable):
         self.nodes[unsafe_offset=e] = Node(self._info(k, flags, lbr), n.a, n.b, n.c)
         self.hashes[unsafe_offset=e] = 0 if (k == E_LET or k == E_PROJ) else _nz(fold(h))
         if self.track_masks:
-            var m: UInt32 = 0
+            var m: UInt64 = 0
             if lbr != 0:
                 if k == E_BVAR:
-                    m = (UInt32(1) << n.a) if n.a < 31 else MASK_WIDE
+                    m = (UInt64(1) << UInt64(n.a)) if n.a < 63 else MASK_WIDE
                 elif k == E_APP:
                     m = self._cmask(n.a, e) | self._cmask(n.b, e)
                 elif k == E_LAM or k == E_PI:
@@ -904,7 +904,7 @@ struct Store(Movable):
                 elif k == E_PROJ:
                     m = self._cmask(n.a, e)
                 else:
-                    m = 0xFFFF_FFFF
+                    m = ~UInt64(0)
             self.masks[unsafe_offset=e] = m
 
     def finish_range(self, e0: Int, e1: Int) raises:

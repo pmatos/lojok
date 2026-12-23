@@ -12,6 +12,7 @@ Diesis (github.com/michaelreaton/Diesis, Apache-2.0) names its loaded terms
 like this. Only the idea is from there.
 """
 
+from std.bit import pop_count
 from std.sys import CompilationTarget
 from std.sys._assembly import inlined_assembly
 
@@ -24,14 +25,14 @@ comptime U64s = Pointer[UInt64, MutUntrackedOrigin]
 
 
 @always_inline
-def ranks(x: UInt32, m: UInt32) -> UInt32:
+def ranks(x: UInt64, m: UInt64) -> UInt64:
     """The bits of x at the places that are set in m, packed together: which
     of m's variables, counted in order, x reads. x must be a subset of m."""
     comptime if CompilationTarget._has_feature["bmi2"]():
-        return inlined_assembly["pext $2, $1, $0", UInt32, constraints="=r,r,r", has_side_effect=False](x, m)
+        return inlined_assembly["pext $2, $1, $0", UInt64, constraints="=r,r,r", has_side_effect=False](x, m)
     else:
-        var r: UInt32 = 0
-        var bit: UInt32 = 1
+        var r: UInt64 = 0
+        var bit: UInt64 = 1
         var rest = m
         while rest != 0:
             if (x & rest & (~rest + 1)) != 0:
@@ -87,9 +88,10 @@ def find_copies(s: SPtr) raises:
     var i = 0
     while i < n:
         var m = masks[unsafe_offset=i]
-        # the loader has merged equal closed nodes, and the mask of a node
-        # that reads past variable 30 is not exact
-        if Int32(m) <= 0:
+        # the loader has merged equal closed nodes, the mask of a node that
+        # reads past variable 62 is not exact, and a rank has 31 bits, one of
+        # them for the variable of a binder
+        if Int64(m) <= 0 or pop_count(m) > 30:
             rep[unsafe_offset=i] = UInt64(i + 1) << 32
             i += 1
             continue
@@ -100,15 +102,15 @@ def find_copies(s: SPtr) raises:
         var pb: UInt64
         if kd == E_APP:
             var b = Int(UInt32(words[unsafe_offset=2 * i + 1]))
-            pa = rep[unsafe_offset=a] | UInt64(ranks(masks[unsafe_offset=a], m))
-            pb = rep[unsafe_offset=b] | UInt64(ranks(masks[unsafe_offset=b], m))
+            pa = rep[unsafe_offset=a] | ranks(masks[unsafe_offset=a], m)
+            pb = rep[unsafe_offset=b] | ranks(masks[unsafe_offset=b], m)
         elif kd == E_LAM or kd == E_PI:
             var b = Int(UInt32(words[unsafe_offset=2 * i + 1]))
-            pa = rep[unsafe_offset=a] | UInt64(ranks(masks[unsafe_offset=a], m)) | _BINDER | (w0 << 63)
+            pa = rep[unsafe_offset=a] | ranks(masks[unsafe_offset=a], m) | _BINDER | (w0 << 63)
             # the node's own variable is the body's first
-            pb = rep[unsafe_offset=b] | UInt64(ranks(masks[unsafe_offset=b], (m << 1) | 1))
+            pb = rep[unsafe_offset=b] | ranks(masks[unsafe_offset=b], (m << 1) | 1)
         elif kd == E_PROJ:
-            pa = rep[unsafe_offset=a] | UInt64(ranks(masks[unsafe_offset=a], m)) | _PROJ
+            pa = rep[unsafe_offset=a] | ranks(masks[unsafe_offset=a], m) | _PROJ
             pb = words[unsafe_offset=2 * i + 1]
         else:
             var r = UInt64(i + 1) << 32
@@ -150,7 +152,7 @@ def verify_copies(s: SPtr) raises -> Int:
     definitions and without `ranks` or the table. The operands of a node come
     before it, so a node may rely on what was found for them."""
     var bad = 0
-    var map = List[UInt32](length=33, fill=NONE)
+    var map = List[UInt32](length=65, fill=NONE)
     for i in range(s[].count):
         if not _mask_ok(s, i):
             bad += 1
@@ -161,7 +163,7 @@ def verify_copies(s: SPtr) raises -> Int:
 
 
 def _reads(s: SPtr, e: UInt32, v: Int) -> Bool:
-    return ((s[].masks[unsafe_offset=Int(e)] >> UInt32(v)) & 1) != 0
+    return ((s[].masks[unsafe_offset=Int(e)] >> UInt64(v)) & 1) != 0
 
 
 def _mask_ok(s: SPtr, i: Int) -> Bool:
@@ -174,10 +176,10 @@ def _mask_ok(s: SPtr, i: Int) -> Bool:
     if (nd.info >> _LBR_SHIFT) == 0:
         return m == 0
     if kd == E_BVAR:
-        return nd.a < 31 and m == UInt32(1) << nd.a
+        return nd.a < 63 and m == UInt64(1) << UInt64(nd.a)
     if kd != E_APP and kd != E_LAM and kd != E_PI and kd != E_PROJ and kd != E_LET:
         return m == 0
-    for v in range(31):
+    for v in range(63):
         var want = _reads(s, nd.a, v)
         if kd == E_APP or kd == E_LET:
             want = want or _reads(s, nd.b, v)
@@ -185,7 +187,7 @@ def _mask_ok(s: SPtr, i: Int) -> Bool:
             want = want or _reads(s, nd.b, v + 1)
         if kd == E_LET:
             want = want or _reads(s, nd.c, v + 1)
-        if want != (((m >> UInt32(v)) & 1) != 0):
+        if want != (((m >> UInt64(v)) & 1) != 0):
             return False
     return True
 
@@ -200,17 +202,17 @@ def _copy_ok(s: SPtr, i: Int, r: Int, mut map: List[UInt32]) -> Bool:
     # them one higher, and its own variable 0 in both
     var w = 0
     map[0] = 0
-    for v in range(31):
+    for v in range(63):
         map[v + 1] = NONE
-        if ((m >> UInt32(v)) & 1) != 0:
-            while w < 31 and ((mr >> UInt32(w)) & 1) == 0:
+        if ((m >> UInt64(v)) & 1) != 0:
+            while w < 63 and ((mr >> UInt64(w)) & 1) == 0:
                 w += 1
-            if w == 31:
+            if w == 63:
                 return False
             map[v + 1] = UInt32(w + 1)
             w += 1
-    while w < 31:
-        if ((mr >> UInt32(w)) & 1) != 0:
+    while w < 63:
+        if ((mr >> UInt64(w)) & 1) != 0:
             return False
         w += 1
     var x = s[].nodes[unsafe_offset=i]
@@ -237,7 +239,7 @@ def _operand_ok(s: SPtr, x: UInt32, y: UInt32, map: List[UInt32], up: Int) -> Bo
     if s[].masks[unsafe_offset=Int(x)] == 0 and s[].masks[unsafe_offset=Int(y)] == 0:
         return x == y
     var seen = 0
-    for v in range(31):
+    for v in range(63):
         if _reads(s, x, v):
             var t = map[v + up]
             if t == NONE or not _reads(s, y, Int(t) - up):

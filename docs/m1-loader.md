@@ -82,8 +82,7 @@ instructions, an increase of 0.04%.
   through one loop (`_node_lines`). It compares each id with the text of
   the expected one, converts both operands with one SIMD step and writes
   the node, its mask and its summary once. It stops at the first line it
-  does not know, which the other paths then read. `LOJOK_REORDER=0` turns
-  it off, and a load without it gives the same nodes.
+  does not know, which the other paths then read.
 - The fast paths find the line end themselves: a record must be followed
   by a newline or the end of the file. Only lines that reach the strict
   parser are scanned for their newline first.

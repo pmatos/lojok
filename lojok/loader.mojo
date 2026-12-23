@@ -21,16 +21,15 @@ what lojok can faithfully read; any other message is a rejection.
 """
 
 from std.bit import count_trailing_zeros
-from std.os import getenv
 from std.memory import pack_bits, bitcast
 from std.sys import CompilationTarget, llvm_intrinsic
 
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR,
     D_REC, HINT_OPAQUE, HINT_ABBREV, HINT_REGULAR, SAFE, UNSAFE, PARTIAL,
-    QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND, DEP_NAME, DEP_MANY,
+    QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND,
 )
-from lojok.io import BytePtr, MappedFile, drop_pages, reserve, release
+from lojok.io import BytePtr, MappedFile, drop_pages
 
 comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
@@ -557,14 +556,6 @@ struct Parser[PAR: Bool](Movable):
     var big_mode: Bool
     """Set at the first id above max_id: from that line on every line takes
     the slow path, so the fast paths never meet such an id."""
-    var dsum: Pointer[UInt32, MutUntrackedOrigin]
-    """Per node, the declarations under it: 0 for none, j + 1 for just j,
-    DEP_MANY | (r + 1) for several, where declaration r is the one whose lines
-    made the node (see _dep_order in check.mojo)."""
-    var dstamp: List[UInt32]
-    var dlo: Int
-    var dhere: UInt32
-    var record_deps: Bool
     var id_of: UInt64
     """The text of expression id id_of, for _node_lines: the first 8 bytes of
     `},"ie":` and of `{"ie":` followed by its digits, the last 8 of either,
@@ -642,11 +633,6 @@ struct Parser[PAR: Bool](Movable):
         self.big = Dict[String, UInt64]()
         self.big_keys = List[String]()
         self.big_mode = False
-        self.dsum = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
-        self.dstamp = List[UInt32]()
-        self.dlo = 0
-        self.dhere = 0
-        self.record_deps = String(getenv("LOJOK_REORDER")) != "0"
         self.id_of = 0
         self.id_head = 0
         self.id_open = 0
@@ -767,83 +753,13 @@ struct Parser[PAR: Bool](Movable):
         self.st[].count += 1
         self.st[].set_node(idx, kind, a, b, c)
         self.st[].finish(idx)
-        if self.record_deps:
-            self._dep_node(idx, kind & 0xF, a, b, c)
         return idx
-
-    @always_inline
-    def _dep_mark(mut self, j: UInt32, here: UInt32):
-        if self.dstamp.unsafe_get(Int(j)) != here + 1:
-            self.dstamp.unsafe_set(Int(j), here + 1)
-            self.env.deps.append(j)
-
-    @always_inline
-    def _dep_kid(mut self, c: UInt32, mut acc: UInt32, here: UInt32):
-        var sm = self.dsum[unsafe_offset=Int(c)]
-        if sm == 0:
-            return
-        acc = sm if (acc == 0 or acc == sm) else DEP_MANY
-        if Int(c) < self.dlo:
-            self._dep_mark((sm & ~DEP_MANY) - 1, here)
-
-    @always_inline
-    def _dep_name(mut self, n: UInt32, mut acc: UInt32, here: UInt32):
-        var j = self.env.lookup(n)
-        if j == NONE:
-            acc = DEP_MANY
-            self.env.deps.append(n | DEP_NAME)
-            return
-        acc = j + 1 if (acc == 0 or acc == j + 1) else DEP_MANY
-        self._dep_mark(j, here)
-
-    @always_inline
-    def _dep_node(mut self, idx: Int, k: UInt32, a: UInt32, b: UInt32, c: UInt32):
-        """Summarise a new node for the dependency order (sequential only)."""
-        var here = self.dhere
-        var acc: UInt32 = 0
-        if k == E_APP or k == E_LAM or k == E_PI:
-            self._dep_kid(a, acc, here)
-            self._dep_kid(b, acc, here)
-        elif k == E_CONST:
-            self._dep_name(a, acc, here)
-        elif k == E_LET:
-            self._dep_kid(a, acc, here)
-            self._dep_kid(b, acc, here)
-            self._dep_kid(c, acc, here)
-        elif k == E_PROJ:
-            self._dep_kid(a, acc, here)
-            self._dep_name(b, acc, here)
-        elif k == E_COPY:
-            self._dep_kid(a, acc, here)
-        self.dsum[unsafe_offset=idx] = (DEP_MANY | (here + 1)) if (acc & DEP_MANY) != 0 else acc
-
-    def _dep_root(mut self, e: UInt32, here: UInt32):
-        if e == NONE or Int(e) >= self.dlo:
-            return
-        var sm = self.dsum[unsafe_offset=Int(e)]
-        if sm != 0:
-            self._dep_mark((sm & ~DEP_MANY) - 1, here)
 
     def _add_decl(mut self, var d: Decl) raises:
         comptime if Self.PAR:
             self.env.decls.append(d^)
         else:
-            if not self.record_deps:
-                _ = self.env.add(d^)
-                return
-            var here = UInt32(len(self.env.decls))
-            self.dstamp.append(0)
-            self._dep_root(d.type, here)
-            self._dep_root(d.value, here)
-            if d.kind == D_REC:
-                for r in range(Int(d.list_len)):
-                    var o = 3 * (Int(d.list_off) + r) + 2
-                    if o < len(self.env.rules):
-                        self._dep_root(self.env.rules[o], here)
             _ = self.env.add(d^)
-            self.env.dep_end.append(UInt32(len(self.env.deps)))
-            self.dlo = self.st[].count
-            self.dhere = UInt32(len(self.env.decls))
 
     # ------------------------------------------------------------------
     # record handlers, shared by the fast and slow paths
@@ -1209,7 +1125,7 @@ struct Parser[PAR: Bool](Movable):
         var p = self.p
         var pos = start
         var c = p[unsafe_offset=pos + 2] if pos + 256 <= self.size else 0
-        if (c != 97 and c != 102 and c != 105) or not self.record_deps or self.next_e < 10:
+        if (c != 97 and c != 102 and c != 105) or self.next_e < 10:
             return pos
         ref st = self.st[]
         var next = self.next_e
@@ -1226,9 +1142,6 @@ struct Parser[PAR: Bool](Movable):
         var nodes = st.nodes
         var masks = st.masks
         var tab = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=Int(self.digit_tab.unsafe_ptr()))
-        var dsum = self.dsum
-        var dlo = self.dlo
-        var own = DEP_MANY | (self.dhere + 1)
         comptime APP = _pat64['{"app":{']()
         comptime PI = _pat64['{"forall']()
         while pos <= stop:
@@ -1322,13 +1235,6 @@ struct Parser[PAR: Bool](Movable):
                 else:
                     put_loaded[E_PI](nodes, masks, Int(next), a, b)
             pos = q
-            # the summary for the dependency order: what older operands stand
-            # for is used here, and the node stands for this declaration
-            if Int(a) < dlo:
-                self._dep_old(a)
-            if Int(b) < dlo:
-                self._dep_old(b)
-            dsum[unsafe_offset=Int(next)] = own
             next += 1
             tail += 1 << 56
             if tail >= (58 << 56):
@@ -1344,13 +1250,6 @@ struct Parser[PAR: Bool](Movable):
         self.lines += n
         self.fast_lines += n
         return pos
-
-    @always_inline
-    def _dep_old(mut self, a: UInt64):
-        """Mark what the operand a, older than this declaration, stands for."""
-        var sm = self.dsum[unsafe_offset=Int(a)]
-        if sm != 0:
-            self._dep_mark((sm & ~DEP_MANY) - 1, self.dhere)
 
     @always_inline
     def _not_eol(mut self, q: Int) -> Bool:
@@ -2340,8 +2239,6 @@ struct Parser[PAR: Bool](Movable):
             self.doc.ints_only = self.v32
             if not self.v32:
                 self.expr_map = List[UInt32](length=size // 40 + 1024, fill=NONE)
-            if self.record_deps:
-                self.dsum = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(self.st[].cap * 4))
             pos = find_line_end(p, 0, size)
             if pos >= size:
                 return
@@ -2398,9 +2295,6 @@ struct Parser[PAR: Bool](Movable):
                     self._slow(pos, end)
                     pos = end + 1
         comptime if not Self.PAR:
-            if self.record_deps:
-                release(Int(self.dsum), self.st[].cap * 4)
-            self.dstamp = List[UInt32]()
             self.expr_map = List[UInt32]()
             self.name_map = List[UInt32]()
             self.level_map = List[UInt32]()
