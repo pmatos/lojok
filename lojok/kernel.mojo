@@ -237,6 +237,8 @@ struct TypeChecker(Movable):
     """0: reference engine, 1: fast engine with fallback, 2: both, compared."""
     var fast: Int
     """Address of this checker's FastChecker, or 0."""
+    var fast_one: Bool
+    """Whether that is a FastChecker[V, True], the only one of the process."""
     var fast_log: Bool
     var occ_memo: Memo
     """Whether a term mentions one of the occ_len type names of the block
@@ -363,6 +365,7 @@ struct TypeChecker(Movable):
         self.n_dontcare = intern_name(s, "dontcare")
         self.engine = 0
         self.fast = 0
+        self.fast_one = False
         self.binder_match = False
         self.tmp_base = 0
         self.occ_memo = Memo()
@@ -417,11 +420,13 @@ struct TypeChecker(Movable):
         official kernel, where each declaration gets a new checker."""
         self.cur = cur
         self.cur_block = block
-        self.tmp_base += len(self.tmp)
-        self.tmp.clear()
-        self.tmp_by_name.clear()
+        if len(self.tmp) != 0 or len(self.tmp_by_name) != 0:
+            self.tmp_base += len(self.tmp)
+            self.tmp.clear()
+            self.tmp_by_name.clear()
         self.unknown = False
-        self.reason = String()
+        if self.reason.byte_length() != 0:
+            self.reason = String()
         self.read_unverified = False
         self.lps.clear()
         for x in lps:
@@ -442,9 +447,10 @@ struct TypeChecker(Movable):
 
     def end_block(mut self):
         """Drop the generated constants: they live in scratch memory."""
-        self.tmp_base += len(self.tmp)
-        self.tmp.clear()
-        self.tmp_by_name = Dict[UInt32, Int]()
+        if len(self.tmp) != 0 or len(self.tmp_by_name) != 0:
+            self.tmp_base += len(self.tmp)
+            self.tmp.clear()
+            self.tmp_by_name = Dict[UInt32, Int]()
         self.cur_block = NONE
 
     def take_list(mut self) -> List[UInt32]:
@@ -468,7 +474,8 @@ struct TypeChecker(Movable):
         self.whnf_cache.reset()
         self.unfold_cache.reset()
         self.rhs_cache.reset()
-        self.unit_cache = Dict[UInt32, Bool]()
+        if len(self.unit_cache) != 0:
+            self.unit_cache = Dict[UInt32, Bool]()
         self.success.reset()
         self.failure.reset()
 
@@ -492,7 +499,7 @@ struct TypeChecker(Movable):
             self.uses_at = self.cur
             self.uses_blocks.clear()
             var d = env[].decls[Int(self.cur)]
-            var stack = List[UInt32]()
+            var stack = List[UInt32](capacity=32)
             if d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC:
                 for j in range(env[].n_file):
                     var t = env[].decls[j]
@@ -629,7 +636,7 @@ struct TypeChecker(Movable):
         return out^
 
     def levels(self, ll: UInt32) -> List[UInt32]:
-        var out = List[UInt32]()
+        var out = List[UInt32](capacity=self.num_levels(ll))
         level_list_items(self.s, ll, out)
         return out^
 
@@ -948,7 +955,7 @@ struct TypeChecker(Movable):
 
     def infer_pi(mut self, e0: UInt32, infer_only: Bool) raises -> UInt32:
         var fvars = List[UInt32]()
-        var us = List[UInt32]()
+        var us = List[UInt32](capacity=8)
         var e = e0
         while kind(self.s, e) == E_PI:
             var d = instantiate_rev(self.s, self.s[].a(e), fvars)
@@ -972,7 +979,7 @@ struct TypeChecker(Movable):
     def infer_app(mut self, e: UInt32, infer_only: Bool) raises -> UInt32:
         if not infer_only:
             return self._check_app(e)
-        var args = List[UInt32]()
+        var args = List[UInt32](capacity=8)
         var f = get_app_args(self.s, e, args)
         var f_type = self.infer_type_core(f, True)
         var j = 0
@@ -993,7 +1000,7 @@ struct TypeChecker(Movable):
         after every argument; this does the same checks in the same order but
         instantiates the arguments still pending only when the type is not a
         Pi, and once at the end, which builds the same terms."""
-        var args = List[UInt32]()
+        var args = List[UInt32](capacity=8)
         var f = get_app_args(self.s, e, args)
         var f_type = self.ensure_pi_core(self.infer_type_core(f, False))
         var j = 0
@@ -1039,7 +1046,7 @@ struct TypeChecker(Movable):
         var sname = self.s[].b(e)
         var idx = Int(self.s[].c(e))
         var ty = self.whnf(self.infer_type_core(struct_, infer_only))
-        var args = List[UInt32]()
+        var args = List[UInt32](capacity=8)
         var I = get_app_args(self.s, ty, args)
         if kind(self.s, I) != E_CONST:
             raise Error("kernel: invalid projection")
@@ -1216,7 +1223,7 @@ struct TypeChecker(Movable):
             mk_pos = 4
         else:
             return NONE
-        var args = List[UInt32]()
+        var args = List[UInt32](capacity=8)
         _ = get_app_args(self.s, e, args)
         if len(args) <= mk_pos:
             return NONE
@@ -1254,7 +1261,7 @@ struct TypeChecker(Movable):
         return self.env[].ids[Int(d.list_off)]
 
     def mk_nullary_cnstr(mut self, ty: UInt32, nparams: Int) raises -> UInt32:
-        var args = List[UInt32]()
+        var args = List[UInt32](capacity=8)
         var d = get_app_args(self.s, ty, args)
         if kind(self.s, d) != E_CONST:
             return NONE
@@ -1284,7 +1291,7 @@ struct TypeChecker(Movable):
         return i != NONE and self.decl(i).kind == D_CTOR
 
     def expand_eta_struct(mut self, e_type: UInt32, e: UInt32) raises -> UInt32:
-        var args = List[UInt32]()
+        var args = List[UInt32](capacity=8)
         var I = get_app_args(self.s, e_type, args)
         if kind(self.s, I) != E_CONST:
             return e
@@ -1387,7 +1394,7 @@ struct TypeChecker(Movable):
         var x = self.s[].node(e)
         var o = Int(self.s[].str_off[Int(x.a)])
         var n = Int(self.s[].str_len[Int(x.a)])
-        var cs = List[UInt32]()
+        var cs = List[UInt32](capacity=8)
         var i = 0
         while i < n:
             var c = UInt32(self.s[].str_bytes[o + i])
@@ -1464,7 +1471,7 @@ struct TypeChecker(Movable):
             return NONE
         if lk == E_STR:
             c = self.whnf(self.string_lit_to_constructor(c))
-        var args = List[UInt32]()
+        var args = List[UInt32](capacity=8)
         var mk = get_app_args(self.s, c, args)
         if kind(self.s, mk) != E_CONST:
             return NONE
@@ -1755,7 +1762,7 @@ struct TypeChecker(Movable):
 
     def is_def_eq_binding(mut self, t0: UInt32, s0: UInt32) raises -> Bool:
         var k = kind(self.s, t0)
-        var subst = List[UInt32]()
+        var subst = List[UInt32](capacity=8)
         var t = t0
         var s = s0
         while True:
@@ -1888,7 +1895,7 @@ struct TypeChecker(Movable):
             s = mk_app_n(self.s, s, fvars, 0, len(fvars))
         if get_app_num_args(self.s, s) != full:
             return False
-        var s_args = List[UInt32]()
+        var s_args = List[UInt32](capacity=8)
         _ = get_app_args(self.s, s, s_args)
         for i in range(nparams, len(s_args)):
             var proj = mk_proj(self.s, sf_info.n0, UInt32(i - nparams), t)
@@ -1901,8 +1908,8 @@ struct TypeChecker(Movable):
 
     def is_def_eq_app(mut self, t: UInt32, s: UInt32) raises -> Bool:
         if kind(self.s, t) == E_APP and kind(self.s, s) == E_APP:
-            var t_args = List[UInt32]()
-            var s_args = List[UInt32]()
+            var t_args = List[UInt32](capacity=8)
+            var s_args = List[UInt32](capacity=8)
             var t_fn = get_app_args(self.s, t, t_args)
             var s_fn = get_app_args(self.s, s, s_args)
             if self.is_def_eq(t_fn, s_fn) and len(t_args) == len(s_args):
@@ -2104,7 +2111,7 @@ struct TypeChecker(Movable):
         while kind(self.s, ty) == E_PI:
             var x = self.mk_local(self.s[].a(ty), NONE)
             ty = self.whnf(instantiate1(self.s, self.s[].b(ty), x))
-        var args = List[UInt32]()
+        var args = List[UInt32](capacity=8)
         var I = get_app_args(self.s, ty, args)
         if kind(self.s, I) != E_CONST or not self.is_non_rec_structure(self.s[].a(I)):
             return False

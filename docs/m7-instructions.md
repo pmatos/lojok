@@ -63,6 +63,150 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Status on 2026-12-23, sixth round
+
+Measured like the fifth round, with the profile trained on m2, the slice of
+mathlib in the table. Compared with a profile trained on init, that is 0.5%
+less on m2 and 0.3% more on init.
+
+| Corpus (Lean 4.38.0-rc1) | Before | After | Change |
+|---|---:|---:|---:|
+| init | 10.06 G | 6.41 G | −36.3% |
+| std | 17.25 G | 11.23 G | −34.9% |
+| m2 | 7.95 G | 5.32 G | −33.1% |
+| p100k | 17.12 G | 11.32 G | −33.9% |
+| mathlib | 166.1 G | 109.7 G | −34.0% |
+
+p100k is a mathlib export of about 100,000 declarations that ends with
+its dependencies. Most of the gain is in how the same steps are laid out
+for the compiler. The rest is in the steps that are now left out.
+
+**Steps left out**
+
+- **Comparisons with one side in normal form.** When one side of a lazy
+  delta step cannot unfold, the other side goes to its own normal form at
+  once, instead of one step at a time with a comparison after each. The
+  normal form is a reduct whichever steps lead there. Next to a natural
+  number single steps stay, because `offset` can take off what both sides
+  have. About 7% of init.
+- **Proof fields behind `autoParam`.** `prop_dom` now instantiates the
+  universe level of the field's type, so `autoParam.{0} P _` is recognised
+  as a proposition and `cmp_mask` skips the proof. The level has to be zero
+  for every value of the constant's universe parameters. 2.3% of m2.
+- **Proof fields in structure eta.** `eta_struct` uses `cmp_mask` too. The
+  types of both sides were just compared, so the parameters are equal, and a
+  field is skipped only if its proposition reads parameters and fields that
+  are compared or skipped themselves. 0.7% of m2.
+- **Applications of one inductive type** go straight to their arguments:
+  they don't reduce, they aren't proofs and no eta rule applies to them.
+- **Projection chains.** `proj_end` remembers where a chain of projections
+  ends, by structure and field, and `fun x1 .. xm => h x1 .. xm` counts as
+  `h` when `h` reads none of the variables and m arguments are there. Fields
+  read without computing the whole structure are remembered too. Both are
+  new caches, and the verify modes compute their entries again from the
+  whole structure. The idea of comparing where chains end is from
+  [Diesis](https://github.com/michaelreaton/Diesis) (Apache-2.0).
+- **Terms of up to four variables** are found in `evp` by the values of
+  their variables. Until now that held for applications of one or two. An
+  entry has the first copy, the substitution and the values, and is compared
+  in full. Terms of more variables keep an entry with an environment. The
+  number of variables follows from the first copy, so the two kinds of entry
+  can't be confused. 2% of m2 over the version for two variables.
+- **Small numbers** are computed in registers, without lists of limbs.
+
+**The same steps, cheaper**
+
+- **Scopes are checked once.** An environment has a slot for every loose
+  variable of the expression it is used with. That was checked at every
+  evaluation, lookup and comparison. `_root` now requires a closed
+  expression where one enters the engine, and every step keeps the
+  property: a binder's body gets one more slot, and trimming keeps the slots
+  that are read. The verify modes still check it everywhere and count a
+  violation as a cache mismatch. 2% of m2.
+- **Environments** are trimmed, remapped and compared four slots at a time.
+  When a copy reads the same slots further in, the environment that many
+  steps out is trimmed instead of a new one built.
+- **A definition's lambdas** are checked along its type. When a lambda's
+  domain is the same node as the Pi's in the same environment, it is not
+  inferred again, because it was in Check mode with the type.
+- **Heads.** The type of an application's head is looked up in place, and
+  Pis that follow one another are inferred in one loop.
+- **Applications** are evaluated and inferred in functions of their own, one
+  for each mode, and cache slots are kept between looking up and storing.
+- **Spines** are hashed, compared and copied four items at a time.
+  Unfolding, recursors and rules apply a function to arguments where they
+  lie in the spine, without a copy. Spines never move.
+- **Lazy delta** looks each head up once. A name's record holds how early
+  its definition unfolds and whether it is an operation on natural numbers.
+- **Substitutions** of up to three universe levels are found by the
+  parameters' names, without looking up the number of the list first.
+- **Steps and table sizes** are counted down to zero.
+- **Reading.** App, lambda and Pi lines are read with one comparison for
+  each line's end and one conversion for both numbers. Copies are found
+  while reading, for each node when it is made, and one loop reads all three
+  kinds of line. Names and constants have loops of their own. See
+  [m1-loader.md](m1-loader.md).
+- **Universe lists** without a changed level are not built again, and the
+  check of a list against the declaration's parameters is remembered.
+- **Traversals of terms** (`instantiate`, `abstract` and the like) raise a
+  one-word error, because an `Error` is copied at every return. The slots
+  of their memo tables are one record.
+- **Lists** in the inductive code start with room for eight items. Growing
+  from one was half of all allocations.
+- **Large numbers** are added and subtracted with carries and hashed four
+  limbs at a time.
+- **The strict JSON parser**, which reads the inductive blocks, keeps one
+  list of tokens and compares keys only when their fingerprints collide.
+- **Compiled code** (4% of m2). The tables lie at constant distances from
+  the checker, so an access needs no pointer from memory. The nodes start at
+  address 0x60000000 for the same reason. If something is mapped there
+  already, which the allocator's random addresses cause now and then, lojok
+  starts itself again for a new layout, up to 20 times. `pgo.sh` switches off
+  workarounds for processor quirks that add instructions, runs two late LLVM
+  passes and tuned `llc` settings, and always builds for x86-64-v3 where the
+  processor can run it, because a profile fits only the code it was trained
+  on. `scripts/sink_addresses.py` puts each "checker + constant" next to its
+  use, so that it becomes part of the load. The settings were
+  chosen by counts on the start of m2: about 45 others gave less than 0.1%
+  or nothing. Counts of two builds with retrained profiles can differ by 1%
+  through register choices alone, so compare plain builds too.
+
+Measured and not kept:
+
+- Comparing types before evaluating them, again: it avoids 9% of the
+  evaluations and costs 190 instructions for each match.
+- Reusing an argument's value when its type is known to be that of an
+  application seen before: 19% of the applications qualify, but evaluation
+  drops arguments that are not read, so equal values don't imply equal
+  types.
+- `evp` by values for five to eight variables in a table of its own (m2
+  +1.0%), and `infp` by values for three (m2 +0.35%).
+- Evaluating a domain with the argument's type as a hint: 1.6% less on m2
+  without a profile, 0.2% with one.
+- One table for types and values, and no `evtab` lookup for nested terms.
+- Comparing the ends of two projection chains before the structures: m2
+  +2.0%, or no change when only known ends are used.
+- The direct path of inductive types for constructor applications: no
+  change.
+- Finding applications by all their captured values, as Diesis does: at
+  most 2.4% before the cost of the keys.
+
+**The verify modes reach further.** `--verify-fresh` used to do the same as
+`--verify-shallow` in the fast engine: one level, with nested entries taken
+from the tables. It now recomputes without any earlier entry of `evtab`,
+`inftab`, `evp` and `infp` at any depth, within 10,000 steps. Hits of `evp`
+and `infp` are also checked when they happen, and hits of `utab` and `endtab`
+are checked at all. Memos that belong to a value, `eqtab`, `projtab` and
+`endtab` are still used inside a recomputation, and have checks of their own.
+
+36 planted bugs, one at a time, showed what the checks missed. Ten that make
+lojok accept a wrong proof got past every test and check of the time. Each now
+fails at least one file of `tests/keys` (79 files, `scripts/gen_key_tests.py`),
+and leanchecker 4.38.0-rc1 agrees with lojok on all of them. Four more, which
+leave out a comparison in `evp`, now show in the verify modes. Seven are
+caught by nothing. For each there is a reason why it can't lead to a wrong
+accept, but no proof.
+
 ### Status on 2026-12-23, fifth round
 
 Measured like the fourth round, with the profile retrained on init.
@@ -759,6 +903,13 @@ optimisation hint, and gives the intrinsics LLVM 21's "unknown size"
 operand. The profile only fits IR from the same source and Mojo nightly;
 `scripts/pgo.sh build` reports how many functions changed since it was
 trained.
+
+Since the sixth round `scripts/pgo.sh` builds for x86-64-v3 on every machine
+that can run it. Mojo's library picks vector widths by processor, and on one
+with AVX-512 over 50 functions no longer matched the profile. The script also
+passes the optimised IR through `scripts/sink_addresses.py` before `llc`. Set
+`MOJO_FLAGS="--debug-level line-tables"` to profile the result, but not to
+count it: line tables change the code of about 50 functions.
 
 nano-lean and gruszka are also built with PGO in the arena. A plain
 `cargo build --release` of nano-lean needs 30.4 G on init where its PGO
