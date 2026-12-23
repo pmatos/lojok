@@ -2,11 +2,13 @@
 
 The file is cut into chunks at line boundaries. Workers parse chunks with
 Parser[True], which writes each expression node at its export id and keeps
-names, levels and declarations with export ids. The main thread then checks
-that the chunks fit together, interns names and levels in file order,
-patches the expression operands that refer to names, levels and literal
-pools, finishes every node in id order and adds the declarations in file
-order.
+names, levels and declarations with export ids. Three threads then take the
+chunks in file order, each one behind the one before it. The main thread
+checks that the chunks fit together, interns names and levels, patches the
+expression operands that refer to names, levels and literal pools, finishes
+those nodes and adds the declarations. The second thread finishes all other
+nodes in id order, and the third one looks for copies among them
+(copysearch.CopySearch).
 
 Any irregularity raises. The caller then reloads the file sequentially into
 a fresh store, so the verdict and its line number never depend on -j.
@@ -14,13 +16,14 @@ a fresh store, so the verdict and its line number never depend on -j.
 
 from std.atomic import Atomic
 
+from lojok.copysearch import CopySearch, reserve_reps
 from lojok.env import Env, Decl, D_INDUCT, D_CTOR, D_REC
 from lojok.io import BytePtr, drop_pages, monotonic_ns, thread_cpu_ns
 from lojok.loader import Parser, Track, find_line_end, read_format
 from lojok.store import Store, NONE, N_STR, L_PARAM, L_SUCC
 from lojok.threads import Pool, nap_us
 
-comptime CHUNK_BYTES = 64 * 1024 * 1024
+comptime CHUNK_BYTES = 16 * 1024 * 1024
 
 comptime ParPtr = Pointer[Parser[True], MutUntrackedOrigin]
 comptime StorePtr = Pointer[Store, MutUntrackedOrigin]
@@ -42,6 +45,7 @@ struct LoadStats(Movable):
         self.phase_ns = List[Int]()
 
 
+comptime SearchPtr = Pointer[CopySearch, MutUntrackedOrigin]
 comptime FlagPtr = Pointer[Int64, MutUntrackedOrigin]
 
 
@@ -51,6 +55,56 @@ struct _Ctx:
     var done: FlagPtr
     """done[t] becomes 1 once chunk t is parsed (or skipped)."""
     var abort: FlagPtr
+    var st: StorePtr
+    var chunks: Int
+    var ends: FlagPtr
+    """The id after the last node of each chunk that the main thread is done
+    with."""
+    var taken: FlagPtr
+    """How many chunks the main thread is done with."""
+    var search: SearchPtr
+    var finish_ns: Int
+
+
+def _finish(ctx: Int, t: Int):
+    """The second thread."""
+    var c = Pointer[_Ctx, MutUntrackedOrigin](unsafe_from_address=ctx)
+    var st = c[].st
+    var reps = st[].reps
+    try:
+        var e0 = 0
+        for i in range(c[].chunks):
+            while Atomic[Int64].load(c[].taken) <= Int64(i):
+                if Atomic[Int64].load(c[].abort) != 0:
+                    return
+                nap_us(50)
+            var e1 = Int(c[].ends[unsafe_offset=i])
+            var t0 = monotonic_ns()
+            st[].finish_range(e0, e1)
+            for e in range(e0, e1):
+                reps[unsafe_offset=e] = UInt32(e)
+            c[].search[].give(e1)
+            c[].finish_ns += monotonic_ns() - t0
+            e0 = e1
+    except:
+        Atomic[Int64].store(c[].abort, 1)
+
+
+def _last_expr(p: BytePtr, size: Int) -> Int:
+    """The number after the last `"ie":` near the end of the file, which
+    says about how many expressions there are, or 0."""
+    var i = size - 5
+    var low = max(size - (1 << 20), 0)
+    while i >= low:
+        if p[unsafe_offset=i] == 0x22 and p[unsafe_offset=i + 1] == 0x69 and p[unsafe_offset=i + 2] == 0x65 and p[unsafe_offset=i + 3] == 0x22:
+            var v = 0
+            var j = i + 5
+            while j < size and p[unsafe_offset=j] >= 48 and p[unsafe_offset=j] <= 57 and v <= size:
+                v = v * 10 + Int(p[unsafe_offset=j]) - 48
+                j += 1
+            return min(v, size)
+        i -= 1
+    return 0
 
 
 def _parse_chunk(ctx: Int, t: Int):
@@ -111,7 +165,6 @@ struct _Commit:
             raise Error("fallback")
         _chain(self.next_n, c.tn)
         _chain(self.next_l, c.tl)
-        var e0 = self.next_e
         _chain(self.next_e, c.te)
         stats.lines += c.lines
         stats.fast_lines += c.fast_lines
@@ -121,10 +174,7 @@ struct _Commit:
         t = monotonic_ns()
         self._operands(c, st)
         stats.phase_ns[2] += monotonic_ns() - t
-        t = monotonic_ns()
-        st[].finish_range(Int(e0), Int(self.next_e))
         st[].count = Int(self.next_e)
-        stats.phase_ns[3] += monotonic_ns() - t
         t = monotonic_ns()
         self._decls(c, env)
         stats.phase_ns[4] += monotonic_ns() - t
@@ -162,6 +212,7 @@ struct _Commit:
             var e = Int(c.c_fix_sort[k])
             var x = st[].node(UInt32(e))
             st[].set_node(e, x.info, _map(self.lm, x.a), x.b, x.c)
+            st[].finish(e)
         for k in range(len(c.c_fix_const)):
             var e = Int(c.c_fix_const[k])
             var x = st[].node(UInt32(e))
@@ -171,6 +222,7 @@ struct _Commit:
             for j in range(len_):
                 self.lv.append(_map(self.lm, c.c_lists[o + j]))
             st[].set_node(e, x.info, _map(self.nm, x.a), st[].level_list(self.lv), x.c)
+            st[].finish(e)
         for k in range(len(c.c_fix_proj)):
             var e = Int(c.c_fix_proj[k])
             var x = st[].node(UInt32(e))
@@ -183,6 +235,7 @@ struct _Commit:
             for j in range(Int(c.c_nat_len[Int(x.a)])):
                 self.limbs.append(c.c_nat_limbs[o + j])
             st[].set_node(e, x.info, st[].nat_pool_add(self.limbs), x.b, x.c)
+            st[].finish(e)
         for k in range(len(c.c_fix_str)):
             var e = Int(c.c_fix_str[k])
             var x = st[].node(UInt32(e))
@@ -192,6 +245,7 @@ struct _Commit:
                 length=Int(c.c_str_len[Int(x.a)]),
             )
             st[].set_node(e, x.info, st[].str_pool_add(sp), x.b, x.c)
+            st[].finish(e)
 
     def _decls(mut self, c: Parser[True], mut env: Env) raises:
         for k in range(len(c.env.decls)):
@@ -228,10 +282,11 @@ struct _Commit:
 
 
 def load_parallel(
-    p: BytePtr, size: Int, st: StorePtr, threads: Int, chunk_bytes: Int, mut env: Env, mut stats: LoadStats
+    p: BytePtr, size: Int, st: StorePtr, threads: Int, chunk_bytes: Int, mut env: Env, mut stats: LoadStats,
+    search: SearchPtr,
 ) raises:
     """Parse chunks on `threads` workers while the calling thread commits
-    them in file order."""
+    them in file order. The search for copies may still run at the end."""
     read_format(p, size, st)
     var first = find_line_end(p, 0, size)
     if first >= size:
@@ -254,14 +309,25 @@ def load_parallel(
         parsers.append(Parser[True](p, size, st, starts[i], stop))
     var done = List[Int64](length=n, fill=0)
     var abort = List[Int64](length=1, fill=0)
+    var ends = List[Int64](length=n, fill=0)
+    var taken = List[Int64](length=1, fill=0)
     var ctx = _Ctx(
         ParPtr(unsafe_from_address=Int(parsers.unsafe_ptr())),
         FlagPtr(unsafe_from_address=Int(done.unsafe_ptr())),
         FlagPtr(unsafe_from_address=Int(abort.unsafe_ptr())),
+        st,
+        n,
+        FlagPtr(unsafe_from_address=Int(ends.unsafe_ptr())),
+        FlagPtr(unsafe_from_address=Int(taken.unsafe_ptr())),
+        search,
+        0,
     )
     stats.phase_ns = List[Int](length=6, fill=0)
+    reserve_reps(st, st[].cap)
+    search[].start(_last_expr(p, size) + 1)
     var t0 = monotonic_ns()
     var pool = Pool(n, threads, Int(Pointer(to=ctx)), _parse_chunk)
+    var behind = Pool(1, 1, Int(Pointer(to=ctx)), _finish)
     var commit = _Commit()
     var err = String()
     var c0 = thread_cpu_ns()
@@ -271,17 +337,29 @@ def load_parallel(
             nap_us(200)
         stats.phase_ns[5] += monotonic_ns() - t
         try:
+            if Atomic[Int64].load(ctx.abort) != 0:
+                raise Error("fallback")
             commit.chunk(parsers[i], st, env, stats)
+            ctx.ends[unsafe_offset=i] = Int64(st[].count)
+            Atomic[Int64].store(ctx.taken, Int64(i + 1))
         except e:
             err = String(e)
             Atomic[Int64].store(ctx.abort, 1)
             break
     stats.commit_cpu_ns = thread_cpu_ns() - c0
     pool.join()
+    behind.join()
+    if Atomic[Int64].load(ctx.abort) != 0 and err.byte_length() == 0:
+        err = String("fallback")
+    stats.phase_ns[3] = ctx.finish_ns
+    st[].num_reps = max(st[].count, 1)
+    search[].end(err.byte_length() == 0)
     stats.phase_ns[0] = monotonic_ns() - t0
     _ = ctx.parsers  # keeps ctx and the flags alive while workers use them
     _ = len(parsers)
     _ = done[0]
     _ = abort[0]
+    _ = ends[0]
+    _ = taken[0]
     if err.byte_length() > 0:
         raise Error(err)

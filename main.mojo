@@ -7,7 +7,8 @@ from lojok.io import MappedFile, max_rss_bytes, monotonic_ns
 from lojok.env import Env
 from lojok.loader import Parser
 from lojok.prelude import print_digests
-from lojok.pload import CHUNK_BYTES, LoadStats, load_parallel
+from lojok.copysearch import CopySearch
+from lojok.pload import CHUNK_BYTES, LoadStats, SearchPtr, load_parallel
 from lojok.store import Store
 from lojok.threads import Pool, CHECKER_STACK_BYTES
 
@@ -147,11 +148,15 @@ def main():
     var fallback = String()
     if workers > 1:
         var env = Env()
+        var search = CopySearch(sp)
+        var sr = SearchPtr(unsafe_from_address=Int(Pointer(to=search)))
         try:
-            load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls)
-            finish(store, env, ls, t0, stats, dump, digests, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
+            load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls, sr)
+            finish(store, env, ls, t0, stats, dump, digests, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers, Int(sr))
         except e:
             fallback = String(e)
+        end_search(Int(sr))
+        _ = search^
         try:
             store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES)
         except e:
@@ -186,6 +191,7 @@ struct _CheckJob:
     var vmode: Int
     var verify_budget: Int
     var threads: Int
+    var search: Int
     var result: CheckResult
     var error: String
     var done: Bool
@@ -201,6 +207,7 @@ struct _CheckJob:
         self.vmode = 0
         self.verify_budget = 0
         self.threads = 1
+        self.search = 0
         self.result = CheckResult()
         self.error = String()
         self.done = False
@@ -219,16 +226,28 @@ def _run_check(ctx: Int, t: Int):
             job[].vmode,
             job[].verify_budget,
             job[].threads,
+            job[].search,
         )
         job[].done = True
     except e:
         job[].error = String(e)
 
 
+def end_search(search: Int):
+    """Stop the search for copies if it still runs: nothing needs it any
+    more."""
+    ref c = SearchPtr(unsafe_from_address=search)[]
+    c.end(False)
+    try:
+        c.join()
+    except:
+        pass
+
+
 def finish(
     store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, digests: Bool, fallback: String,
     check: Bool, verify: Bool, trace: Bool, only: String, verify_every: Int, vmode: Int,
-    verify_budget: Int, threads: Int,
+    verify_budget: Int, threads: Int, search: Int = 0,
 ):
     var t1 = monotonic_ns()
     if stats:
@@ -245,6 +264,8 @@ def finish(
                 line += " " + String(ls.phase_ns[i] // 1_000_000)
             print(line, "(total names operands finish decls waiting)")
             print("commit_cpu_ms", ls.commit_cpu_ns // 1_000_000)
+    if search != 0 and (dump or digests or not check):
+        end_search(search)
     if dump:
         store.hash_all(0, store.count)
         dump_decls(store, env)
@@ -271,12 +292,15 @@ def finish(
     job.vmode = vmode
     job.verify_budget = verify_budget
     job.threads = threads
+    job.search = search
     try:
         var pool = Pool(1, 1, Int(Pointer(to=job)), _run_check, CHECKER_STACK_BYTES)
         pool.join()
     except e:
         print("error:", e)
         exit(ERROR)
+    if search != 0:
+        end_search(search)
     var t2 = monotonic_ns()
     if job.error.byte_length() > 0:
         print("error:", job.error)
@@ -291,6 +315,11 @@ def finish(
         print("cache_hits", r.cache_hits, "cache_verified", r.cache_verified, "cache_abandoned", r.cache_abandoned,
               "cache_mismatches", r.cache_mismatches,
               "check_ms", (t2 - t1) // 1_000_000)
+        if len(r.par_ms) > 0:
+            var line = String("threads_ms")
+            for i in range(len(r.par_ms)):
+                line += " " + String(r.par_ms[i])
+            print(line, "(setup blocks check waited idle cpu)")
         print("prelude", env.prelude.summary())
         print("nat_ops", r.nat_ops, "nat_big_ops", r.nat_big_ops)
         print("peak_scratch_nodes", r.peak_nodes, "in", r.peak_decl)

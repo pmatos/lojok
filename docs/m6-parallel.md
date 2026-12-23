@@ -117,6 +117,51 @@ session also gave its tables back and took fresh ones. On inputs of at least
 clears them in place. System time on mathlib at `-j 8` fell from 37 to 22 s.
 `-j 1` does neither, because page faults cost no user instructions.
 
+### Less work on one thread (2026-12-23)
+
+A mathlib run at `-j 4` spent 18 of its 64 s where only one thread worked:
+11.5 s in `find_copies` (see [m7-instructions.md](m7-instructions.md)), 4.6 s
+in loading, which waited for its slowest single-thread stage, and 1.5 s in
+hashing every term. The workers themselves were well balanced: they waited
+10 ms for inductive blocks, ended within 1 ms of each other, and no long
+declaration came near the end. So the work went into the one-thread parts:
+
+- **Loading is a pipeline.** The main thread still takes the chunks in file
+  order, but only for names, levels, operands that refer to them, and
+  declarations. A second thread, one chunk behind, finishes the other nodes.
+  Chunks are 16 MiB instead of 64, so each stage starts early.
+- **Copies are found by a thread of its own** (`copysearch.mojo`), behind the
+  second one, and it goes on while the workers check. An item waits until the
+  search has passed every term that it can see. The wait saves time but the
+  verdict does not need it: the loader first writes each node's own number
+  as its representative, which is always right, since it only says that no
+  copy is known. The search fetches ahead what later nodes need, and its
+  table has 20 bytes for each of 0.75 places per node instead of 24 bytes for
+  each of 1 to 2 places. That matters because it overlaps with the workers'
+  tables: with the larger table, mathlib ran out of 15 GB.
+- **Terms are hashed on demand** also with threads. Two workers may hash the
+  same term at once, but they write the same value, with atomic stores.
+- **Two workers start late.** The search and the main thread's blocks each
+  need a CPU at first. So the last worker starts after the search, and the
+  one before it after the blocks.
+
+`-j 1` still runs `find_copies` as before. The PGO training also loads its
+file with threads, because LLVM compiles code that no run reached for size.
+These runs weigh a twentieth of the others: with equal weight they changed
+how the `-j 1` loader was compiled and cost it 0.3%.
+
+The words that the search shares with other threads are outside its struct.
+At first they were fields. A method with `mut self` may keep fields in
+registers and write them back, and `join` did: it put back an old count of
+finished nodes after the search had written a newer one, and the workers
+waited forever.
+
+`--stats` prints `threads_ms`: the setup, the blocks and the whole check,
+then, summed over the workers, the time they waited, the time between the
+end of each and of the last one, and their CPU time.
+
+TIMES
+
 ## Verification
 
 `scripts/compare_jobs.py` now compares the deterministic `--stats` lines

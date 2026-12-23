@@ -67,19 +67,31 @@ case "$mode" in
     runs() {  # runs BINARY PREFIX
       for f in "${files[@]}"; do
         LLVM_PROFILE_FILE="$work/$2-%p.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 "$1" "$f" > /dev/null
+        # code that no run reaches is compiled for size, so load the file with
+        # threads too; the checking is the same code as above
+        LLVM_PROFILE_FILE="$work/par-$2-%p.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 LOJOK_BLOCKS_ONLY=1 \
+          "$1" -j 4 "$f" > /dev/null
       done
+    }
+    # the profiles of the runs, where those with threads count little, so that
+    # they don't change how the code of one thread is compiled
+    profiles() {  # profiles PREFIX
+      printf -- '-weighted-input=20,%s\n' "$work/$1"-*.profraw
+      printf '%s\n' "$work/par-$1"-*.profraw
     }
     files=("$@")
     compile "$work/lojok.ll" "$work/gen.o" -pgo-kind=pgo-instr-gen-pipeline
     "${CLANG:-clang}" -fprofile-generate "$work/gen.o" "${link[@]}" -o "$work/lojok-gen"
     runs "$work/lojok-gen" run
-    llvm-profdata merge -o "$work/stage1.profdata" "$work"/run-*.profraw
+    # shellcheck disable=SC2046
+    llvm-profdata merge -o "$work/stage1.profdata" $(profiles run)
     compile "$work/lojok.ll" "$work/cs.o" -pgo-kind=pgo-instr-use-pipeline -profile-file="$work/stage1.profdata" \
       -cspgo-kind=cspgo-instr-gen-pipeline -cs-profilegen-file="$work/cs-%p.profraw"
     "${CLANG:-clang}" -fprofile-generate "$work/cs.o" "${link[@]}" -o "$work/lojok-cs"
     runs "$work/lojok-cs" cs
     mkdir -p pgo
-    llvm-profdata merge -o pgo/lojok.profdata "$work/stage1.profdata" "$work"/cs-*.profraw
+    # shellcheck disable=SC2046
+    llvm-profdata merge -o pgo/lojok.profdata "$work/stage1.profdata" $(profiles cs)
     ;;
   *)
     echo "unknown mode: $mode" >&2

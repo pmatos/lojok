@@ -21,12 +21,14 @@ from std.os import getenv
 from std.sys import size_of
 
 from lojok.copies import find_copies, verify_copies
+from lojok.copysearch import CopySearch
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
 from lojok.expr import expr_eq, expr_eq_known, show
 from lojok.fast import FastChecker, TPtr, env_int
 from lojok.memo import Memo
+from lojok.io import monotonic_ns, thread_cpu_ns
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
@@ -73,9 +75,14 @@ struct CheckResult(Movable):
     var fast_fallbacks: Int
     var missing_ref: Bool
     """An item used a generated constant the export lacks (see check_env)."""
+    var par_ms: List[Int]
+    """With several threads: the setup, the inductive blocks and all the
+    checking, and, summed over the workers, waiting, the time between the
+    end of each one and of the last one, and CPU time."""
 
     def __init__(out self):
         self.missing_ref = False
+        self.par_ms = List[Int]()
         self.verdict = 0
         self.message = String()
         self.checked = 0
@@ -754,9 +761,21 @@ struct _ParJob:
     """The first block or quotient record the main thread has not finished.
     A declaration runs only below it, so it sees every block before it."""
     var quot_ok_at: Int64
+    var copied: Int
+    """The address of the number of nodes whose copies are known. An item
+    waits for the nodes that it can see, tops of them."""
+    var tops: Int
+    var clocks: Int
+    """For each worker the time it waited, when it ended and its CPU time."""
     var keep_going: Bool
+    var n: Int
+    """The number of declarations."""
+    var workers: Int
 
-    def __init__(out self, tcs: Int, outs: Int, tasks: Int, runs: Int, nruns: Int, n: Int, keep_going: Bool, frontier: Int):
+    def __init__(
+        out self, tcs: Int, workers: Int, outs: Int, tasks: Int, runs: Int, nruns: Int, n: Int, keep_going: Bool, frontier: Int,
+        copied: Int, tops: Int, clocks: Int,
+    ):
         self.tcs = tcs
         self.outs = outs
         self.tasks = tasks
@@ -766,7 +785,12 @@ struct _ParJob:
         self.stop = Atomic[Int64](Int64(n))
         self.frontier = Int64(frontier)
         self.quot_ok_at = Int64(n)
+        self.copied = copied
+        self.tops = tops
+        self.clocks = clocks
         self.keep_going = keep_going
+        self.n = n
+        self.workers = workers
 
 
 comptime I64Ptr = Pointer[Int64, MutUntrackedOrigin]
@@ -789,20 +813,41 @@ def _par_worker(ctx: Int, t: Int):
     var runs = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=job[].runs)
     var frontier = _addr(job[].frontier)
     var quot_ok_at = _addr(job[].quot_ok_at)
+    var copied = I64Ptr(unsafe_from_address=job[].copied)
+    var tops = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=job[].tops)
     var base = tc[].s[].count
     var k = 0
     var end = 0
+    var waited = 0
+    # The search for copies and the main thread use a CPU each at first, and
+    # the search has a large table then. So the last worker starts after the
+    # search and the one before it after the main thread's blocks.
+    var n = job[].n
+    if t > 0 and t == job[].workers - 1:
+        while Int(Atomic[Int64].load(copied)) < Int(tops[unsafe_offset=n - 1]) and Int(job[].stop.load()) == n:
+            nap_us(200)
+    elif t > 0 and t == job[].workers - 2:
+        while Int(Atomic[Int64].load(frontier)) < n and Int(job[].stop.load()) == n:
+            nap_us(200)
     while True:
         if k == end:
             var q = Int(job[].next.fetch_add(1))
             if q >= job[].nruns:
+                var c = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=job[].clocks).unsafe_offset(3 * t)
+                c[unsafe_offset=0] = waited
+                c[unsafe_offset=1] = monotonic_ns()
+                c[unsafe_offset=2] = thread_cpu_ns()
                 return
             k = runs[unsafe_offset=q]
             end = runs[unsafe_offset=q + 1]
         var i = tasks[unsafe_offset=k]
         k += 1
-        while i >= Int(Atomic[Int64].load(frontier)) and i <= Int(job[].stop.load()):
+        var tw = monotonic_ns()
+        while (
+            i >= Int(Atomic[Int64].load(frontier)) or Int(Atomic[Int64].load(copied)) < Int(tops[unsafe_offset=i])
+        ) and i <= Int(job[].stop.load()):
             nap_us(20)
+        waited += monotonic_ns() - tw
         if i > Int(job[].stop.load()):
             continue
         tc[].quot_init = Int(Atomic[Int64].load(quot_ok_at)) < i
@@ -864,7 +909,7 @@ def _publish(env: EPtr, penv: EPtr, mut mtc: TypeChecker, b: Int, next: Int, d: 
 
 def check_env(
     s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: String = String(),
-    verify_every: Int = 1, vmode: Int = 0, verify_budget: Int = 0, threads: Int = 1,
+    verify_every: Int = 1, vmode: Int = 0, verify_budget: Int = 0, threads: Int = 1, search: Int = 0,
 ) raises -> CheckResult:
     """Check every item in file order and report the first failure. With
     threads > 1, worker threads check the declarations while this thread
@@ -900,25 +945,30 @@ def check_env(
     tc.fast_log = getenv("LOJOK_FAST_LOG").byte_length() > 0
     s[].track_masks = False
     if only.byte_length() == 0 and needs_replay(s, env, tc):
+        if search != 0:
+            Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].join()
         return _check_replay(s, env, tc, trace)
     var bad_copies = 0
     if tc.engine != 0:
-        find_copies(s)
+        if search == 0:
+            find_copies(s)
+        elif verify or not (threads > 1 and not trace and only.byte_length() == 0):
+            Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].join()
         if verify:
             bad_copies = verify_copies(s)
     if threads > 1 and not trace and only.byte_length() == 0:
         if tc.verify:
-            var rv = _check_parallel[True](s, env, tc, sel, threads, keep_going)
+            var rv = _check_parallel[True](s, env, tc, sel, threads, keep_going, search)
             if not rv.missing_ref:
                 rv.cache_mismatches += bad_copies
                 return rv^
         else:
-            var r = _check_parallel[False](s, env, tc, sel, threads, keep_going)
+            var r = _check_parallel[False](s, env, tc, sel, threads, keep_going, search)
             if not r.missing_ref:
                 return r^
         # only the sequential checker adds the generated constants the
         # export lacks, which some item uses: check again on one thread
-        return check_env(s, env, verify, trace, only, verify_every, vmode, verify_budget, 1)
+        return check_env(s, env, verify, trace, only, verify_every, vmode, verify_budget, 1, search)
     if tc.verify:
         res.cache_mismatches += bad_copies
         return _check_seq[True](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
@@ -1006,9 +1056,10 @@ def _finish(
 
 
 def _check_parallel[V: Bool](
-    s: SPtr, env: EPtr, tc: TypeChecker, sel: _Selection, threads: Int, keep_going: Bool,
+    s: SPtr, env: EPtr, tc: TypeChecker, sel: _Selection, threads: Int, keep_going: Bool, search: Int,
 ) raises -> CheckResult:
     var res = CheckResult()
+    var t0 = monotonic_ns()
     var n = len(env[].decls)
     var failures = 0
     var block_status = List[UInt8](length=Int(env[].num_blocks), fill=UInt8(PENDING))
@@ -1030,6 +1081,22 @@ def _check_parallel[V: Bool](
             else:
                 tasks.append(i)
         i = next
+    var all_copied = Int64.MAX
+    var copied = Int(Pointer(to=all_copied))
+    if search != 0 and tc.engine != 0:
+        copied = Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].done_at()
+    # the nodes of the first items are the first nodes of the file
+    var tops = List[UInt32](capacity=n)
+    var top = UInt32(0)
+    for j in range(n):
+        var d = env[].decls[j]
+        for e in [d.type, d.value]:
+            if e != NONE:
+                top = max(top, e + 1)
+        if d.kind == D_REC:
+            for r in range(Int(d.list_len)):
+                top = max(top, env[].rules[3 * (Int(d.list_off) + r) + 2] + 1)
+        tops.append(top)
     var outs = List[Outcome](length=n, fill=Outcome())
     var loaded = s[].count
     var w = max(min(threads, len(tasks)), 1)
@@ -1037,7 +1104,6 @@ def _check_parallel[V: Bool](
     var region = (s[].limit - loaded) // (w + 1)
     # the workers' stores share the names, so they are made first: the main
     # thread's copy then holds every name a worker can see, with the same id
-    s[].hash_all(0, loaded)
     var stores = List[Store](capacity=w)
     for k in range(w):
         stores.append(Store(fork_of=s[], base=loaded + (k + 1) * region, size=region))
@@ -1067,9 +1133,10 @@ def _check_parallel[V: Bool](
     mtc.shallow = tc.shallow
     mtc.fresh = tc.fresh
     mtc.verify_budget = tc.verify_budget
+    var clocks = List[Int](length=3 * w, fill=0)
     var job = _ParJob(
-        Int(tcs.unsafe_ptr()), Int(outs.unsafe_ptr()), Int(tasks.unsafe_ptr()), Int(runs.unsafe_ptr()), len(runs) - 1,
-        n, keep_going, mains[0] if len(mains) > 0 else n,
+        Int(tcs.unsafe_ptr()), w, Int(outs.unsafe_ptr()), Int(tasks.unsafe_ptr()), Int(runs.unsafe_ptr()), len(runs) - 1,
+        n, keep_going, mains[0] if len(mains) > 0 else n, copied, Int(tops.unsafe_ptr()), Int(clocks.unsafe_ptr()),
     )
     var jp = Pointer[_ParJob, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=job)))
     # Atomic[Int64] holds just its value, so its address reads as an Int64
@@ -1081,6 +1148,9 @@ def _check_parallel[V: Bool](
         tcs[k].cancel_at = stop_addr
         tcs[k].slow_tick = True
     s[].nm[].frozen = True
+    var t1 = monotonic_ns()
+    res.par_ms = List[Int](length=6, fill=0)
+    res.par_ms[0] = (t1 - t0) // 1_000_000
     var failure = String()
     try:
         var pool = Pool(w, w, Int(Pointer(to=job)), _par_worker, CHECKER_STACK_BYTES)
@@ -1113,7 +1183,14 @@ def _check_parallel[V: Bool](
             # stop every worker: the run ends with this error
             _lower_stop(jp, -1)
         Atomic[Int64].store(frontier, Int64(n))
+        res.par_ms[1] = (monotonic_ns() - t1) // 1_000_000
         pool.join()
+        var t2 = monotonic_ns()
+        res.par_ms[2] = (t2 - t1) // 1_000_000
+        for k in range(w):
+            res.par_ms[3] += clocks[3 * k] // 1_000_000
+            res.par_ms[4] += (t2 - clocks[3 * k + 1]) // 1_000_000
+            res.par_ms[5] += clocks[3 * k + 2] // 1_000_000
     except e:
         if failure.byte_length() == 0:
             failure = String(e)
@@ -1121,6 +1198,8 @@ def _check_parallel[V: Bool](
     if failure.byte_length() > 0:
         raise Error(failure)
     _ = job.next.load()
+    if search != 0:
+        Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].join()
     i = 0
     while i < n:
         var d = env[].decls[i]
@@ -1136,6 +1215,9 @@ def _check_parallel[V: Bool](
                 return res^
         i = next
     var r = _finish(res^, s, pep, mtc, block_status, quot_status, True, keep_going, failures)
+    _ = all_copied
+    _ = tops^
+    _ = clocks^
     _ = tasks^
     _ = runs^
     _ = fcs^
