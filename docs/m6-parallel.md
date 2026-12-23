@@ -119,10 +119,10 @@ clears them in place. System time on mathlib at `-j 8` fell from 37 to 22 s.
 
 ### Less work on one thread (2026-12-23)
 
-A mathlib run at `-j 4` spent 18 of its 64 s where only one thread worked:
-11.5 s in `find_copies` (see [m7-instructions.md](m7-instructions.md)), 4.6 s
-in loading, which waited for its slowest single-thread stage, and 1.5 s in
-hashing every term. The workers themselves were well balanced: they waited
+With a build without a profile, a mathlib run at `-j 4` spent 18 of its 64 s
+where only one thread worked: 11.5 s in `find_copies` (see
+[m7-instructions.md](m7-instructions.md)), 4.6 s in loading, which waited for
+its slowest single-thread stage, and 1.5 s in hashing every term. The workers themselves were well balanced: they waited
 10 ms for inductive blocks, ended within 1 ms of each other, and no long
 declaration came near the end. So the work went into the one-thread parts:
 
@@ -160,7 +160,24 @@ waited forever.
 then, summed over the workers, the time they waited, the time between the
 end of each and of the last one, and their CPU time.
 
-TIMES
+Mathlib (Lean 4.38.0-rc1) on a cloud machine with 4 CPUs and 15 GB, builds
+with a profile, `before` being PR 13. All runs accept it:
+
+| Run | Wall | User | System | Peak RSS |
+|---|---:|---:|---:|---:|
+| `-j 4`, before | 41.7 and 41.1 s | 121 and 122 s | 13 and 14 s | 12.0 GB |
+| `-j 4`, now | 32.2 and 29.9 s | 121 and 107 s | 5 and 7 s | 11.9 GB |
+| `-j 8`, before | 47.7 s | 138 s | 22 s | 13.6 GB |
+| `-j 8`, now | 36.5 s | 129 s | 12 s | 13.7 GB |
+
+The runs of neighbours above are part of this difference. Without them,
+the changes of this section took one run from 46.2 to 43.0 s.
+
+`scripts/compare_jobs.py` at `-j 3` and `-j 8` found no difference from `-j 1`
+in the 1,085 tests outside `perf/`, and all 1,137 tests are right at `-j 1`
+and `-j 4`. On init and std, the thread's copies equal those of `find_copies`
+for every node, and `--verify-shallow 1` and `--verify-fresh 1` at `-j 4` found no
+mismatch.
 
 ## Verification
 
