@@ -205,17 +205,31 @@ def utf8_valid(s: Span[UInt8, _]) -> Bool:
     return True
 
 
+struct Tok(TrivialRegisterPassable):
+    var start: Int
+    var end: Int
+    var next: Int32
+    var kind: UInt8
+    var escaped: Bool
+
+    @always_inline
+    def __init__(out self, start: Int, next: Int, kind: UInt8):
+        self.start = start
+        self.end = start
+        self.next = Int32(next)
+        self.kind = kind
+        self.escaped = False
+
+
 struct JsonDoc(Movable):
     """Flat token tree. Token 0 is the root. For an object, its children
-    alternate key (a string token) and value. `next[i]` is the index just past
-    token i's subtree, which links siblings."""
+    alternate key (a string token) and value. A token's `next` is the index
+    just past its subtree, which links siblings."""
 
     var p: BytePtr
-    var kind: List[UInt8]
-    var start: List[Int]
-    var end: List[Int]
-    var next: List[Int]
-    var escaped: List[Bool]
+    var toks: List[Tok]
+    """The first n are the document's."""
+    var n: Int
     var key_bytes: List[UInt8]
     var ints_only: Bool
     """Refuse fractions and exponents, as the reader of format 3.2 does. It
@@ -225,11 +239,8 @@ struct JsonDoc(Movable):
 
     def __init__(out self):
         self.p = BytePtr.unsafe_dangling()
-        self.kind = List[UInt8]()
-        self.start = List[Int]()
-        self.end = List[Int]()
-        self.next = List[Int]()
-        self.escaped = List[Bool]()
+        self.toks = List[Tok](length=64, fill=Tok(0, 0, 0))
+        self.n = 0
         self.key_bytes = List[UInt8]()
         self.ints_only = False
         self.skipping = False
@@ -237,11 +248,7 @@ struct JsonDoc(Movable):
     def parse(mut self, p: BytePtr, start: Int, end: Int) raises:
         self.p = p
         self.skipping = False
-        self.kind.clear()
-        self.start.clear()
-        self.end.clear()
-        self.next.clear()
-        self.escaped.clear()
+        self.n = 0
         self.key_bytes.clear()
         var pos = self._skip_ws(start, end)
         pos = self._value(pos, end, 0)
@@ -259,14 +266,36 @@ struct JsonDoc(Movable):
             i += 1
         return i
 
-    def _push(mut self, kind: UInt8, start: Int) -> Int:
-        var idx = len(self.kind)
-        self.kind.append(kind)
-        self.start.append(start)
-        self.end.append(start)
-        self.next.append(idx + 1)
-        self.escaped.append(False)
+    @always_inline
+    def _push(mut self, kind: UInt8, start: Int) raises -> Int:
+        var idx = self.n
+        if idx == len(self.toks):
+            if idx >= 1 << 30:
+                raise Error("decline: too many JSON values in one line")
+            self.toks.resize(2 * idx, Tok(0, 0, 0))
+        self.toks.unsafe_set(idx, Tok(start, idx + 1, kind))
+        self.n = idx + 1
         return idx
+
+    @always_inline
+    def kind(self, tok: Int) -> UInt8:
+        return self.toks.unsafe_get(tok).kind
+
+    @always_inline
+    def start(self, tok: Int) -> Int:
+        return self.toks.unsafe_get(tok).start
+
+    @always_inline
+    def end(self, tok: Int) -> Int:
+        return self.toks.unsafe_get(tok).end
+
+    @always_inline
+    def next(self, tok: Int) -> Int:
+        return Int(self.toks.unsafe_get(tok).next)
+
+    @always_inline
+    def escaped(self, tok: Int) -> Bool:
+        return self.toks.unsafe_get(tok).escaped
 
     def _value(mut self, pos: Int, end: Int, depth: Int) raises -> Int:
         if depth > _MAX_DEPTH:
@@ -284,15 +313,15 @@ struct JsonDoc(Movable):
             return self._number(pos, end)
         if self._lit(pos, end, "true"):
             var t = self._push(T_TRUE, pos)
-            self.end[t] = pos + 4
+            self.toks.unsafe_get(t).end = pos + 4
             return pos + 4
         if self._lit(pos, end, "false"):
             var t = self._push(T_FALSE, pos)
-            self.end[t] = pos + 5
+            self.toks.unsafe_get(t).end = pos + 5
             return pos + 5
         if self._lit(pos, end, "null"):
             var t = self._push(T_NULL, pos)
-            self.end[t] = pos + 4
+            self.toks.unsafe_get(t).end = pos + 4
             return pos + 4
         raise Error("invalid JSON value")
 
@@ -310,14 +339,14 @@ struct JsonDoc(Movable):
         var t = self._push(T_OBJ, pos)
         var i = self._skip_ws(pos + 1, end)
         if i < end and self._at(i) == 125:
-            self.end[t] = i + 1
-            self.next[t] = len(self.kind)
+            self.toks.unsafe_get(t).end = i + 1
+            self.toks.unsafe_get(t).next = Int32(self.n)
             return i + 1
         var fields = 0
         while True:
             if i >= end or self._at(i) != 34:
                 raise Error("expected object key")
-            var key = len(self.kind)
+            var key = self.n
             i = self._string[True](i, end)
             fields += 1
             i = self._skip_ws(i, end)
@@ -338,8 +367,8 @@ struct JsonDoc(Movable):
                 i = self._skip_ws(i + 1, end)
                 continue
             if c == 125:
-                self.end[t] = i + 1
-                self.next[t] = len(self.kind)
+                self.toks.unsafe_get(t).end = i + 1
+                self.toks.unsafe_get(t).next = Int32(self.n)
                 if not self.skipping:
                     self._unique_keys(t, fields)
                 return i + 1
@@ -352,8 +381,8 @@ struct JsonDoc(Movable):
     def _key_span(self, tok: Int) -> Span[UInt8, ImmUntrackedOrigin]:
         # A negative start addresses the decoded key buffer. ASCII keys
         # without escapes and all value strings still reference the input.
-        var start = self.start[tok]
-        var end = self.end[tok]
+        var start = self.start(tok)
+        var end = self.end(tok)
         if start < 0:
             var offset = -1 - start
             var p = BytePtr(unsafe_from_address=Int(self.key_bytes.unsafe_ptr()))
@@ -362,7 +391,7 @@ struct JsonDoc(Movable):
 
     def _unique_keys(self, obj: Int, fields: Int) raises:
         # Compare small records in place; keep the cost bounded for wide objects.
-        var stop = self.next[obj]
+        var stop = self.next(obj)
         if fields > 12:
             var seen = Set[String]()
             var tok = obj + 1
@@ -371,24 +400,43 @@ struct JsonDoc(Movable):
                 if key in seen:
                     raise Error("duplicate key")
                 seen.add(key^)
-                tok = self.next[tok + 1]
+                tok = self.next(tok + 1)
             return
-        var tok = self.next[obj + 2]
+        # One bit per key, from its length and first four bytes. The
+        # multiplier keeps the keys of every record of the export apart, so
+        # those need no comparison.
+        var seen = UInt64(0)
+        var again = False
+        var tok = obj + 1
+        while tok < stop:
+            var key = self._key_span(tok)
+            var h = UInt32(len(key))
+            if len(key) >= 4:
+                h += Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=Int(key.unsafe_ptr()))[]
+            elif len(key) > 0:
+                h += UInt32(key.unsafe_get(0))
+            var bit = UInt64(1) << UInt64((h * 0xC386BBC5) >> 26)
+            again |= (seen & bit) != 0
+            seen |= bit
+            tok = self.next(tok + 1)
+        if not again:
+            return
+        tok = self.next(obj + 2)
         while tok < stop:
             var key = self._key_span(tok)
             var prev = obj + 1
             while prev < tok:
                 if key == self._key_span(prev):
                     raise Error("duplicate key")
-                prev = self.next[prev + 1]
-            tok = self.next[tok + 1]
+                prev = self.next(prev + 1)
+            tok = self.next(tok + 1)
 
     def _array(mut self, pos: Int, end: Int, depth: Int) raises -> Int:
         var t = self._push(T_ARR, pos)
         var i = self._skip_ws(pos + 1, end)
         if i < end and self._at(i) == 93:
-            self.end[t] = i + 1
-            self.next[t] = len(self.kind)
+            self.toks.unsafe_get(t).end = i + 1
+            self.toks.unsafe_get(t).next = Int32(self.n)
             return i + 1
         while True:
             i = self._value(i, end, depth + 1)
@@ -400,8 +448,8 @@ struct JsonDoc(Movable):
                 i = self._skip_ws(i + 1, end)
                 continue
             if c == 93:
-                self.end[t] = i + 1
-                self.next[t] = len(self.kind)
+                self.toks.unsafe_get(t).end = i + 1
+                self.toks.unsafe_get(t).next = Int32(self.n)
                 return i + 1
             raise Error("expected ',' or ']'")
 
@@ -412,14 +460,17 @@ struct JsonDoc(Movable):
         var non_ascii = False
         while i < end:
             var c = self._at(i)
+            if c != 34 and c != 92 and c >= 32 and c < 128:
+                i += 1
+                continue
             if c == 34:
-                self.end[t] = i
-                self.escaped[t] = esc
+                self.toks.unsafe_get(t).end = i
+                self.toks.unsafe_get(t).escaped = esc
                 comptime if object_key:
                     if esc or non_ascii:
-                        self.start[t] = -1 - len(self.key_bytes)
+                        self.toks.unsafe_get(t).start = -1 - len(self.key_bytes)
                         unescape[False](self.p, pos + 1, i, self.key_bytes, self.ints_only)
-                        self.end[t] = len(self.key_bytes)
+                        self.toks.unsafe_get(t).end = len(self.key_bytes)
                 else:
                     if self.skipping and (esc or non_ascii):
                         var text = List[UInt8]()
@@ -482,7 +533,7 @@ struct JsonDoc(Movable):
             if not neg and n > 100_000:
                 # Lean's parser refuses to shift the mantissa this far
                 raise Error("invalid number: exponent too large")
-        self.end[t] = i
+        self.toks.unsafe_get(t).end = i
         return i
 
     # ---- queries ----
@@ -501,15 +552,15 @@ struct JsonDoc(Movable):
 
     def field(self, obj: Int, key: StaticString) raises -> Int:
         """Value token of `key` in object `obj`, or -1."""
-        if self.kind[obj] != T_OBJ:
+        if self.kind(obj) != T_OBJ:
             raise Error("expected an object")
         var k = obj + 1
-        var stop = self.next[obj]
+        var stop = self.next(obj)
         while k < stop:
             var v = k + 1
             if self.key_is(k, key):
                 return v
-            k = self.next[v]
+            k = self.next(v)
         return -1
 
     def require(self, obj: Int, key: StaticString) raises -> Int:
@@ -521,31 +572,31 @@ struct JsonDoc(Movable):
     def num_fields(self, obj: Int) -> Int:
         var n = 0
         var k = obj + 1
-        var stop = self.next[obj]
+        var stop = self.next(obj)
         while k < stop:
             n += 1
-            k = self.next[k + 1]
+            k = self.next(k + 1)
         return n
 
     def first_key(self, obj: Int) -> Int:
         """Token of the first key of `obj`, or -1 when it is empty."""
-        if obj + 1 < self.next[obj]:
+        if obj + 1 < self.next(obj):
             return obj + 1
         return -1
 
     def next_key(self, obj: Int, key: Int) -> Int:
         """The key after `key` in object `obj`, or -1."""
-        var n = self.next[key + 1]
-        if n < self.next[obj]:
+        var n = self.next(key + 1)
+        if n < self.next(obj):
             return n
         return -1
 
     def uint(self, tok: Int) raises -> UInt64:
         """A non-negative integer. Anything else raises."""
-        if self.kind[tok] != T_NUM:
+        if self.kind(tok) != T_NUM:
             raise Error("expected a number")
-        var s = self.start[tok]
-        var e = self.end[tok]
+        var s = self.start(tok)
+        var e = self.end(tok)
         if s == e or self._at(s) == 45:
             raise Error("expected a non-negative integer")
         var v: UInt64 = 0
@@ -560,39 +611,39 @@ struct JsonDoc(Movable):
         return v
 
     def boolean(self, tok: Int) raises -> Bool:
-        if self.kind[tok] == T_TRUE:
+        if self.kind(tok) == T_TRUE:
             return True
-        if self.kind[tok] == T_FALSE:
+        if self.kind(tok) == T_FALSE:
             return False
         raise Error("expected a boolean")
 
     def array_len(self, tok: Int) raises -> Int:
-        if self.kind[tok] != T_ARR:
+        if self.kind(tok) != T_ARR:
             raise Error("expected an array")
         var n = 0
         var e = tok + 1
-        while e < self.next[tok]:
+        while e < self.next(tok):
             n += 1
-            e = self.next[e]
+            e = self.next(e)
         return n
 
     def array_first(self, tok: Int) -> Int:
-        if tok + 1 < self.next[tok]:
+        if tok + 1 < self.next(tok):
             return tok + 1
         return -1
 
     def array_next(self, arr: Int, elem: Int) -> Int:
-        var n = self.next[elem]
-        if n < self.next[arr]:
+        var n = self.next(elem)
+        if n < self.next(arr):
             return n
         return -1
 
     def is_string(self, tok: Int) -> Bool:
-        return self.kind[tok] == T_STR
+        return self.kind(tok) == T_STR
 
     def is_object(self, tok: Int) -> Bool:
-        return self.kind[tok] == T_OBJ
+        return self.kind(tok) == T_OBJ
 
     def string_span(self, tok: Int) -> Tuple[Int, Int, Bool]:
         """Raw (start, end, has_escapes) of a string token's contents."""
-        return (self.start[tok], self.end[tok], self.escaped[tok])
+        return (self.start(tok), self.end(tok), self.escaped(tok))

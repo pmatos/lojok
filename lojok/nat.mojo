@@ -5,6 +5,8 @@ operations are done here, the rest in bignum.mojo.
 """
 
 from std.os import getenv
+from std.sys import CompilationTarget, llvm_intrinsic
+from std.sys.intrinsics import _RegisterPackType
 
 from lojok.bignum import _norm, big_div, big_gcd, big_mod, big_mul, big_pow, gcd_1
 from lojok.level import SPtr
@@ -72,21 +74,79 @@ def nat_cmp(a: List[UInt64], b: List[UInt64]) -> Int:
     return 0
 
 
+@always_inline
+def _add_carry(c: UInt8, x: UInt64, y: UInt64) -> Tuple[UInt8, UInt64]:
+    """The carry and the low word of x + y + c, for c = 0 or 1."""
+    comptime if CompilationTarget.is_x86():
+        var r = llvm_intrinsic["llvm.x86.addcarry.64", _RegisterPackType[UInt8, UInt64]](c, x, y)
+        return (r[0], r[1])
+    else:
+        var t = x + y
+        var u = t + UInt64(c)
+        return (UInt8(1) if t < x or u < t else UInt8(0), u)
+
+
+@always_inline
+def _sub_borrow(c: UInt8, x: UInt64, y: UInt64) -> Tuple[UInt8, UInt64]:
+    """The borrow and the low word of x - y - c, for c = 0 or 1."""
+    comptime if CompilationTarget.is_x86():
+        var r = llvm_intrinsic["llvm.x86.subborrow.64", _RegisterPackType[UInt8, UInt64]](c, x, y)
+        return (r[0], r[1])
+    else:
+        var t = x - y
+        var u = t - UInt64(c)
+        return (UInt8(1) if x < y or t < UInt64(c) else UInt8(0), u)
+
+
+@always_inline
+def _limb[sub: Bool](c: UInt8, x: UInt64, y: UInt64, mut to: UInt64) -> UInt8:
+    comptime if sub:
+        var t = _sub_borrow(c, x, y)
+        to = t[1]
+        return t[0]
+    else:
+        var t = _add_carry(c, x, y)
+        to = t[1]
+        return t[0]
+
+
+@always_inline
+def _add_or_sub[sub: Bool](a: List[UInt64], b: List[UInt64], mut out: List[UInt64]) -> Bool:
+    """a + b or a - b in out, which has as many limbs as a and no fewer than
+    b has. Returns whether something is carried or borrowed at the end."""
+    var n = len(a)
+    var m = len(b)
+    var p = a.unsafe_ptr()
+    var q = b.unsafe_ptr()
+    var r = out.unsafe_ptr()
+    var c = UInt8(0)
+    var i = 0
+
+    while i + 4 <= m:
+        c = _limb[sub](c, p[unsafe_offset=i], q[unsafe_offset=i], r[unsafe_offset=i])
+        c = _limb[sub](c, p[unsafe_offset=i + 1], q[unsafe_offset=i + 1], r[unsafe_offset=i + 1])
+        c = _limb[sub](c, p[unsafe_offset=i + 2], q[unsafe_offset=i + 2], r[unsafe_offset=i + 2])
+        c = _limb[sub](c, p[unsafe_offset=i + 3], q[unsafe_offset=i + 3], r[unsafe_offset=i + 3])
+        i += 4
+    while i < m:
+        c = _limb[sub](c, p[unsafe_offset=i], q[unsafe_offset=i], r[unsafe_offset=i])
+        i += 1
+    while i < n and c != 0:
+        c = _limb[sub](c, p[unsafe_offset=i], 0, r[unsafe_offset=i])
+        i += 1
+    while i < n:
+        r[unsafe_offset=i] = p[unsafe_offset=i]
+        i += 1
+    return c != 0
+
+
 def nat_add(a: List[UInt64], b: List[UInt64]) -> List[UInt64]:
-    var n = max(len(a), len(b))
-    var out = List[UInt64](capacity=n + 1)
-    var carry = UInt64(0)
-    for i in range(n):
-        var x = a[i] if i < len(a) else 0
-        var y = b[i] if i < len(b) else 0
-        var s = x + y
-        var c1 = UInt64(1) if s < x else UInt64(0)
-        var s2 = s + carry
-        var c2 = UInt64(1) if s2 < s else UInt64(0)
-        out.append(s2)
-        carry = c1 + c2
-    if carry != 0:
-        out.append(carry)
+    if len(a) < len(b):
+        return nat_add(b, a)
+    var out = List[UInt64](capacity=len(a) + 1)
+    out.resize(unsafe_uninit_length=len(a))
+    if _add_or_sub[False](a, b, out):
+        out.append(1)
     return out^
 
 
@@ -94,17 +154,8 @@ def nat_sub(a: List[UInt64], b: List[UInt64]) -> List[UInt64]:
     """Truncated subtraction: 0 when b > a."""
     if nat_cmp(a, b) <= 0:
         return List[UInt64]()
-    var out = List[UInt64](capacity=len(a))
-    var borrow = UInt64(0)
-    for i in range(len(a)):
-        var x = a[i]
-        var y = b[i] if i < len(b) else 0
-        var d = x - y
-        var b1 = UInt64(1) if x < y else UInt64(0)
-        var d2 = d - borrow
-        var b2 = UInt64(1) if d < borrow else UInt64(0)
-        out.append(d2)
-        borrow = b1 + b2
+    var out = List[UInt64](unsafe_uninit_length=len(a))
+    _ = _add_or_sub[True](a, b, out)
     _norm(out)
     return out^
 

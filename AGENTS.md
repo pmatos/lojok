@@ -72,7 +72,7 @@ These are not negotiable. A false accept is the worst possible outcome.
 ## Parallelism rules
 
 - The verdict is the first failing declaration in file order. It must not depend on the thread count or on scheduling.
-- At `-j 1` lojok checks items in a deterministic dependency order (`LOJOK_REORDER=0` restores file order), and absorbs their outcomes in file order. A cache entry may serve any later-checked item: cached facts are definitional facts about constants the item can already see. Within the parallel checker, facts flow only forward in file order: a cache entry made while checking declaration N may only serve declarations after N, or N itself. The user ruled on 2026-11-27 that speed matters more than file order.
+- Items are checked in file order, at `-j N` by each worker within its share. Cached facts flow only forward: a cache entry made while checking declaration N may only serve declarations after N, or N itself. (Until 2026-12-23 `-j 1` used a dependency order, because the user ruled on 2026-11-27 that speed matters more than file order. It no longer saves anything.)
 - The shared environment is immutable once published. Mutable state is per worker.
 - `ulimit -s` only sets the main thread's stack. Worker threads need an explicit stack size.
 - Every parallel feature has a `-j 1` mode, and CI compares verdicts between `-j 1` and `-j N`.
@@ -109,13 +109,13 @@ build/lojok --only NAME FILE        # check one declaration (and the quotient)
 LOJOK_KEEP_GOING=1 build/lojok FILE # report every failing declaration, not just the first
 LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quotient
 LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
-LOJOK_REORDER=0 build/lojok FILE   # check in file order instead of dependency order (-j 1)
 scripts/pgo.sh build [OUT]          # profile-guided build with pgo/lojok.profdata (arena-build.sh does this)
 scripts/pgo-train.sh                # retrain pgo/lojok.profdata with nixpkgs' LLVM 23 (D7), in Docker
 build/lojok --prelude-digests FILE  # digests of the file's native operations
 scripts/test_nat.py                 # big-number arithmetic vs Python's integers
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
 scripts/gen_prelude_tests.py        # rewrite tests/prelude
+scripts/gen_key_tests.py tests/keys  # rewrite tests/keys
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker for the file's format (cached)
 scripts/gen_challenge.py [PROBLEM...]    # Lean Kernel Challenge examples -> tests/generated/challenge
 scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecker v4.37.0

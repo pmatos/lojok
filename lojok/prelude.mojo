@@ -116,7 +116,7 @@ def _poly_type(s: SPtr, env: EPtr, name: UInt32, mut at: UInt32) raises -> Tuple
 
 
 def _of(s: SPtr, former: UInt32, u: UInt32, arg: UInt32) raises -> UInt32:
-    var us = List[UInt32]()
+    var us = List[UInt32](capacity=8)
     us.append(u)
     return mk_app(s, mk_const(s, former, s[].level_list(us)), arg)
 
@@ -253,7 +253,7 @@ struct Digester(Movable):
 
     def _roots(self, u: UInt32) -> List[UInt32]:
         """The terms a unit's digest covers."""
-        var r = List[UInt32]()
+        var r = List[UInt32](capacity=8)
         ref decls = self.env[].decls
         var d = decls[Int(u)]
         if d.block == NONE:
@@ -269,7 +269,7 @@ struct Digester(Movable):
         return r^
 
     def _closure(self, root: UInt32) raises -> List[UInt32]:
-        var units = List[UInt32]()
+        var units = List[UInt32](capacity=8)
         var seen = Dict[UInt32, Bool]()
         var nodes = Memo()
         units.append(root)
@@ -458,7 +458,7 @@ struct Digester(Movable):
         return id
 
     def _term(mut self, root: UInt32) raises:
-        var stack = List[UInt32]()
+        var stack = List[UInt32](capacity=32)
         stack.append(root)
         while len(stack) > 0 and self.ok:
             var e = stack[len(stack) - 1]
@@ -558,7 +558,7 @@ comptime EXTRA_OPS = 3
 def _op_names(s: SPtr, tc: TypeChecker) raises -> List[UInt32]:
     """What the table has digests of: the operations on numerals, then
     `String.ofList` and the two operations on byte arrays."""
-    var r = List[UInt32]()
+    var r = List[UInt32](capacity=8)
     for op in nat_op_names():
         r.append(intern_name(s, op))
     r.append(tc.n_string_of_list)

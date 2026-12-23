@@ -1,3 +1,5 @@
+from std.os import getenv
+from std.sys import argv, exit
 from std.time import perf_counter_ns
 
 from lojok.syscall import Sys, syscall
@@ -10,6 +12,11 @@ comptime _SEEK_END = 2
 comptime _PROT_READ = 1
 comptime _MAP_PRIVATE = 2
 comptime _MADV_SEQUENTIAL = 2
+
+
+# Where to map a file if nothing is there: past the largest array of nodes
+# (store.NODES_AT). Under valgrind a large file would take the nodes' place.
+comptime _FILE_AT = 1 << 37
 
 
 struct MappedFile(Movable):
@@ -30,7 +37,7 @@ struct MappedFile(Movable):
             raise Error("cannot size " + path)
         var addr = 0
         if size > 0:
-            addr = syscall(Sys.MMAP, 0, size, _PROT_READ, _MAP_PRIVATE, fd)
+            addr = syscall(Sys.MMAP, _FILE_AT, size, _PROT_READ, _MAP_PRIVATE, fd)
             if addr < 0:
                 _ = syscall(Sys.CLOSE, fd)
                 raise Error("cannot map " + path)
@@ -69,6 +76,7 @@ def thread_cpu_ns() -> Int:
 
 comptime _PROT_RW = 3
 comptime _MAP_ANON_NORESERVE = 0x02 | 0x20 | 0x4000
+comptime _MAP_FIXED_NOREPLACE = 0x100000
 comptime _MADV_DONTNEED = 4
 comptime _MADV_HUGEPAGE = 14
 
@@ -85,8 +93,70 @@ def reserve(bytes: Int) raises -> Int:
     return addr
 
 
+def reserve_at(at: Int, bytes: Int) raises:
+    """reserve, at a given address where nothing is mapped yet."""
+    var addr = syscall(Sys.MMAP, at, bytes, _PROT_RW, _MAP_ANON_NORESERVE | _MAP_FIXED_NOREPLACE, -1)
+    if addr != at:
+        raise Error("resource: cannot reserve memory")
+    if bytes >= (1 << 21):
+        _ = syscall(Sys.MADVISE, addr, bytes, _MADV_HUGEPAGE)
+
+
+comptime _RESTARTS = "LOJOK_RESTARTS"
+comptime _MAX_RESTARTS = 20
+
+
+def restart():
+    """Run this program again with the same arguments, for a new memory
+    layout: the allocator maps memory at random addresses before main runs,
+    and may have taken the place `reserve_at` needs. Returns if that did
+    not help 20 times, or if the program can't be started."""
+    var env = List[UInt8]()
+    var tries = 0
+    try:
+        tries = Int(getenv(_RESTARTS, "0"))
+        env = open("/proc/self/environ", "r").read_bytes()
+    except:
+        return
+    if tries >= _MAX_RESTARTS:
+        return
+    var words = List[String]()
+    for a in argv():
+        words.append(String(a))
+    var args = List[Int]()
+    for i in range(len(words)):
+        args.append(Int(words[i].as_c_string_span().ptr()))
+    args.append(0)
+    # the environment, whose strings end in a zero byte, with the new count
+    # first: getenv takes the first of two entries for a name
+    var count = String(_RESTARTS, "=", tries + 1)
+    var vars = List[Int]()
+    vars.append(Int(count.as_c_string_span().ptr()))
+    var start = 0
+    for i in range(len(env)):
+        if env[i] == 0:
+            vars.append(Int(env.unsafe_ptr()) + start)
+            start = i + 1
+    vars.append(0)
+    var exe = String("/proc/self/exe")
+    _ = syscall(Sys.EXECVE, Int(exe.as_c_string_span().ptr()), Int(args.unsafe_ptr()), Int(vars.unsafe_ptr()))
+    _ = exe^
+    _ = vars^
+    _ = args^
+    _ = count^
+    _ = words^
+    _ = env^
+
+
 def release(addr: Int, bytes: Int):
     _ = syscall(Sys.MUNMAP, addr, bytes)
+
+
+def release_pages(addr: Int, bytes: Int):
+    """Empty pages of `reserve`: they read as zeros again."""
+    if syscall(Sys.MADVISE, addr, bytes, _MADV_DONTNEED) != 0:
+        print("resource: cannot clear memory")
+        exit(3)
 
 
 def drop_pages(addr: Int, bytes: Int):

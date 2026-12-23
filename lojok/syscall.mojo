@@ -15,6 +15,7 @@ struct Sys:
     comptime MMAP = 9 if Self.X86 else 222
     comptime MUNMAP = 11 if Self.X86 else 215
     comptime MADVISE = 28 if Self.X86 else 233
+    comptime EXECVE = 59 if Self.X86 else 221
     comptime GETRUSAGE = 98 if Self.X86 else 165
     comptime CLOCK_GETTIME = 228 if Self.X86 else 113
     comptime OPENAT = 257 if Self.X86 else 56
