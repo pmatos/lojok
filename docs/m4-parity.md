@@ -245,3 +245,77 @@ Every corpus needs fewer instructions at `-j 1` than at M6:
 
 Mathlib peaks at 5.8 GiB. Wall times are not given, because these runs
 shared the machine with the test suite.
+
+## Closing gaps in the tests on 2026-12-24
+
+About 1,100 faults were planted in the source, one at a time: comparisons
+in cache lookups dropped, and conditions that guard a shortcut or a
+rejection ignored. 684 of them were run against the tests of the time, and
+more than half survived. Most of these only skip a shortcut, or a check that
+is made twice. The rest led to new tests and to a wider verify mode:
+
+- **Every cache of the fast engine is recomputed.** The verify modes did not
+  reach 15 of them, among them the pruned environments (`trimtab`,
+  `lvtab`), the zeta reduction memo (`zetatab`), the memo of rule
+  substitutions (`sbtab`) and the types of constructor fields. A hit there
+  is now computed again and compared (`_fv_again` in `lojok/fast.mojo`).
+  All of it is compiled only into the verifying copy of the engine.
+- **`LOJOK_X_HASH=N`** keeps N bits of every record hash in a `--verify-*`
+  run, so that unequal records meet all the time and a comparison that is
+  missing shows. With `LOJOK_X_SESSION=6` nearly every declaration also
+  starts a session. `scripts/check_fixtures.sh` runs the cache tests this
+  way, and CI runs that script.
+- **`-D LOJOK_SMALL=13`** builds lojok with lossy caches 8,192 times
+  smaller, whose entries meet far more often. With `--verify-shallow 1` a
+  file of 60 MB then finds, in 2 seconds, eight faults in keys that nothing
+  found before, for example a first copy (`q` in `evp`) that is not
+  compared. The caches also keep less, so this comes on top of the runs
+  with their normal size.
+- **`tests/keys`** has a file for each part of the keys of these caches,
+  **`tests/blocks`** inductive blocks and quotients, **`tests/compare`**
+  pairs of terms that a comparison or type inference must tell apart,
+  **`tests/levels`** universe levels that differ for few values of the
+  parameters, **`tests/reader`** lines the reader must refuse, and
+  **`tests/v436`** copies of the first two in format 3.1. `leanchecker`
+  gives the expected verdict on all of them. Where a declaration uses a
+recursor that the file does not write out, the fast engine leaves it to the
+reference engine. The files named `_written` have the recursor, so that the
+fast engine is tested as well.
+
+`scripts/gen_reader_tests.py --all` damages the lines of a file in about
+3,000 ways. Lojok accepted none that `leanchecker` refuses. It rejected one
+that `leanchecker` accepts, a repeated key inside the header. That is fixed,
+and lojok declines only if the format's version itself is repeated.
+
+Of 800 random pairs of levels, `leanchecker` v4.38.0-rc1 agrees with lojok
+on all. In format 3.1, v4.36.0 rejects 44 inductive types that lojok
+accepts. The types are sound: v4.36.0 fails while it checks the
+recursor, because it compares `imax (imax (v+1) 2) w` with
+`imax (max (v+1) 2) w` and does not see that the two are equal. It only
+does so in an inductive block, where it makes the level parameters anew.
+lojok does not copy this.
+
+## Numbers that Lean refuses to compute, 2026-12-24
+
+Lean's kernel refuses a number of more than `LEAN_NAT_MAX_SIZE` bytes (128 MB
+by default) and a power or shift by 2^32 or more. lojok has the same limits,
+but its fast engine compares the arguments of two equal operations before it
+computes them, so it accepted `2 ^ 33554432 = 2 ^ (33554431 + 1)`. Lean
+computes the power first and rejects the file. Of 1,290 random files checked
+with `LEAN_NAT_MAX_SIZE=64`, lojok accepted 118 that `leanchecker`
+v4.38.0-rc1 refuses for this reason. All of them were true statements. The
+reference engine agreed with `leanchecker` on all files but six, which neither
+finished in 6 seconds.
+
+When equal arguments show that two such numbers are equal, the fast engine now
+also computes them where Lean does (`_size_check` in `lojok/fast.mojo`). A
+number over the limit leaves the declaration to the reference engine, which
+works in Lean's order. Unused arguments of type `Nat` are compared like the
+others, because Lean compares them. `tests/limits` has the cases with the
+verdicts of v4.36.0 and v4.38.0-rc1.
+
+One difference is left. The fast engine evaluates `let`, applied `fun` and
+projections of constructors on the way in, so it cannot tell
+`2 ^ ((fun x => x) 33554432)` from `2 ^ 33554432` and accepts them as the same
+term. Lean sees two different terms, computes them and refuses. The statement
+is true in this case too.

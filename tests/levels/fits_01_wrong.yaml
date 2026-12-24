@@ -1,0 +1,2 @@
+outcome: reject
+# ('max', 'v', ('imax', ('imax', 0, 'w'), ('max', 'u', 0))) and ('max', 'v', ('imax', ('max', 'u', 0), ('imax', ('max', 0, 1), 'w')))

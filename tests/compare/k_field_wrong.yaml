@@ -1,0 +1,2 @@
+outcome: reject
+# E.refl has a field, so E only eliminates into Prop
