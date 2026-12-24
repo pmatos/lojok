@@ -3,7 +3,8 @@
 This note records how lojok checks inductive declarations and the
 quotient, and how it reduces recursors, quotients and literals. It builds
 on [m2-kernel.md](m2-kernel.md). The code is in `lojok/inductive.mojo`
-(the port of `inductive.cpp`), `lojok/quot.mojo` (`quot.cpp`),
+(the port of `inductive.cpp`), `lojok/quick.mojo` (a shorter way for most
+blocks), `lojok/quot.mojo` (`quot.cpp`),
 `lojok/nat.mojo` (Nat literal arithmetic), `lojok/names.mojo` and the
 reduction code in `lojok/kernel.mojo`.
 
@@ -93,6 +94,87 @@ The line-based checker has several exceptions.
 compares it. It is the only flag that describes a node itself rather than
 its subterms, so it is not inherited by parents. It is part of the node's
 hash and identity, and `expr_eq` compares it.
+
+### Comparing instead of generating
+
+Since 2026-12-24 most blocks of a 4.38 export never reach `add_inductive`.
+`lojok/quick.mojo` compares the exported recursors with the constructors
+directly and makes no terms. It handles blocks in the plain form that Lean
+writes: each type is a Pi type that ends in a sort without unfolding, a
+recursive field is `Pi xs, I params indices`, and nothing is nested. On
+mathlib that is 7,458 of 7,542 blocks.
+
+It only accepts. Whatever it does not accept, for any reason, goes to
+`add_inductive` from the start, which alone rejects or declines. So one
+statement has to hold: **`add_inductive` accepts what `quick_block`
+accepts, and its constants are the exported ones.** The argument goes along
+the steps of `add_inductive`:
+
+1. *Types.* The fast engine checks each type, as it checks an axiom's. The
+   parameters of the later types and of the constructors are the first
+   type's, term for term (the official kernel accepts equal ones as well).
+   The universes are compared with the same level functions.
+2. *Constructors.* While they are checked, the block's types are axioms, as
+   in the official kernel. `fast_pi_sorts` returns the universe of each
+   field, and it must not be above the type's. A field that names a type of
+   the block must be `Pi xs, I params indices` with the block's own level
+   parameters, where neither the types of xs nor the indices name one. That
+   is strict positivity without unfolding, which is stronger.
+3. *Flags.* `hasEta`, `hasProjections`, `isK`, `hasLargeElim` and
+   `isImpredicative` meet the conditions of `check_projs_eta`,
+   `check_k_target` and `check_large_elim`. The numbers of indices, fields
+   and rules, `isRec`, the level parameters and `all` are what
+   `add_inductive` would compute.
+4. *Recursors.* The generated type is a fixed arrangement of the terms from
+   steps 1 and 2: parameters, motives, minor premises, indices, major
+   premise. `rec_type_ok` walks the exported type and asks at each place
+   for the term that `add_inductive` puts there. `rule_ok` does so for the
+   rules. The exported recursor is then equal to the generated one in the
+   sense of `Expr.eqv`.
+5. *Checks of the recursors.* Their types are checked by the fast engine
+   once the block is published, as before. A rule needs no check:
+   `add_inductive` asks that its type is the motive applied to the
+   constructor's indices and the constructor, and by step 4 the minor
+   premise says just that.
+
+The terms in a recursor stand under more binders than in the constructor.
+`lifted(t, e, under, l)` decides whether e is t with its loose variables
+renumbered: the innermost ones by one distance, the parameters by another,
+which is at least as large. The renumbering keeps the order of the
+variables. The loader already knows, for every node, a representative that
+all its copies with other variables share (`Store.reps`), and which
+variables the node reads (`Store.masks`). Two copies of one term are equal
+up to a renumbering that keeps the order, and there is only one that takes
+one set of variables to the other. So `lifted` compares the sets and is
+done, without looking inside. Where the sets are not exact it walks both
+terms, 200,000 nodes per block at most.
+
+Annotations (`outParam` and the like) are left out of the generated
+recursors' binders. `transparent` makes sure that they are defined as in
+Lean, so that the type without them is the same type.
+
+**Nested blocks** still go through `add_inductive`. After it has restored
+the nested types, the official kernel checks the constructors, the
+recursors and their rules again. For constants that the export declares,
+lojok lets the fast engine do that after the block is published, as it did
+for the types of other recursors.
+
+How this is tested:
+
+- With any `--verify-*` flag every block is checked in both ways, and a
+  block that only the comparison accepts ends the run with exit code 3.
+  There is none in init or mathlib. `LOJOK_X_QUICK=0` turns the
+  comparison off, and `LOJOK_FAST_LOG=1` names the blocks it left to
+  `add_inductive`.
+- `tests/recursors` has types of forms that programs rarely use, and next to
+  each the same type with one place of the recursor or the type wrong.
+  `leanchecker` gives the expected verdict on all.
+- 175,000 changed copies of blocks from m2, init, p100k and
+  `tests/recursors` got the same verdict from the version before.
+- Of 47 faults put into a copy of `quick.mojo` on purpose, one at a time,
+  the changed blocks and the test files find 45. The other two are a
+  hypothesis about the wrong type's motive, and an `outParam` that is not
+  Lean's. Both give a recursor that is not well-typed, which step 5 finds.
 
 ## Forged `all` lists
 

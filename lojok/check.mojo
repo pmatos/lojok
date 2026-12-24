@@ -25,13 +25,14 @@ from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
 from lojok.expr import expr_eq, expr_eq_known, show
-from lojok.fast import FastChecker, TPtr, env_int, fast_check_decl
+from lojok.fast import FastChecker, TPtr, env_int, fast_check_decl, fast_check_term
 from lojok.memo import Memo
 from lojok.io import monotonic_ns, thread_cpu_ns
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
 from lojok.prelude import inspect
+from lojok.quick import quick_block
 from lojok.quot import add_quot, check_quot
 from lojok.replay import needs_replay, replay_plan
 from lojok.store import Store, NONE
@@ -341,6 +342,76 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
             cn.append(name)
             ct.append(cd.type)
         d.add(t.name, t.type, cn^, ct^, IndFlags(t) if tc.v438 else IndFlags())
+    var quick = _quick_block(tc, d, lparams, nparams, b0)
+    if quick and not tc.verify:
+        for t in types:
+            env[].decls[t].lparams_off = first.lparams_off
+            env[].decls[t].all_off = first.all_off
+            env[].decls[t].is_reflexive = False
+        _publish_block(tc, block)
+        return OK
+    try:
+        _generate_block(tc, d, lparams, nparams, first, block)
+    except e:
+        if quick and not String(e).startswith("cancel:"):
+            print("verify: quick block", s[].name_to_string(first.name), String(e))
+            tc.mismatches += 1
+        raise e^
+    return OK
+
+
+def _quick_block(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparams: Int, b0: Int) raises -> Bool:
+    """quick_block where it applies: with the fast engine and the 4.38 rules.
+    Unless it accepts, or when lojok.inductive is to run as well, tc is as
+    before."""
+    if not tc.v438 or tc.fast == 0 or tc.engine != 1 or tc.replaying or not tc.quick:
+        return False
+    var fw0 = tc.forward_refs
+    var nat0 = tc.nat_ops
+    var big0 = tc.nat_big_ops
+    var clashes = tc.order_clashes
+    var ok = False
+    var why = String()
+    try:
+        ok = quick_block(tc, d, lparams, nparams) and tc.order_clashes == clashes
+    except e:
+        why = String(e)
+        if why.startswith("cancel:"):
+            raise e^
+    if ok and not tc.verify:
+        return True
+    if tc.fast_log and not ok:
+        print("quick fallback", tc.s[].name_to_string(d.names[0]) if len(d.names) > 0 else String(), why)
+    tc.forward_refs = fw0
+    tc.nat_ops = nat0
+    tc.nat_big_ops = big0
+    tc.order_clashes = clashes
+    var block = tc.cur_block
+    tc.begin(UInt32(b0), lparams, block)
+    return ok
+
+
+def _publish_block(mut tc: TypeChecker, block: UInt32) raises:
+    """Mark the block checked, then check what waited for that."""
+    var env = tc.env
+    env[].block_ok[Int(block)] = True
+    env[].block_ok_at[Int(block)] = tc.cur
+    if len(tc.deferred_recs) > 0:
+        var deferred = tc.deferred_recs.copy()
+        var rules = tc.deferred_rules
+        var end = _block_end(env, Int(tc.cur)) if rules else 0
+        tc.end_block()
+        for j in deferred:
+            _check_published(tc, Int(j))
+            if rules and env[].decls[Int(j)].kind == D_REC:
+                _check_rules(tc, Int(j), end)
+
+
+def _generate_block(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparams: Int, first: Decl, block: UInt32) raises:
+    """Check d as the official kernel does, and compare the constants that
+    it generates with the exported ones."""
+    var env = tc.env
+    var s = tc.s
     var gen = add_inductive(tc, d, lparams, nparams)
     var missing = String()
     var keep = List[Decl]()
@@ -408,26 +479,19 @@ def _check_block(mut tc: TypeChecker, b0: Int, b1: Int) raises -> Int:
         env[].decls.append(g)
     if len(keep) > 0:
         tc.keep_scratch = True
-    env[].block_ok[Int(block)] = True
-    env[].block_ok_at[Int(block)] = tc.cur
-    if len(tc.deferred_recs) > 0:
-        var deferred = tc.deferred_recs.copy()
-        tc.end_block()
-        for j in deferred:
-            _check_rec_type(tc, Int(j))
+    _publish_block(tc, block)
     if missing.byte_length() > 0:
         tc.unsupported("the export lacks the generated constant '" + missing + "'")
-    return OK
 
 
-def _check_rec_type(mut tc: TypeChecker, j: Int) raises:
-    """check_recursors' type check of a published recursor j: its type is
+def _check_published(mut tc: TypeChecker, j: Int) raises:
+    """The type check of a published constructor or recursor j: its type is
     the generated one (_same_generated), and now names only published
     constants. The fast engine checks it as the type of an axiom; when it
     does not accept, the reference engine checks it."""
     var e = tc.env[].decls[j]
     if not tc.env[].verified[j]:
-        raise Error("internal: a deferred recursor was not verified")
+        raise Error("internal: a deferred constant was not verified")
     var lps = tc.decl_lparams(e)
     var ax = e
     ax.kind = D_AXIOM
@@ -444,6 +508,27 @@ def _check_rec_type(mut tc: TypeChecker, j: Int) raises:
         return
     tc.begin(UInt32(j), lps)
     _ = tc.check(e.type)
+
+
+def _check_rules(mut tc: TypeChecker, j: Int, end: Int) raises:
+    """The check of the rules of the published recursor j, in the same way.
+    They name every recursor of the block, whose records stop before end."""
+    var e = tc.env[].decls[j]
+    var lps = tc.decl_lparams(e)
+    for r in range(Int(e.list_len)):
+        var rhs = tc.rule(e, r)[2]
+        tc.begin(UInt32(end), lps)
+        var accepted = False
+        try:
+            fast_check_term(tc, e, rhs)
+            accepted = True
+        except err:
+            if String(err).startswith("cancel:"):
+                raise err^
+        if accepted and tc.engine == 1:
+            continue
+        tc.begin(UInt32(end), lps)
+        _ = tc.check(rhs)
 
 
 def _block_end(env: EPtr, b0: Int) -> Int:

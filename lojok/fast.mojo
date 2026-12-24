@@ -6504,6 +6504,67 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             raise self.fault("theorem type is not Prop")
         self._lam_walk(0, 0, self._root(d.value), 0, 0, d.type, True)
 
+    @no_inline
+    def pi_sorts(mut self, d: Decl, mut out: List[UInt32]) raises:
+        """check_decl for an axiom d. out gets the universe level of each
+        domain of its type."""
+        try:
+            self._pi_sorts(d, out)
+        except:
+            raise Error(self.why)
+
+    def _pi_sorts(mut self, d: Decl, mut out: List[UInt32]) raises Fault:
+        """_infer_pi for d's type and the empty environment, which keeps the
+        levels instead of the result."""
+        out.clear()
+        self.begin(d)
+        var e = self._root(d.type)
+        var en = UInt32(0)
+        while self.ek(e) == E_PI:
+            self.tick()
+            var dom = self.ea(e)
+            out.append(self.ensure_sort(self.infer(en, 0, dom, CHECK)))
+            var x = self.enter(self.ev(en, 0, dom))
+            e = self.eb(e)
+            en = self._bind(en, x, e)
+        _ = self.ensure_sort(self.infer(en, 0, e, CHECK))
+        self.depth = 0
+
+    @no_inline
+    def check_term(mut self, d: Decl, e: UInt32) raises:
+        """Check the closed term e with d's universe parameters, or raise."""
+        try:
+            self.begin(d)
+            _ = self.infer(0, 0, self._root(e), CHECK)
+        except:
+            raise Error(self.why)
+
+
+def fast_check_term(mut tc: TypeChecker, d: Decl, e: UInt32) raises:
+    """check_term of tc's fast engine. d's universe parameters must differ."""
+    if tc.verify:
+        if tc.fast_one:
+            Pointer[FastChecker[True, True], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].check_term(d, e)
+        else:
+            Pointer[FastChecker[True, False], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].check_term(d, e)
+    elif tc.fast_one:
+        Pointer[FastChecker[False, True], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].check_term(d, e)
+    else:
+        Pointer[FastChecker[False, False], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].check_term(d, e)
+
+
+def fast_pi_sorts(mut tc: TypeChecker, d: Decl, mut out: List[UInt32]) raises:
+    """pi_sorts of tc's fast engine. d's universe parameters must differ."""
+    if tc.verify:
+        if tc.fast_one:
+            Pointer[FastChecker[True, True], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].pi_sorts(d, out)
+        else:
+            Pointer[FastChecker[True, False], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].pi_sorts(d, out)
+    elif tc.fast_one:
+        Pointer[FastChecker[False, True], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].pi_sorts(d, out)
+    else:
+        Pointer[FastChecker[False, False], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].pi_sorts(d, out)
+
 
 def fast_check_decl(mut tc: TypeChecker, d: Decl) raises:
     """check_decl of tc's fast engine."""
