@@ -97,7 +97,9 @@ These are not negotiable. A false accept is the worst possible outcome.
 ## Commands
 
 ```sh
-scripts/build.sh                    # build/lojok from main.mojo
+scripts/build.sh                    # build/lojok from main.mojo; MOJO_WARNINGS=1 shows the compiler's warnings
+scripts/check_proof.py MODULE NAME...  # build, export and check a theorem; for users, run in their Lean project
+scripts/package.sh [VERSION]        # dist/lojok-VERSION-linux-x86_64.tar.gz: PGO build with Modular's runtime libraries
 scripts/fetch_tests.sh              # arena tarball -> tests/arena/{good,bad}
 scripts/run_tests.py [--perf] [DIR] # verdicts vs expected outcomes (default: tests/), with arena timeouts; tests/must_decide.txt must not decline
 build/lojok --verify-caches FILE    # recompute every cache hit; exits 3 on a mismatch

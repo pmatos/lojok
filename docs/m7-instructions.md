@@ -63,6 +63,21 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Opaque constants on 2026-12-24
+
+Two applications of one definition are equal when the arguments that its body
+reads are, because unfolding both sides gives the same term. The fast engine
+used that for opaque constants too, although they never unfold, and so it
+accepted `f 1 = f 2` by `rfl` for `opaque f (a : Nat) : Nat`. The official
+kernel rejects it. All versions with the fast engine had this fault. No arena
+test and none of ours showed it, and neither did the verify modes, because
+the wrong rule was applied the same way when a hit was computed again.
+`tests/opaque` now has 38 exports for it, made by `Gen.lean` there.
+
+It was found by changing proofs of projects that nothing here was tuned on
+(Lean's own `Lean` library, lean4lean, LNSym and Compfiles) at random and
+comparing each verdict with the official kernel's.
+
 ### Number paths on 2026-12-24
 
 The changes for arithmetic-heavy proofs in
