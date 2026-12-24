@@ -9,7 +9,7 @@ jobs=${JOBS:-2}
 caches="tests/blocks tests/compare tests/inductive tests/keys tests/levels tests/opaque"
 # shellcheck disable=SC2086
 python3 scripts/run_tests.py --jobs "$jobs" $caches \
-  tests/copies tests/loader tests/parallel tests/prelude tests/reader tests/v436 tests/v438
+  tests/copies tests/limits tests/loader tests/parallel tests/prelude tests/reader tests/v436 tests/v438
 # shellcheck disable=SC2086
 LOJOK_X_HASH=6 LOJOK_X_SESSION=6 python3 scripts/run_tests.py --jobs "$jobs" --args "--verify-shallow 1" $caches
 MOJO_FLAGS="-D LOJOK_SMALL=13" scripts/build.sh build/lojok-small

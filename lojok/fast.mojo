@@ -75,6 +75,9 @@ comptime NC_CORE: UInt32 = 2
 comptime NC_TYPE: UInt32 = 4
 # a constant that reduce_nat computes with
 comptime NC_NAT: UInt32 = 8
+# an abbreviation whose applications may be numbers or truth values, see
+# _gives_nat
+comptime NC_NUM: UInt32 = 16
 # above these flags, how early lazy delta unfolds a definition: 0 for theorems
 # and opaque definitions, 1 + the height for regular ones, the most for
 # abbreviations. Of two sides the greater one unfolds, equal ones both do.
@@ -1890,11 +1893,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             open = open or self._eopen_slow(self._c_env(rec.b), depth + 1)
         elif k == V_CONST or k == V_PROJ:
             var sp = self.sps.unsafe_get(Int(self.spine(v)))
-            var j = Int(sp.off)
-            var end = j + Int(sp.n)
-            while not open and j < end:
+            # locals are mostly in the last arguments, after types and instances
+            var j = Int(sp.off) + Int(sp.n)
+            while not open and j > Int(sp.off):
+                j -= 1
                 open = self._vopen_slow(self.sp_items.unsafe_get(j), depth + 1)
-                j += 1
         self.vals.unsafe_get(Int(v)).open = 2 if open else 1
         return open
 
@@ -3089,6 +3092,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             cls = NC_DELTA
             if d.kind == D_DEF and d.hint == HINT_ABBREV:
                 cls |= RANK_ABBREV << NC_RANK
+                if self._result(d.type) != NONE:
+                    cls |= NC_NUM
             elif d.kind == D_DEF and d.hint == HINT_REGULAR:
                 cls |= (min(d.height, RANK_ABBREV - 2) + 1) << NC_RANK
         elif d.kind == D_INDUCT:
@@ -4804,6 +4809,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 and self._level_count(self._vb(t)) == nr.nlps and self.levels_eq(self._vb(t), self._vb(s))
             ):
                 if self.probe(t, s, nr.idx, self.x_budget if self._regular(nr.cls) else self.x_cheap):
+                    if (nr.cls & NC_NAT) != 0 or ((nr.cls & NC_NUM) != 0 and self._gives_nat(t, nr.idx)):
+                        self._size_check(t)
+                        self._size_check(s)
                     return True
         elif self.is_named(s, self.tc[].n_bool_true) and self.nargs(s) == 0 and (self.eager or not self._vopen(t)):
             var w = self.whnf(t)
@@ -4853,6 +4861,53 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if r != L_UNDEF:
             return r == L_TRUE
         return self.unit_like(t_n, s_n)
+
+    def _result(self, ty0: UInt32) -> UInt32:
+        """What a function of the declared type ty0 returns: 0 for a natural
+        number or a truth value, 1 plus the argument's place for a type that
+        is one of its arguments, else NONE."""
+        var ty = ty0
+        var n: UInt32 = 0
+        while self.ek(ty) == E_PI:
+            ty = self.eb(ty)
+            n += 1
+        if self.ek(ty) == E_CONST and (self.ea(ty) == self.tc[].n_nat or self.ea(ty) == self.tc[].n_bool):
+            return 0
+        if self.ek(ty) == E_BVAR and self.ea(ty) < n:
+            return n - self.ea(ty)
+        return NONE
+
+    @no_inline
+    def _gives_nat(mut self, v: UInt32, i: UInt32) raises Fault -> Bool:
+        """Whether v, an application of definition i, is a natural number or a
+        truth value, judged from i's declared type."""
+        var r = self._result(self.tc[].decl(i).type)
+        if r == 0 or r == NONE:
+            return r == 0
+        if Int(r) > self.nargs(v):
+            return False
+        var a = self.arg(v, Int(r) - 1)
+        return self.is_named(a, self.tc[].n_nat) or self.is_named(a, self.tc[].n_bool)
+
+    @no_inline
+    def _size_check(mut self, v: UInt32) raises Fault:
+        """Computes the number that v stands for where Lean's kernel does, for
+        a v that equal arguments already showed to be equal to another value.
+        Lean unfolds an abbreviation and computes an operation on closed
+        numbers before it compares arguments, so it refuses a number over the
+        size limit there. The fault leaves the verdict to the reference
+        engine, which works in Lean's order."""
+        if self.deriving:
+            return
+        var x = v
+        while self.kind(x) == V_CONST and (self.eager or not self._vopen(x)):
+            var cls = self.name_info(self._va(x)).cls
+            if (cls & NC_NAT) != 0:
+                _ = self.reduce_nat(x)
+                return
+            if self._delta_info(x) == 0 or self._regular(cls):
+                return
+            x = self.unfold_whnf(x)
 
     def strip_pis(self, ty0: UInt32, n: Int) -> UInt32:
         """The declared type ty0 with n leading Pi binders removed, or NONE."""
@@ -5167,6 +5222,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                     q += 1
                 if ok:
                     skip |= UInt64(1) << UInt64(j)
+            # Lean compares an unused number too, and may refuse to compute it
+            elif self.ek(dom) == E_CONST and self.ea(dom) == self.tc[].n_nat:
+                rel |= UInt64(1) << UInt64(j)
             doms.append(dom)
             ty = self.eb(ty)
             j += 1

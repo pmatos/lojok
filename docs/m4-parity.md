@@ -294,3 +294,28 @@ recursor, because it compares `imax (imax (v+1) 2) w` with
 `imax (max (v+1) 2) w` and does not see that the two are equal. It only
 does so in an inductive block, where it makes the level parameters anew.
 lojok does not copy this.
+
+## Numbers that Lean refuses to compute, 2026-12-24
+
+Lean's kernel refuses a number of more than `LEAN_NAT_MAX_SIZE` bytes (128 MB
+by default) and a power or shift by 2^32 or more. lojok has the same limits,
+but its fast engine compares the arguments of two equal operations before it
+computes them, so it accepted `2 ^ 33554432 = 2 ^ (33554431 + 1)`. Lean
+computes the power first and rejects the file. Of 1,290 random files checked
+with `LEAN_NAT_MAX_SIZE=64`, lojok accepted 118 that `leanchecker`
+v4.38.0-rc1 refuses for this reason. All of them were true statements. The
+reference engine agreed with `leanchecker` on all files but six, which neither
+finished in 6 seconds.
+
+When equal arguments show that two such numbers are equal, the fast engine now
+also computes them where Lean does (`_size_check` in `lojok/fast.mojo`). A
+number over the limit leaves the declaration to the reference engine, which
+works in Lean's order. Unused arguments of type `Nat` are compared like the
+others, because Lean compares them. `tests/limits` has the cases with the
+verdicts of v4.36.0 and v4.38.0-rc1.
+
+One difference is left. The fast engine evaluates `let`, applied `fun` and
+projections of constructors on the way in, so it cannot tell
+`2 ^ ((fun x => x) 33554432)` from `2 ^ 33554432` and accepts them as the same
+term. Lean sees two different terms, computes them and refuses. The statement
+is true in this case too.

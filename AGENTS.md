@@ -117,6 +117,7 @@ build/lojok --prelude-digests FILE  # digests of the file's native operations
 scripts/test_nat.py                 # big-number arithmetic vs Python's integers
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
 scripts/gen_prelude_tests.py        # rewrite tests/prelude
+scripts/gen_limit_tests.py          # rewrite tests/limits
 scripts/check_fixtures.sh           # what CI runs: tracked fixtures, and the cache tests with every hit recomputed
 scripts/gen_key_tests.py tests/keys  # rewrite tests/keys
 scripts/gen_block_tests.py tests/blocks      # inductive blocks and quotients

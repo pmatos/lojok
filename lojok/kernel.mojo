@@ -205,6 +205,7 @@ struct TypeChecker(Movable):
     var str_bytes: Bool
     """Project a string literal to a byte array literal (4.38 rules)."""
     var n_nat: UInt32
+    var n_bool: UInt32
     var n_string: UInt32
     var n_bool_false: UInt32
     var n_char: UInt32
@@ -337,6 +338,7 @@ struct TypeChecker(Movable):
         self.bytes_at = NONE
         self.str_bytes = False
         self.n_nat = intern_name(s, "Nat")
+        self.n_bool = intern_name(s, "Bool")
         self.n_string = intern_name(s, "String")
         self.n_bool_false = intern_name(s, "Bool.false")
         self.n_char = intern_name(s, "Char")
