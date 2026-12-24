@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_ok with an app line, the second of a pair, that names itself.

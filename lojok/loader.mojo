@@ -339,6 +339,19 @@ def _run_value(p: BytePtr, pos: Int, n: Int) -> UInt64:
 
 
 @always_inline
+def _id8(p: BytePtr, tab: Pointer[UInt64, MutUntrackedOrigin], mut pos: Int, mut ok: Bool) -> UInt64:
+    """The number at pos, and pos after its first 8 digits. ok becomes False
+    when it has no digits or a leading zero, or is 0. The caller must check that
+    no digit follows. tab is that of _digit_table."""
+    var w = _load_u64(p, pos)
+    var n = _digit_count(w)
+    pos += n
+    var v = _conv8((w - _ONES * 48) << UInt64((64 - 8 * n) & 63))
+    ok = ok & (v >= tab[unsafe_offset=n])
+    return v
+
+
+@always_inline
 def _digit_mask(p: BytePtr, pos: Int) -> UInt64:
     """Bit i is set when byte pos + i is an ASCII digit (64 bytes)."""
     var v = p.unsafe_offset(pos).unsafe_load[width=64]()
@@ -556,9 +569,11 @@ struct LevelText(Copyable, TrivialRegisterPassable):
 comptime _LAYOUTS = CompilationTarget.has_avx2() and CompilationTarget._has_feature["bmi2"]()
 """Whether _term_lines can run."""
 
-comptime _LAYOUT_BITS: UInt64 = 0b1111_1110_0000_0011_1111_0000
-"""The places after `{"app":{"arg":` that tell the lengths of both numbers of
-an app line, up to 9 digits each, by which of them hold no digit."""
+comptime _APP_BITS: UInt64 = 1 << 6 | 1 << 8 | 1 << 11 | 1 << 13 | 1 << 16 | 1 << 17 | 1 << 18 | 1 << 22 | 1 << 23 | 1 << 24 | 1 << 28
+"""The places from the last two bytes of `{"app":{"arg":` on that tell the
+lengths of both numbers of an app line, up to 9 digits each, by which of them
+hold a byte above '9'."""
+comptime _APP_LAYOUTS = 1 << 11
 
 
 struct Layout(Copyable, TrivialRegisterPassable):
@@ -612,27 +627,87 @@ struct Layout(Copyable, TrivialRegisterPassable):
         self.add[which + 2] = Int32(first)
 
 
-def _layouts() -> List[Layout]:
-    """The layouts of app lines, by the _LAYOUT_BITS. An entry for which there
-    is none accepts nothing, as no byte of a line is 0."""
-    var t = List[Layout](length=1 << Int(pop_count(_LAYOUT_BITS)), fill=Layout())
+struct AppLayouts(TrivialRegisterPassable):
+    """The layouts of app lines, for the 32 bytes that start two before the
+    first number, by the _APP_BITS. A field of all layouts lies together: the
+    two bytes before the number give 2 as the low bits of an index, so that
+    8 times the index is the place of 32 bytes, 16 further on.
+
+    For a line of another kind, those two bits may be anything. What `low`,
+    `span`, `pick` and `add` give is then of no use, but lies in the tables,
+    and `tail` is still that of some layout or 0."""
+
+    var base: Pointer[UInt8, MutUntrackedOrigin]
+
+    @always_inline
+    def __init__(out self, base: Int):
+        self.base = {unsafe_from_address = base}
+
+    @staticmethod
+    @always_inline
+    def index(v: Bytes32) -> UInt64:
+        var high = UInt64(pack_bits[.uint32](bitcast[DType.int8, 32](v).gt(SIMD[DType.int8, 32](57))))
+        return ranks(high, _APP_BITS | 3)
+
+    @always_inline
+    def _at[which: Int](self, i: UInt64) -> Pointer[UInt8, MutUntrackedOrigin]:
+        return self.base.unsafe_offset(8 * Int(i)).unsafe_offset(which * 32 * _APP_LAYOUTS + 16)
+
+    @always_inline
+    def low(self, i: UInt64) -> Bytes32:
+        return self._at[0](i).unsafe_load[width=32]()
+
+    @always_inline
+    def span(self, i: UInt64) -> Bytes32:
+        return self._at[1](i).unsafe_load[width=32]()
+
+    @always_inline
+    def pick(self, i: UInt64) -> Bytes32:
+        return self._at[2](i).unsafe_load[width=32]()
+
+    @always_inline
+    def add(self, i: UInt64) -> SIMD[DType.int32, 4]:
+        return bitcast[DType.int32, 4](self._at[3](i).unsafe_load[width=16]())
+
+    @always_inline
+    def tail(self, i: UInt64) -> Int:
+        return self._at[4](i).unsafe_bitcast[Int]()[]
+
+
+def _layouts() -> List[Bytes32]:
+    """The tables of AppLayouts. An entry for which there is none accepts
+    nothing, as no byte of a line is 0."""
+    # the first and the last are there for lines of other kinds
+    var t = List[Bytes32](length=5 * _APP_LAYOUTS + 2, fill=0)
+    for i in range(_APP_LAYOUTS):
+        t[2 * _APP_LAYOUTS + 1 + i] = 0x80
     var between = ',"fn":'.as_bytes()
     for n in range(1, 10):
         for m in range(1, 10):
             var l = Layout()
             for i in range(32):
                 l.span[i] = 0xFF
-            l.number(1, 0, n)
+            l.number(1, 2, n)
             for i in range(len(between)):
-                l.low[n + i] = between[i]
-                l.span[n + i] = 0
-            var at = n + len(between)
+                l.low[2 + n + i] = between[i]
+                l.span[2 + n + i] = 0
+            var at = 2 + n + len(between)
             l.number(0, at, m)
-            l.tail = 14 + at + m
-            # what is no digit when `ie` has k digits
-            for k in range(2, 10):
-                var nd = UInt64(0x3F) << UInt64(n) | UInt64(0x7F) << UInt64(at + m) | UInt64(0xFFFF_FFFF) << UInt64(at + m + 7 + k)
-                t[Int(ranks(nd, _LAYOUT_BITS))] = l
+            l.tail = 12 + at + m
+            # `},"ie":` follows, and what comes after that may be anything
+            var high = UInt64(0b101100) << UInt64(2 + n) | UInt64(0b1011001) << UInt64(at + m)
+            var free = ranks(~UInt64(0) << UInt64(at + m + 7) & 0xFFFF_FFFF, _APP_BITS)
+            var some = UInt64(0)
+            while True:
+                var i = Int(ranks(high, _APP_BITS) | some) + 1
+                t[i] = l.low
+                t[_APP_LAYOUTS + i] = l.span
+                t[2 * _APP_LAYOUTS + i] = l.pick
+                t[3 * _APP_LAYOUTS + i] = bitcast[DType.uint8, 32](l.add.join(l.add))
+                t[4 * _APP_LAYOUTS + i] = bitcast[DType.uint8, 32](SIMD[DType.uint64, 4](UInt64(l.tail)))
+                if some == free:
+                    break
+                some = (some - free) & free
     return t^
 
 
@@ -715,12 +790,20 @@ struct TermTables(TrivialRegisterPassable):
             _place(self.reps, at)[] = self.copies.first(
                 UInt64(at) << 29, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m)
             )
+        elif m == 0:
+            # a closed node is its own first copy
+            _place(self.reps, at)[] = UInt64(at) << 29
         else:
             self.fill(at)
 
     @no_inline
     def last_app(self, at: Int, ab: SIMD[DType.int32, 4]):
         self.put_app(at, ab)
+
+    @no_inline
+    def last_apps(self, at: Int, ab: SIMD[DType.int32, 8]):
+        self.put_app(at, ab.slice[4]())
+        self.put_app(at + 8, ab.slice[4, offset=4]())
 
     @no_inline
     def fill(self, at: Int):
@@ -747,8 +830,9 @@ struct TermTables(TrivialRegisterPassable):
             # a mask with bit 63 is not exact, so the node may be closed
             if (place[] >> _LBR_SHIFT) == 0:
                 _place(self.masks, at)[] = 0
-            self.fill(at)
-
+                _place(self.reps, at)[] = UInt64(at) << 29
+            else:
+                self.fill(at)
 
     @always_inline
     def put_raw(self, at: Int, kind: UInt32, ab: SIMD[DType.int32, 4]):
@@ -760,7 +844,7 @@ struct TermTables(TrivialRegisterPassable):
 struct LineTables(Movable):
     """The tables of _term_lines, which the parsers of all chunks share."""
 
-    var layouts: List[Layout]
+    var layouts: List[Bytes32]
     var heads: List[BinderHead]
     var binder_layouts: List[Layout]
     var type_layouts: List[Layout]
@@ -923,7 +1007,7 @@ struct Parser[PAR: Bool](Movable):
     that ends in 0. Then ie_ten is also added, and that is right unless it
     ends in 00, when ie_hundred is added too, unless it ends in 000. The
     start of another app line follows, which next_mask covers as well."""
-    var layouts: List[Layout]
+    var layouts: List[Bytes32]
     var heads: List[BinderHead]
     var binder_layouts: List[Layout]
     var type_layouts: List[Layout]
@@ -1016,7 +1100,7 @@ struct Parser[PAR: Bool](Movable):
         self.big_mode = False
         self.id_of = 0
         self.ie_text = 0
-        self.layouts = List[Layout]()
+        self.layouts = List[Bytes32]()
         self.heads = List[BinderHead]()
         self.binder_layouts = List[Layout]()
         self.type_layouts = List[Layout]()
@@ -1617,6 +1701,90 @@ struct Parser[PAR: Bool](Movable):
             self.ie_text = self._carry(next, self.ie_text)
 
     @no_inline
+    def _decl_line(mut self, pos: Int) raises -> Int:
+        """Read the theorem or definition at pos if its line is of the usual
+        form with ids of up to 8 digits. Returns where the line ends, or 0 when
+        nothing was read."""
+        var p = self.p
+        if pos + 512 > self.size:
+            return 0
+        var thm = _is16['{"thm":{"all":['](p, pos)
+        if not thm and not _is16['{"def":{"all":['](p, pos):
+            return 0
+        var q = pos + 15
+        var ok = True
+        var tab = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=Int(self.digit_tab.unsafe_ptr()))
+        var all = _id8(p, tab, q, ok)
+        ok = ok & _sep[']'](p, q)
+        q += 1
+        var hint = HINT_OPAQUE
+        var height = UInt64(0)
+        if not thm:
+            if _is16[',"hints":{"regul'](p, q) and _sep['ar":'](p, q + 16):
+                q += 20
+                height = _id8(p, tab, q, ok)
+                ok = ok & _sep['}'](p, q)
+                q += 1
+                hint = HINT_REGULAR
+            elif _is16[',"hints":"abbrev'](p, q) and _sep['"'](p, q + 16):
+                q += 17
+                hint = HINT_ABBREV
+            else:
+                return 0
+        if not ok or not _is16[',"levelParams":['](p, q):
+            return 0
+        q += 16
+        # if the line is refused later on, nothing uses what is left in ids
+        var off = len(self.env.ids)
+        if p[unsafe_offset=q] == 93:
+            q += 1
+        else:
+            while True:
+                var i = _id8(p, tab, q, ok)
+                if not ok or i >= UInt64(len(self.name_map)) or q + 256 > self.size:
+                    return 0
+                var l = self.name_map.unsafe_get(Int(i))
+                if l == NONE:
+                    return 0
+                self.env.ids.append(l)
+                q += 1
+                var c = p[unsafe_offset=q - 1]
+                if c == 93:
+                    break
+                if c != 44:
+                    return 0
+        ok = _sep[',"name":'](p, q)
+        q += 8
+        var name = _id8(p, tab, q, ok)
+        if not thm:
+            ok = ok & _is16[',"safety":"safe"'](p, q)
+            q += 16
+        ok = ok & _sep[',"type":'](p, q)
+        q += 8
+        var type = _id8(p, tab, q, ok)
+        ok = ok & _is16[',"value":'](p, q)
+        q += 9
+        var value = _id8(p, tab, q, ok)
+        if not ok or not _sep['}}\n'](p, q) or max(type, value) >= self.next_e or max(all, name) >= UInt64(len(self.name_map)):
+            return 0
+        var nm = self.name_map.unsafe_get(Int(name))
+        var al = self.name_map.unsafe_get(Int(all))
+        if nm == NONE or al == NONE:
+            return 0
+        var d = Decl.blank(D_THM if thm else D_DEF, nm)
+        d.lparams_off = UInt32(off)
+        d.lparams_len = UInt32(len(self.env.ids) - off)
+        d.type = UInt32(type)
+        d.value = UInt32(value)
+        d.hint = hint
+        d.height = UInt32(height)
+        d.all_off = UInt32(len(self.env.ids))
+        d.all_len = 1
+        self.env.ids.append(al)
+        self._add_decl(d)
+        return q + 2
+
+    @no_inline
     def _carry(mut self, next: Int, text: Bytes32) -> Bytes32:
         """The ie_text of `next`, a multiple of 10, from the text that counting
         up its last digit gave."""
@@ -1661,13 +1829,13 @@ struct Parser[PAR: Bool](Movable):
         var line = self.p.unsafe_offset(start)
         var past = self.p.unsafe_offset(end)
         var to = TermTables(self.st)
-        var layouts = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.layouts.unsafe_ptr()))
+        var layouts = AppLayouts(Int(self.layouts.unsafe_ptr()))
         var heads = Pointer[BinderHead, MutUntrackedOrigin](unsafe_from_address=Int(self.heads.unsafe_ptr()))
         var binders = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.binder_layouts.unsafe_ptr()))
         var types = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.type_layouts.unsafe_ptr()))
         comptime if Self.PAR:
             ref shared = Pointer[LineTables, MutUntrackedOrigin](unsafe_from_address=self.tables)[]
-            layouts = {unsafe_from_address = Int(shared.layouts.unsafe_ptr())}
+            layouts = AppLayouts(Int(shared.layouts.unsafe_ptr()))
             heads = {unsafe_from_address = Int(shared.heads.unsafe_ptr())}
             binders = {unsafe_from_address = Int(shared.binder_layouts.unsafe_ptr())}
             types = {unsafe_from_address = Int(shared.type_layouts.unsafe_ptr())}
@@ -1677,22 +1845,83 @@ struct Parser[PAR: Bool](Movable):
         var whole = self.next_mask
         var at = 8 * node
         # the greatest number that a line may name; the other two do not count
-        var most = SIMD[DType.int32, 4](Int32(4 * node - 4), Int32(4 * node - 4), Int32.MAX, Int32.MAX)
+        var limits = SIMD[DType.int32, 4](Int32(4 * node - 4), Int32(4 * node - 4), Int32.MAX, Int32.MAX)
+        # and in the second half the same for the line after
+        var most2 = limits.join(limits + SIMD[DType.int32, 4](4, 4, 0, 0))
+        # the same for the name of a lam or forallE line
+        var names = SIMD[DType.int32, 8](Int32.MAX)
+        names[1] = Int32(4 * self.next_n - 4)
         # The text of an id is made from that of the id before, up to the next
         # that ends in 0.
-        self.ten = 8 * (node - node % 10 + 10)
+        self.ten = 8 * Int(UInt64(node) // 10 * 10 + 10)
         var app = _is16['{"app":{"arg":'](line, 0)
         var done = False
         while not done:
             while app:
-                var v = line.unsafe_offset(14).unsafe_load[width=32]()
-                ref l = layouts[unsafe_offset=Int(ranks(_nondigits(v), _LAYOUT_BITS))]
-                var y = v - l.low
-                var bad = llvm_intrinsic["llvm.usub.sat", Bytes32](y, l.span)
-                var picked = llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](y, l.pick)
-                var ab = _two_values(picked.slice[16]() | picked.slice[16, offset=16]()) + l.add
-                bad |= bitcast[DType.uint8, 16](ab.gt(most).select(SIMD[DType.int32, 4](-1), SIMD[DType.int32, 4](0))).join(SIMD[DType.uint8, 16](0))
-                line = line.unsafe_offset(l.tail)
+                # two lines at a time, from an even node on: a multiple of 10
+                # never comes between them
+                while at & 8 == 0:
+                    var v1 = line.unsafe_offset(12).unsafe_load[width=32]()
+                    var i1 = AppLayouts.index(v1)
+                    var y1 = v1 - layouts.low(i1)
+                    var bad = llvm_intrinsic["llvm.usub.sat", Bytes32](y1, layouts.span(i1))
+                    var p1 = llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](y1, layouts.pick(i1))
+                    var line2 = line.unsafe_offset(layouts.tail(i1))
+                    var x1 = line2.unsafe_load[width=32]() ^ text
+                    line2 = line2.unsafe_offset(step)
+                    var v2 = line2.unsafe_offset(12).unsafe_load[width=32]()
+                    var i2 = AppLayouts.index(v2)
+                    var y2 = v2 - layouts.low(i2)
+                    bad |= llvm_intrinsic["llvm.usub.sat", Bytes32](y2, layouts.span(i2))
+                    var p2 = llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](y2, layouts.pick(i2))
+                    var line3 = line2.unsafe_offset(layouts.tail(i2))
+                    var text2 = text + one
+                    var x2 = line3.unsafe_load[width=32]() ^ text2
+                    var digits = p1.slice[16]().join(p2.slice[16]()) | p1.slice[16, offset=16]().join(p2.slice[16, offset=16]())
+                    var ab = _two_values2(digits) + layouts.add(i1).join(layouts.add(i2))
+                    bad |= bitcast[DType.uint8, 32](ab.gt(most2).select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0)))
+                    if not _none(bad | ((x1 | x2) & whole)):
+                        if not _none(bad | (x1 & whole) | (x2 & self.ie_mask)):
+                            break
+                        # the last two app lines of this run
+                        app = False
+                        line = line3.unsafe_offset(step)
+                        comptime if Self.PAR:
+                            to.put_raw(at, E_APP, ab.slice[4]())
+                            to.put_raw(at + 8, E_APP, ab.slice[4, offset=4]())
+                        else:
+                            to.last_apps(at, ab)
+                        at += 16
+                        text = text2 + one
+                        most2 += SIMD[DType.int32, 8](8, 8, 0, 0, 8, 8, 0, 0)
+                        if at == self.ten:
+                            done = self._ten(at, line > past, text)
+                        break
+                    line = line3.unsafe_offset(step)
+                    comptime if Self.PAR:
+                        to.put_raw(at, E_APP, ab.slice[4]())
+                        to.put_raw(at + 8, E_APP, ab.slice[4, offset=4]())
+                    else:
+                        to.put_app(at, ab.slice[4]())
+                        to.put_app(at + 8, ab.slice[4, offset=4]())
+                    at += 16
+                    text = text2 + one
+                    most2 += SIMD[DType.int32, 8](8, 8, 0, 0, 8, 8, 0, 0)
+                    if at == self.ten:
+                        done = self._ten(at, line > past, text)
+                        if done:
+                            break
+                if done or not app:
+                    break
+                var v = line.unsafe_offset(12).unsafe_load[width=32]()
+                var i = AppLayouts.index(v)
+                var y = v - layouts.low(i)
+                var bad = llvm_intrinsic["llvm.usub.sat", Bytes32](y, layouts.span(i))
+                var picked = llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](y, layouts.pick(i))
+                var ab = _two_values(picked.slice[16]() | picked.slice[16, offset=16]()) + layouts.add(i)
+                bad |= bitcast[DType.uint8, 16](ab.gt(most2.slice[4]()).select(SIMD[DType.int32, 4](-1), SIMD[DType.int32, 4](0))).join(SIMD[DType.uint8, 16](0))
+                var tail = layouts.tail(i)
+                line = line.unsafe_offset(tail)
                 var x = line.unsafe_load[width=32]() ^ text
                 line = line.unsafe_offset(step)
                 if _none(bad | (x & whole)):
@@ -1703,7 +1932,7 @@ struct Parser[PAR: Bool](Movable):
                         to.put_app(at, ab)
                     at += 8
                     text += one
-                    most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                    most2 += SIMD[DType.int32, 8](4, 4, 0, 0, 4, 4, 0, 0)
                     if at == self.ten:
                         done = self._ten(at, line > past, text)
                         if done:
@@ -1711,7 +1940,7 @@ struct Parser[PAR: Bool](Movable):
                     continue
                 done = not _none(bad | (x & self.ie_mask))
                 if done:
-                    line = line.unsafe_offset(-l.tail - step)
+                    line = line.unsafe_offset(-tail - step)
                     break
                 # the last app line of this run
                 comptime if Self.PAR:
@@ -1720,7 +1949,7 @@ struct Parser[PAR: Bool](Movable):
                     to.last_app(at, ab)
                 at += 8
                 text += one
-                most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                most2 += SIMD[DType.int32, 8](4, 4, 0, 0, 4, 4, 0, 0)
                 if at == self.ten:
                     done = self._ten(at, line > past, text)
                 break
@@ -1760,9 +1989,8 @@ struct Parser[PAR: Bool](Movable):
                 var both = picked.slice[16]() | picked.slice[16, offset=16]()
                 var values = _two_values2(both.join(llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](z, t.pick).slice[16]()))
                 values += l.add.join(t.add)
-                var name_most = SIMD[DType.int32, 4](Int32.MAX, Int32(4 * self.next_n - 4), Int32.MAX, Int32.MAX)
                 bad |= bitcast[DType.uint8, 32](
-                    values.gt(min(most, name_most).join(most)).select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0))
+                    values.gt(min(most2.slice[4]().join(most2.slice[4]()), names)).select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0))
                 )
                 var tail = type.unsafe_offset(t.tail)
                 if is_pi:
@@ -1784,7 +2012,7 @@ struct Parser[PAR: Bool](Movable):
                     to.put_binder(at, is_pi, values.slice[4, offset=4](), values.slice[4]())
                 at += 8
                 text += one
-                most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                most2 += SIMD[DType.int32, 8](4, 4, 0, 0, 4, 4, 0, 0)
                 if at == self.ten:
                     done = self._ten(at, line > past, text)
                     if done:
@@ -1797,12 +2025,21 @@ struct Parser[PAR: Bool](Movable):
     def _ten(mut self, at: Int, past: Bool, mut text: Bytes32) -> Bool:
         """Carry in the text of the id at / 8, a multiple of 10. Whether
         _term_lines has to end there."""
-        if past or at % 800 == 0:
-            text = self._carry(at >> 3, text)
-            return True
+        self.ten += 80
+        if UInt64(at) % 800 == 0:
+            return self._hundred(at >> 3, past, text)
         text += self.ie_ten
-        self.ten = at + 80
-        return False
+        return past
+
+    @no_inline
+    def _hundred(mut self, node: Int, past: Bool, mut text: Bytes32) -> Bool:
+        """_ten for a multiple of 100, where the table of copies may be full
+        or the ids get another digit."""
+        text = self._carry(node, text)
+        comptime if Self.PAR:
+            return True
+        else:
+            return past or node < 10_000 or node % 10_000 == 0 or node + 110 >= (1 << self.st[].cp_log2)
 
     @no_inline
     def _const_line(mut self, pos: Int, next: Int, text: Bytes32) raises -> Int:
@@ -3022,7 +3259,7 @@ struct Parser[PAR: Bool](Movable):
                 self.type_layouts = _type_layouts()
                 self.us_masks = List[UInt8](length=32, fill=255)
                 self.us_masks.resize(64, 0)
-                self.us_lists = List[LevelText](length=1 << 12, fill=LevelText(Bytes32(0), 0, False))
+                self.us_lists = List[LevelText](length=1 << 15, fill=LevelText(Bytes32(0), 0, False))
                 # lines of mathlib have 63 bytes on average
                 open_copies(self.st, size // 56)
             pos += 1
@@ -3048,7 +3285,14 @@ struct Parser[PAR: Bool](Movable):
                 self.line_no += 1
                 self.lines += 1
                 var end: Int
-                if not self.v32 and pos + 160 <= size and self._fast_win(pos) != 0:
+                var after = 0
+                comptime if not Self.PAR:
+                    if self.v32:
+                        after = self._decl_line(pos)
+                if after != 0:
+                    self.fast_lines += 1
+                    end = after
+                elif not self.v32 and pos + 160 <= size and self._fast_win(pos) != 0:
                     self.fast_lines += 1
                     end = self.line_end
                 elif self._fast(pos, size):
