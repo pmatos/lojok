@@ -696,7 +696,7 @@ struct TermTables(TrivialRegisterPassable):
     def __init__(out self, s: SPtr):
         self.nodes = node_ptr().unsafe_bitcast[UInt32]()
         self.masks = s[].masks
-        self.reps = s[].reps.words
+        self.reps = s[].rep_words
         self.copies = CopyTable(s)
 
     @always_inline
@@ -1553,7 +1553,7 @@ struct Parser[PAR: Bool](Movable):
                     q = self._binder_line(pos, next, self.ie_text)
                 if q == 0:
                     break
-                CopyTable(self.st).fill(st.reps.words, st.masks, node_ptr().unsafe_bitcast[UInt64](), next)
+                CopyTable(self.st).fill(st.rep_words, st.masks, node_ptr().unsafe_bitcast[UInt64](), next)
                 next += 1
                 self._next_text(next)
             pos = q

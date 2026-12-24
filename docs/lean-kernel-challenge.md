@@ -6,7 +6,7 @@ instructions the official kernel needs to check them. lojok cannot enter,
 because every submission is measured with the official Lean 4.37.0 kernel.
 Its nine problems are still useful here: four of them make the kernel
 compute, which mathlib rarely does. Without the reading of the file, lojok
-needs between 5% and 45% of the official kernel's instructions on them.
+needs between 5% and 47% of the official kernel's instructions on them.
 
 ## Generate and run
 
@@ -35,28 +35,28 @@ Four problems need a cached Mathlib subset. `ggm`, `ot-complete` and
 `shamir-bgw` download the full Mathlib cache and compile CSLib modules,
 which brings `build/challenge/` to about 13 GB.
 
-## Results on 2026-12-23
+## Results on 2026-12-24
 
 Callgrind counts at `-j 1`, profile-guided `x86-64-v3` builds, with the
 problem's `base` subtracted, so without reading the file. "Before" is
-commit `cfdaf2e`.
+commit `7faf9aa`.
 
 | Case | official | lojok before | lojok | Change | lojok / official |
 |---|---:|---:|---:|---:|---:|
-| tau T1-0 | 569 M | 160 M | 128 M | −20% | 0.22 |
-| tau T2-0 | 3,161 M | 924 M | 732 M | −21% | 0.23 |
-| tau T3-0 | 17,221 M | 3,967 M | 3,146 M | −21% | 0.18 |
-| bell B1-0 | 752 M | 302 M | 264 M | −13% | 0.35 |
-| bell B2-0 | 2,264 M | 1,120 M | 1,012 M | −10% | 0.45 |
-| bell B3-0 | 9,448 M | 4,583 M | 4,229 M | −8% | 0.45 |
-| divisorsum D1-0 | 111 M | 27 M | 14 M | −49% | 0.12 |
-| divisorsum D2-0 | 1,077 M | 410 M | 141 M | −66% | 0.13 |
-| divisorsum D3-0 | 10,705 M | 4,058 M | 1,360 M | −66% | 0.13 |
-| keccak256 H1-0 | 570 M | 61 M | 30 M | −51% | 0.05 |
-| keccak256 H2-0 | 3,747 M | 464 M | 203 M | −56% | 0.05 |
-| keccak256 H3-0 | 58,233 M | 7,258 M | 3,205 M | −56% | 0.06 |
+| tau T1-0 | 569 M | 163 M | 132 M | −19% | 0.23 |
+| tau T2-0 | 3,161 M | 942 M | 751 M | −20% | 0.24 |
+| tau T3-0 | 17,221 M | 4,091 M | 3,273 M | −20% | 0.19 |
+| bell B1-0 | 752 M | 311 M | 273 M | −12% | 0.36 |
+| bell B2-0 | 2,264 M | 1,161 M | 1,055 M | −9% | 0.47 |
+| bell B3-0 | 9,448 M | 4,773 M | 4,424 M | −7% | 0.47 |
+| divisorsum D1-0 | 111 M | 26 M | 13 M | −49% | 0.12 |
+| divisorsum D2-0 | 1,077 M | 393 M | 128 M | −67% | 0.12 |
+| divisorsum D3-0 | 10,705 M | 3,925 M | 1,275 M | −68% | 0.12 |
+| keccak256 H1-0 | 570 M | 59 M | 29 M | −51% | 0.05 |
+| keccak256 H2-0 | 3,747 M | 446 M | 200 M | −55% | 0.05 |
+| keccak256 H3-0 | 58,233 M | 6,972 M | 3,143 M | −55% | 0.05 |
 
-`base` alone (tau / bell / divisorsum / keccak256) takes 175 M / 434 M / 161 M / 191 M
+`base` alone (tau / bell / divisorsum / keccak256) takes 176 M / 434 M / 161 M / 192 M
 in lojok and 632 M / 7,043 M / 387 M / 815 M in the official kernel.
 
 The profiles of the old version showed little arithmetic on Keccak-256 and
@@ -83,7 +83,7 @@ lookup in the caches, then a result. What changed:
   computed one by one, because each would evaluate all the `let`s again. This
   is the round function of Keccak-256.
 - **Squares** of 8 limbs or more are computed as squares, with about half the
-  products. That saved 16% of tau T2-0 (without a profile).
+  products. That saved 16% of tau T2-0 in builds without a profile.
 
 On tau and bell about 60% of the rest is the transforms that multiply large
 numbers. On Keccak-256 and divisorsum it is evaluation spread over many

@@ -82,7 +82,7 @@ def _finish(ctx: Int, t: Int):
             var t0 = monotonic_ns()
             st[].finish_range(e0, e1)
             for e in range(e0, e1):
-                reps[unsafe_offset=e] = UInt64(e) << 32
+                reps[unsafe_offset=e] = UInt32(e)
             c[].search[].give(e1)
             c[].finish_ns += monotonic_ns() - t0
             e0 = e1
