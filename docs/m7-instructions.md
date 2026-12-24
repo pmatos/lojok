@@ -80,8 +80,8 @@ showed three things.
 
 So the tables start smaller, `etab` fills up to three quarters, three rarely
 missed caches (`deltab`, `insttab`, `ctytab`) are a half or a quarter as
-large, and the memory goes into sessions of 3 * 2^25 spine items
-(`LOJOK_X_ITEMS`) or 2^25 environments. Mathlib then takes 3 sessions. The
+large, and the memory goes into sessions of 3 * 2^25 spine items or 2^25
+environments. Mathlib then takes 3 sessions. The
 level list cache is four times as large and `evp` twice.
 
 | Mathlib | Before | After |
@@ -113,6 +113,62 @@ description in the arena. Its other ideas on that list give nothing here:
   large bitwise operations. Multiplying large numbers is 0.6%.
 - Exact keys for comparisons, and keys for short substitutions without a copy:
   lojok has both. A substitution's levels are compared in place.
+
+### Less memory on 2026-12-23
+
+Mathlib at `-j 1` took 11.4 GiB at its peak. About 4.5 GiB of that belonged to
+the loaded terms, names and large numbers, 4.9 GiB to the tables of a session
+and 2.0 GiB to the caches. What was saved, none of it by doing less:
+
+| Change | Saved |
+|---|---:|
+| Hash tables with 8-byte slots (`Ids`): the 32-bit hash and the number of the record. The key is only in the record, where a lookup compares it. Before, a slot had 24 or 16 bytes with a copy of the key | 0.9 GiB |
+| Hashes of terms only for the terms that are asked for one. The fast engine never asks | 0.4 GiB |
+| The first copy of each term in 4 bytes instead of 8, packed in place once loading is done | 0.4 GiB |
+| Cache entries of 16 bytes instead of 24: the second key is a number of 32 bits everywhere but in `inftab` | 0.45 GiB |
+| Sessions of 5 * 2^24 spine items instead of 3 * 2^25. Mathlib has 226 M, so it still takes 3 sessions, and the longest is shorter | 0.3 GiB |
+| The limbs of large numbers in reserved memory that a new session gives back, and numeric name components without a list of their own | 0.2 GiB |
+
+An entry of `Ids` has the full 32-bit hash, so nearly every lookup that finds
+another key stops at the slot, and a table grows without reading records. The
+last part of a key is not compared where the crc32 instruction makes the hash:
+that instruction can be inverted, so equal hashes and equal other parts imply
+it. The verify build compares it all the same and counts a difference as a
+mismatch. Record 0 of each kind is now a filler that no key equals.
+
+The records behind the keys are laid out so that one or two 64-bit comparisons
+cover a key. A lookup that finds nothing in its first slot goes on in a
+function that doesn't raise: a call that raises cost every hit a second test.
+
+| Mathlib | Before | After |
+|---|---:|---:|
+| Peak anonymous memory, `-j 1` | 11.4 GiB | 8.7 GiB |
+| Peak anonymous memory, `-j 4` | 9.4 GiB | 7.7 GiB |
+| Peak anonymous memory, `-j 6` | 9.8 GiB | 8.1 GiB |
+| Instructions, `-j 1`, callgrind | 107.5 G | 107.8 G (+0.3%) |
+
+init has 0.3% more instructions and m2 0.6%. Lookups now read the record as
+well as the slot. What else was tried on mathlib at `-j 1`:
+
+| Setting | Peak memory | Instructions |
+|---|---:|---:|
+| As committed | 8.7 GiB | 107.8 G |
+| All caches of the one-thread checker twice as large (`XS = 3`) | 10.1 GiB | 107.5 G |
+| Two sessions instead of three (`LOJOK_X_ITEMS=7`) | 9.8 GiB | 108.2 G |
+
+Two sessions save 1.5% of the values, but `etab` then fills up to 58%, which
+makes its probe chains longer, and two tables grow once more.
+
+Estimated and not built: masks of 32 bits with a side table (0.35 GiB for about
+0.5%), 24-byte environments (0.2 GiB for about 0.35%), and 16-byte entries in
+`inftab`, which would need part of its second key in the first one (0.13 GiB).
+
+The tests under `tests/` and the arena's small ones give the right verdicts,
+and `--verify-caches` finds no mismatch on them. On init, m2 and mathlib
+neither does `--verify-shallow 1` (346 M hits on mathlib) nor
+`--verify-fresh 1 --verify-budget 10000` (358 M hits, 144 abandoned). A build
+whose hashes had only 14 bits gave the same verdicts, so the comparisons
+with the records do their work.
 
 ### Status on 2026-12-23, sixth round
 
@@ -1208,8 +1264,8 @@ Tried and rejected:
   reference engine's and the level memo's. The flags select one mode
   each; the last one given wins, so shallow and fresh are separate runs.
 - Sessions end at 31/32 of their value limit or at the spine limit
-  (`LOJOK_X_VSLACK`, default 32; `LOJOK_X_ITEMS`, default 3 with one thread,
-  in units of 2^25), which keeps every table at its initial size. On 2026-11-30 the human raised the
+  (`LOJOK_X_VSLACK`, default 32; `LOJOK_X_ITEMS`, default 5 with one thread,
+  in units of 2^24), which keeps every table at its initial size. On 2026-11-30 the human raised the
   memory target to 12 GB, later 24 GB, and adopted sessions of 2^25
   values (Roadmap D6). Measured on mathlib at `-j 1` before that ruling:
 

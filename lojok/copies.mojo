@@ -16,11 +16,12 @@ from std.bit import pop_count
 from std.sys import CompilationTarget
 from std.sys._assembly import inlined_assembly
 
-from lojok.io import reserve, release
+from lojok.io import release, release_pages, reserve
 from lojok.level import SPtr
 from lojok.store import node_ptr, Reps, E_APP, E_BVAR, E_LAM, E_PI, E_PROJ, E_LET, MASK_WIDE, NONE, _LBR_SHIFT
 
 comptime U64s = Pointer[UInt64, MutUntrackedOrigin]
+comptime _HUGE = 1 << 21
 
 
 @always_inline
@@ -51,9 +52,10 @@ comptime _PROJ: UInt64 = 1 << 63
 def open_copies(s: SPtr, n: Int) raises:
     """Start on the copies among about n nodes."""
     close_copies(s)
-    if s[].reps_cap == 0:
-        s[].reps_cap = max(s[].cap, 1)
-        s[].reps = Reps(U64s(unsafe_from_address=reserve(s[].reps_cap * 8)))
+    if s[].rep_bytes == 0:
+        s[].rep_bytes = max(s[].cap, 1) * 8
+        s[].rep_words = U64s(unsafe_from_address=reserve(s[].rep_bytes))
+        s[].reps = Reps(s[].rep_words.unsafe_bitcast[UInt32]())
     var k = 10
     while (1 << k) <= n:
         k += 1
@@ -71,7 +73,7 @@ def close_copies(s: SPtr):
 struct CopyTable(TrivialRegisterPassable):
     """The open-addressed table of the first nodes, over Store.cp_tab. A place
     holds both parts of a node, which say all about it but its numbering, and
-    its entry of Store.reps. A part is an operand's entry and the variables that
+    its entry of Store.rep_words. A part is an operand's entry and the variables that
     the operand reads, counted among the ones that the node reads."""
 
     var places: Pointer[UInt8, MutUntrackedOrigin]
@@ -89,7 +91,7 @@ struct CopyTable(TrivialRegisterPassable):
 
     @always_inline
     def first(self, e: UInt64, pa: UInt64, pb: UInt64) -> UInt64:
-        """The entry of Store.reps for the first node with these parts. It is e,
+        """The entry of Store.rep_words for the first node with these parts. It is e,
         the entry for a node other than 0, if there is none yet."""
         var h: UInt64
         comptime if CompilationTarget._has_feature["sse4.2"]():
@@ -118,7 +120,7 @@ struct CopyTable(TrivialRegisterPassable):
 
     @always_inline
     def fill(self, reps: U64s, masks: U64s, words: U64s, i: Int):
-        """Set entry i of Store.reps from Store.masks and Store.nodes."""
+        """Set entry i of Store.rep_words from Store.masks and Store.nodes."""
         var m = masks[unsafe_offset=i]
         var r = UInt64(i) << 32
         # The loader has merged equal closed nodes, the mask of a node that
@@ -143,7 +145,7 @@ struct CopyTable(TrivialRegisterPassable):
 
 @no_inline
 def add_copies(s: SPtr, n: Int) raises:
-    """Fill s.reps for the nodes from cp_done up to n, which must be finished
+    """Fill s.rep_words for the nodes from cp_done up to n, which must be finished
     and have their masks."""
     if n >= (1 << 31) - 1:
         raise Error("too many expressions")
@@ -152,7 +154,7 @@ def add_copies(s: SPtr, n: Int) raises:
         return
     var tab = CopyTable(s)
     for i in range(s[].cp_done, n):
-        tab.fill(s[].reps.words, s[].masks, node_ptr().unsafe_bitcast[UInt64](), i)
+        tab.fill(s[].rep_words, s[].masks, node_ptr().unsafe_bitcast[UInt64](), i)
     s[].cp_done = n
 
 
@@ -165,13 +167,34 @@ def grow_copies(s: SPtr, n: Int) raises:
 
 def find_copies(s: SPtr) raises:
     """Fill s.reps for the nodes there are, or finish that when the loader
-    has begun it."""
+    has begun it. To be called once."""
     var n = s[].count
     if s[].cp_log2 == 0:
         open_copies(s, n)
     add_copies(s, n)
     close_copies(s)
+    _pack_reps(s, n)
     s[].num_reps = max(n, 1)
+
+
+@no_inline
+def _pack_reps(s: SPtr, n: Int):
+    """Turn rep_words into reps. Entry i moves from byte 8 * i + 4 to byte
+    4 * i, so going up never writes over one that is still to come."""
+    var w = s[].reps.words
+    var i = 0
+    while i + 32 <= n:
+        comptime for j in range(4):
+            var x = s[].rep_words.unsafe_offset(i + 8 * j).unsafe_load[width=8]()
+            w.unsafe_offset(i + 8 * j).unsafe_store((x >> 32).cast[DType.uint32]())
+        i += 32
+    while i < n:
+        w[unsafe_offset=i] = w[unsafe_offset=2 * i + 1]
+        i += 1
+    # the other half is not needed any more
+    var end = (n * 4 + _HUGE - 1) & ~(_HUGE - 1)
+    if end < s[].rep_bytes:
+        release_pages(Int(w) + end, s[].rep_bytes - end)
 
 
 # ----------------------------------------------------------------------

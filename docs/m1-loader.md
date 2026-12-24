@@ -61,7 +61,8 @@ expression is now one node whose id is its export id.
 
 A node is 16 bytes: an info word (kind, flags and loose bound-variable
 range) and three operands. A separate column holds a 32-bit structural
-hash, which does not depend on id assignment. Node memory is reserved
+hash, which does not depend on id assignment. It is computed when it is
+first asked for, and only the reference engine asks. Node memory is reserved
 address space (`file size / 16` nodes), so pages cost memory only once
 they are written.
 
@@ -96,10 +97,10 @@ instructions, an increase of 0.04%.
   bracket included, and `_name_lines` reads runs of names.
 - While reading, the loader also finds the copies among the nodes
   (`copies.mojo`). A place in that table has 24 bytes: the two parts of a
-  node, which are compared in full, and its entry of `Store.reps`. An entry
-  is a 64-bit word with the first copy's node in the high half, which costs
-  4 more bytes per node than the number alone but goes into the parts
-  without a shift.
+  node, which are compared in full, and its entry of `Store.rep_words`. An
+  entry is a 64-bit word with the first copy's node in the high half, which
+  goes into the parts without a shift. Once the file is read, `_pack_reps`
+  packs the words in place into `Store.reps`, 4 bytes per node.
 - A finished application has the bit `APP_INFO` in its info word, so that
   one test tells whether a head is itself an application.
 - Every byte of a line must be checked by one of these steps. Two were
@@ -128,7 +129,7 @@ file order as soon as each one is parsed:
    bound.
 2. It interns the chunk's names and levels.
 3. It patches the operands that refer to names, levels and literal pools.
-4. It computes each node's info and hash, in id order, with prefetching.
+4. It computes each node's info, in id order, with prefetching.
 5. It adds the chunk's declarations, which runs the duplicate check.
 
 Parallel loading requires ids that are dense and increasing, which is

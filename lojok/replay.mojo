@@ -124,7 +124,7 @@ struct _Replay:
         var r: UInt64
         if nm.n_kind[Int(n)] == N_NUM:
             # hash on Nat: the value below 2^64, else 17
-            var v = nm.n_num[Int(n)]
+            var v = nm.num(Int(n))
             if v >= BIG_NUM:
                 var t = nm.num_text(v)
                 v = 17
@@ -156,8 +156,8 @@ struct _Replay:
             var ka = nm.n_kind[Int(a)] == N_NUM
             var kb = nm.n_kind[Int(b)] == N_NUM
             if ka and kb:
-                var x = nm.n_num[Int(a)]
-                var y = nm.n_num[Int(b)]
+                var x = nm.num(Int(a))
+                var y = nm.num(Int(b))
                 if x != y:
                     if x < BIG_NUM and y < BIG_NUM:
                         return -1 if x < y else 1

@@ -57,22 +57,22 @@ def _is_unique(m: UInt64) -> Bool:
 
 
 @always_inline
-def _parts(words: U64s, masks: U64s, reps: U64s, i: Int, m: UInt64, w0: UInt64) -> _Key:
+def _parts(words: U64s, masks: U64s, reps: U32s, i: Int, m: UInt64, w0: UInt64) -> _Key:
     """The parts of node i of a kind that is looked up. Its mask is m, its
     first word w0, and its operands are done."""
     var a = Int(w0 >> 32)
     var kd = UInt32(w0) & 0xF
     var w1 = words[unsafe_offset=2 * i + 1]
-    var pa = reps[unsafe_offset=a] | ranks(masks[unsafe_offset=a], m)
+    var pa = UInt64(reps[unsafe_offset=a]) << 32 | ranks(masks[unsafe_offset=a], m)
     if kd == E_PROJ:
         return _Key(pa | _PROJ, w1)
     var b = Int(UInt32(w1))
     if kd == E_APP:
-        return _Key(pa, reps[unsafe_offset=b] | ranks(masks[unsafe_offset=b], m))
+        return _Key(pa, UInt64(reps[unsafe_offset=b]) << 32 | ranks(masks[unsafe_offset=b], m))
     # the node's own variable is the body's first
     return _Key(
         pa | _BINDER | (w0 << 63),
-        reps[unsafe_offset=b] | ranks(masks[unsafe_offset=b], (m << 1) | 1),
+        UInt64(reps[unsafe_offset=b]) << 32 | ranks(masks[unsafe_offset=b], (m << 1) | 1),
     )
 
 
@@ -184,7 +184,7 @@ struct _Copies(Movable):
                 if bvar == 0:
                     bvar = first
                 first = bvar
-            reps[unsafe_offset=i] = UInt64(first) << 32
+            reps[unsafe_offset=i] = first
         self.used = used
         self.bvar = bvar
 
@@ -222,8 +222,8 @@ struct _Entry(TrivialRegisterPassable):
 
 def reserve_reps(s: SPtr) raises:
     """Make room in s.reps for every node that fits the store."""
-    s[].reps_cap = max(s[].cap, 1)
-    s[].reps = Reps(U64s(unsafe_from_address=reserve(s[].reps_cap * 8)))
+    s[].rep_bytes = max(s[].cap, 1) * 4
+    s[].reps = Reps(U32s(unsafe_from_address=reserve(s[].rep_bytes)))
 
 
 comptime _MORE = 0
