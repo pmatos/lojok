@@ -3128,8 +3128,10 @@ def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) r
         if v < 0 or not doc.is_string(v):
             return
         var sp = doc.string_span(v)
-        for i in range(sp[0], sp[1]):
-            version += chr(Int(p[unsafe_offset=i]))
+        var text = List[UInt8]()
+        unescape(p, sp[0], sp[1], text)
+        for c in text:
+            version += chr(Int(c))
         keys = doc.num_fields(0)
     except:
         return
