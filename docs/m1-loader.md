@@ -22,6 +22,7 @@ in `tests/loader/`, with the oracle's outcome in a `.yaml` beside each.
 | Top-level keys | must be exactly those of one record type | same |
 | Extra keys in nested objects | accepted | same |
 | Escaped object keys | decoded before lookup | same |
+| Escapes in the format version of the first line | decoded | same (until 2026-12-24 lojok read the version undecoded, and so took such a file for format 3.1) |
 | Duplicate keys in any object | reject after decoding | same |
 | Reference to an undefined name, level or expression | reject ("X not found") | reject |
 | Id bound twice | reject | reject |
