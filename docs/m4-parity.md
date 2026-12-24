@@ -245,3 +245,43 @@ Every corpus needs fewer instructions at `-j 1` than at M6:
 
 Mathlib peaks at 5.8 GiB. Wall times are not given, because these runs
 shared the machine with the test suite.
+
+## Closing gaps in the tests on 2026-12-24
+
+About 1,100 faults were planted in the source, one at a time: comparisons
+in cache lookups dropped, and conditions that guard a shortcut or a
+rejection ignored. 684 of them were run against the tests of the time, and
+more than half survived. Most of these only skip a shortcut, or a check that
+is made twice. The rest led to new tests and to a wider verify mode:
+
+- **Every cache of the fast engine is recomputed.** The verify modes did not
+  reach 15 of them, among them the pruned environments (`trimtab`,
+  `lvtab`), the zeta reduction memo (`zetatab`), the memo of rule
+  substitutions (`sbtab`) and the types of constructor fields. A hit there
+  is now computed again and compared (`_fv_again` in `lojok/fast.mojo`).
+  All of it is compiled only into the verifying copy of the engine.
+- **`LOJOK_X_HASH=N`** keeps N bits of every record hash in a `--verify-*`
+  run, so that unequal records meet all the time and a comparison that is
+  missing shows. With `LOJOK_X_SESSION=6` nearly every declaration also
+  starts a session. `scripts/check_fixtures.sh` runs the cache tests this
+  way, and CI runs that script.
+- **`tests/keys`** has a file for each part of the keys of these caches,
+  **`tests/blocks`** inductive blocks and quotients, **`tests/compare`**
+  pairs of terms that a comparison or type inference must tell apart,
+  **`tests/levels`** universe levels that differ for few values of the
+  parameters, **`tests/reader`** lines the reader must refuse, and
+  **`tests/v436`** copies of the first two in format 3.1. `leanchecker`
+  gives the expected verdict on all of them.
+
+`scripts/gen_reader_tests.py --all` damages the lines of a file in about
+3,000 ways. Lojok accepted none that `leanchecker` refuses. It rejected one
+that `leanchecker` accepts, a repeated key inside the header. That is fixed,
+and lojok declines only if the format's version itself is repeated.
+
+Of 800 random pairs of levels, `leanchecker` v4.38.0-rc1 agrees with lojok
+on all. In format 3.1, v4.36.0 rejects 44 inductive types that lojok
+accepts. The types are sound: v4.36.0 fails while it checks the
+recursor, because it compares `imax (imax (v+1) 2) w` with
+`imax (max (v+1) 2) w` and does not see that the two are equal. It only
+does so in an inductive block, where it makes the level parameters anew.
+lojok does not copy this.

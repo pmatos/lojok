@@ -1,76 +1,6 @@
 """Write small declaration files that repeat a term or a constant where one
 part of a cache key differs."""
-import json, os, sys
-
-OUT = sys.argv[1]
-META = {"meta": {"exporter": {"name": "lean4export", "version": "3.2.0"}, "format": {"version": "3.2.0"},
-                 "lean": {"githash": "4b0b4e960f459d46bcc702df65fcda065cba602f", "version": "4.38.0-rc1"}}}
-
-
-class File:
-    def __init__(self):
-        self.lines = [json.dumps(META, separators=(",", ":"))]
-        self.seen = {}
-        self.count = {"in": 1, "il": 1, "ie": 0}
-
-    def put(self, kind, body):
-        key = (kind, json.dumps(body, sort_keys=True))
-        if key not in self.seen:
-            self.seen[key] = self.count[kind]
-            self.count[kind] += 1
-            self.lines.append(json.dumps({kind: self.seen[key], **body}, separators=(",", ":"), sort_keys=True))
-        return self.seen[key]
-
-    def n(self, s):
-        i = 0
-        for part in s.split("."):
-            i = self.put("in", {"str": {"pre": i, "str": part}})
-        return i
-
-    def lit(self, k):
-        i = 0
-        for _ in range(k):
-            i = self.put("il", {"succ": i})
-        return i
-
-    def param(self, s): return self.put("il", {"param": self.n(s)})
-    def sort(self, l): return self.put("ie", {"sort": l})
-    def const(self, s, *us): return self.put("ie", {"const": {"name": self.n(s), "us": list(us)}})
-    def var(self, i): return self.put("ie", {"bvar": i})
-    def proj(self, s, i, e): return self.put("ie", {"proj": {"idx": i, "struct": e, "typeName": self.n(s)}})
-
-    def app(self, f, *args):
-        for a in args:
-            f = self.put("ie", {"app": {"arg": a, "fn": f}})
-        return f
-
-    def _bind(self, k, t, b, x="x"):
-        return self.put("ie", {k: {"binderInfo": "default", "body": b, "name": self.n(x), "type": t}})
-
-    def pi(self, *ts):
-        r = ts[-1]
-        for t in reversed(ts[:-1]):
-            r = self._bind("forallE", t, r)
-        return r
-
-    def lam(self, *ts):
-        r = ts[-1]
-        for t in reversed(ts[:-1]):
-            r = self._bind("lam", t, r)
-        return r
-
-    def decl(self, body): self.lines.append(json.dumps(body, separators=(",", ":"), sort_keys=True))
-
-    def axiom(self, s, t, ps=()):
-        self.decl({"axiom": {"isUnsafe": False, "levelParams": [self.n(p) for p in ps], "name": self.n(s), "type": t}})
-
-    def define(self, s, t, v, ps=()):
-        self.decl({"def": {"all": [self.n(s)], "hints": "abbrev", "levelParams": [self.n(p) for p in ps],
-                           "name": self.n(s), "safety": "safe", "type": t, "value": v}})
-
-    def save(self, name, ok):
-        open(os.path.join(OUT, name + ".ndjson"), "w").write("\n".join(self.lines) + "\n")
-        open(os.path.join(OUT, name + ".yaml"), "w").write("outcome: %s\n" % ("accept" if ok else "reject"))
+from export_file import File, copied
 
 
 # Two constants with the same universe arguments, whose parameter lists differ
@@ -203,8 +133,7 @@ for ok in (True, False):
     f.axiom("b", B)
     f.axiom("F", f.pi(A, f.sort(f.lit(1))))
     for deep in (0, 1):
-        g = File()
-        g.__dict__ = {k: (v.copy() if hasattr(v, "copy") else v) for k, v in f.__dict__.items()}
+        g = copied(f)
         Fx, more = g.app(g.const("F"), g.var(deep)), [A] * deep
         g.axiom("H", g.pi(A, g.pi(*more, Fx, B), B))
         arg = g.lam(*more, Fx, g.const("b"))
@@ -249,3 +178,198 @@ for ind in (False, True):
         f.axiom("x", f.app(f.const("F", f.lit(1)), f.const("a")))
         f.define("y", f.app(f.const("F", l), f.const("a")), f.const("x"))
         f.save("family_level_" + ("inductive" if ind else "axiom") + ("" if ok else "_wrong"), ok)
+
+# An environment without the slots that a term does not read is remembered by
+# those slots, as bits. The environment for a copy of an earlier term is
+# remembered in the same table by the slots of both terms, or by both terms
+# when one reads a slot past 31. Here such keys have equal bits.
+def tree(f, slots, left=True):
+    """A closed lambda over a term that reads the slots."""
+    t = [f.var(s + 1) for s in slots]
+    if left:
+        r = f.app(f.const("g"), t[0], f.var(0))
+        for x in t[1:]:
+            r = f.app(f.const("g"), r, x)
+    else:
+        r = f.app(f.const("g"), f.var(0), t[-1])
+        for x in reversed(t[:-1]):
+            r = f.app(f.const("g"), x, r)
+    return f.lam(f.const("A"), r)
+
+
+def bits(m):
+    return [i for i in range(64) if m >> i & 1]
+
+
+def slots_start():
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A = f.const("A")
+    f.axiom("g", f.pi(A, A, A))
+    f.axiom("a", A)
+    f.axiom("b", A)
+    AA = f.pi(A, A)
+    f.axiom("P", f.pi(AA, f.sort(0)))
+    # K's own unfolding drops the terms that are only there to be evaluated
+    f.define("K", f.pi(AA, AA, AA, AA), f.lam(AA, AA, AA, f.var(1)))
+    return f
+
+
+def slots_save(f, name, size, other, e, slot, unread):
+    """D is e under `size` binders, evaluated after `other`. Two applications
+    of it differ in one slot."""
+    A, K = f.const("A"), f.const("K")
+    AA = f.pi(A, A)
+    f.define("D", f.pi(*[A] * size, AA), f.lam(*[A] * size, f.app(K, other, e, other)))
+    for s, tag in (slot, "_wrong"), (unread, ""):
+        g = copied(f)
+        a, b, P, D = g.const("a"), g.const("b"), g.const("P"), g.const("D")
+        args = [a] * size
+        g.axiom("h", g.app(P, g.app(D, *args)))
+        args[size - 1 - s] = b
+        g.define("t", g.app(P, g.app(D, *args)), g.const("h"))
+        g.save(name + tag, not tag)
+
+
+for first, copy in ([0, 1, 2], [0, 1, 3]), ([0, 2, 5], [1, 2, 6]), ([0, 1, 2, 3], [0, 1, 2, 9]), ([0, 1, 28], [0, 1, 29]):
+    # the slots of `other` are those of the copy, and those of the first term
+    # 32 further in
+    f = slots_start()
+    r = tree(f, first)
+    e = tree(f, copy)
+    other = tree(f, copy + [32 + i for i in first], False)
+    f.define("seed", f.pi(*[f.const("A")] * 63, f.pi(f.const("A"), f.const("A"))), f.lam(*[f.const("A")] * 63, r))
+    only = [s for s in copy if s not in first][0]
+    slots_save(f, "slots_pair_" + "_".join(map(str, first + copy)), 63, other, e, only, 50)
+
+for first, copy in ([0, 1, 33], [0, 1, 35]), ([1, 2, 40], [1, 3, 40]):
+    # the slots of `other` are the bits of the two terms' numbers
+    f = slots_start()
+    f.sort(f.lit(2))
+    r = tree(f, first)
+    e = tree(f, copy)
+    key = bits(r << 32 | e)
+    other = tree(f, key, False)
+    f.define("seed", f.pi(*[f.const("A")] * 63, f.pi(f.const("A"), f.const("A"))), f.lam(*[f.const("A")] * 63, r))
+    only = [s for s in copy if s not in first][0]
+    slots_save(f, "slots_terms_" + "_".join(map(str, first + copy)), 63, other, e, only, [s for s in range(62) if s not in key + copy][-1])
+
+for slots, more in ([0, 1, 2, 41, 50], [0, 1, 2, 45, 50]), ([3, 4, 33, 60], [3, 4, 34, 60]):
+    # the same slots below 32
+    f = slots_start()
+    e = tree(f, slots)
+    slots_save(f, "slots_high_%d_%d" % (slots[-2], more[-2]), 63, tree(f, more, False), e, slots[-2], 20)
+
+for a, b, c in ([0, 1, 5], [0, 2, 5], [1, 3, 4]), ([0, 1, 2, 9], [0, 3, 4, 9], [1, 3, 5, 6]):
+    # two copies with the same slots, of terms with other slots
+    f = slots_start()
+    r1, r2 = tree(f, a), tree(f, b, False)
+    f.define("seed", f.pi(*[f.const("A")] * 64, f.const("A")), f.lam(*[f.const("A")] * 63, f.app(f.const("K"), r1, r2, r1)))
+    slots_save(f, "slots_first_" + "_".join(map(str, a + b)), 63, tree(f, c), tree(f, c, False), c[1], 20)
+
+def padded(f, slots, to):
+    """tree(f, slots), after as many terms as make its number `to`."""
+    x = f.const("A")
+    while tree(copied(f), slots) < to:
+        x = f.pi(f.const("A"), x)
+    return tree(f, slots)
+
+
+# the slots of one pair of terms are the bits of the numbers of another
+f = slots_start()
+r1 = padded(f, [7, 8, 9, 40], 0b1000011)
+e1 = padded(f, [7, 8, 10, 40], 0b10000101)
+r2, e2 = tree(f, bits(r1), False), tree(f, bits(e1), False)
+f.define("seed", f.pi(*[f.const("A")] * 64, f.const("A")), f.lam(*[f.const("A")] * 63, f.app(f.const("K"), r1, r2, r1)))
+slots_save(f, "slots_pair_terms", 63, e1, e2, 7, 20)
+
+# The type of `(fun x => body) v` is the body's type with v for x. Two such
+# types that differ in v, or in which binder x is.
+for deep in (False, True):
+    for bad in (False, True):
+        f = File()
+        f.axiom("A", f.sort(f.lit(1)))
+        A = f.const("A")
+        f.axiom("a", A)
+        f.axiom("b", A)
+        f.axiom("F", f.pi(*[A] * (1 + deep), f.sort(f.lit(1))))
+        fam = lambda x: f.pi(A, f.app(f.const("F"), x(1), f.var(0))) if deep else f.app(f.const("F"), x(0))
+        # k y x : F x
+        f.axiom("k", f.pi(A, A, fam(lambda d: f.var(d))))
+        a, b, k = f.const("a"), f.const("b"), f.const("k")
+        beta = lambda v: f.app(f.lam(A, f.app(k, f.var(0), f.var(0))), v)
+        f.define("first", fam(lambda d: a), beta(a))
+        f.define("second", fam(lambda d: a if bad else b), beta(b))
+        f.save("redex_value%s%s" % ("_env" if deep else "", "_wrong" if bad else ""), not bad)
+        f = File()
+        f.axiom("A", f.sort(f.lit(1)))
+        A = f.const("A")
+        f.axiom("a", A)
+        f.axiom("F", f.pi(*[A] * (1 + deep), f.sort(f.lit(1))))
+        f.axiom("k", f.pi(A, A, fam(lambda d: f.var(d))))
+        a, k = f.const("a"), f.const("k")
+        f.define("first", fam(lambda d: a), beta(a))
+        f.define("second", f.pi(A, fam(lambda d: a if bad else f.var(d))), f.lam(A, f.app(f.lam(A, f.app(k, f.var(0), f.var(1))), a)))
+        f.save("redex_binder%s%s" % ("_env" if deep else "", "_wrong" if bad else ""), not bad)
+
+
+# A rule derived for a definition that is unfolded often. When it fires, the
+# values and the environments of its right side share a memo by their numbers.
+# The first theorems bind ever more variables before that, so that in one of
+# them (with a session of its own, LOJOK_X_SESSION=6) the numbers of the two
+# overlap.
+def firing(name, theorems, bad=False):
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, prop = f.const("A"), f.sort(0)
+    f.axiom("a", A)
+    f.axiom("g", f.pi(A, A))
+    f.axiom("c", f.pi(A, A, A))
+    f.axiom("F", f.pi(f.pi(A, A), A, A))
+    f.axiom("P", f.pi(A, prop))
+    f.axiom("p", prop)
+    f.axiom("hp", f.const("p"))
+    P, p = f.const("P"), f.const("p")
+    f.axiom("mk", f.pi(A, f.app(P, f.var(0))))
+    f.axiom("skip", f.pi(A, p, p))
+
+    def body(x, below):
+        """x and the same below one binder, in three closures"""
+        r = x
+        for _ in range(3):
+            fun = f.lam(A, f.app(f.const("c"), below, f.var(0)))
+            r = f.app(f.const("F"), fun, f.app(f.const("c"), r, f.app(f.const("F"), fun, r)))
+            below = f.app(f.const("g"), below)
+        return r
+
+    f.define("d", f.pi(A, prop), f.lam(A, f.pi(f.app(P, body(f.var(0), f.var(1))), p, p)))
+    f.axiom("hd", f.pi(A, f.app(f.const("d"), f.var(0))))
+    xs = [f.const("a")]
+    for _ in range(39):
+        xs.append(f.app(f.const("g"), xs[-1]))
+
+    def bound(n):
+        """n variables of which the last term reads the one outside them"""
+        z = f.var(n)
+        for _ in range(n):
+            z = f.let(A, xs[0], z)
+        return z
+
+    t = f.const("hp")
+    for i, x in enumerate(xs):
+        y = xs[i - 1] if bad and i == len(xs) - 1 else x
+        t = f.app(f.const("hd"), x, f.app(f.const("mk"), body(y, y)), t)
+    many, few = bound(370) if theorems > 1 else 0, bound(12)
+    for j in range(theorems):
+        v = t
+        for x in xs[:j]:
+            v = f.app(f.const("skip"), f.let(A, x, few), v)
+        if many:
+            v = f.app(f.const("skip"), f.let(A, xs[0], many), v)
+        f.define("t%d" % j, p, v)
+    f.save(name, not bad)
+
+
+firing("rule_numbers", 40)
+firing("rule", 1)
+firing("rule_wrong", 1, True)

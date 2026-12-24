@@ -78,6 +78,29 @@ comptime NC_NAT: UInt32 = 8
 comptime NC_RANK: UInt32 = 8
 comptime RANK_ABBREV: UInt32 = 0xFF_FFFF
 
+# what _fv_use computes again: first the functions that ask a cache themselves
+comptime F_TRIM = 0
+comptime F_REMAP = 1
+comptime F_LEVEL = 2
+comptime F_LEVELS = 3
+comptime F_ZETA = 4
+comptime F_ZETA_ENV = 5
+comptime F_SUBST = 6
+comptime F_SUBST_ENV = 7
+comptime F_CONST_TYPE = 8
+comptime F_CONST_PROOF = 9
+comptime F_FIELD_PROOF = 10
+comptime F_RELEVANCE = 11
+comptime F_CMP_MASK = 12
+comptime F_THUNK = 13
+# then those that don't
+comptime F_DIRECT = 14
+comptime F_INST = 14
+comptime F_BODY = 15
+comptime F_RULE = 16
+comptime F_MAJOR = 17
+comptime F_PROJ_FN = 18
+
 comptime ONLY: UInt64 = 0
 comptime CHECK: UInt64 = 1
 
@@ -1112,6 +1135,13 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var fv_epochs: UInt64
     var fv_seen: Int
     var fv_name: UInt32
+    var fv_redo: Bool
+    """Whether the next hit that _fv_use sees is to be computed again."""
+    var fv_locals: List[UInt32]
+    """The locals of the enclosing binders, for _fv_enter."""
+    var x_hash: UInt64
+    """The bits of a record's hash that the verify build keeps
+    (LOJOK_X_HASH)."""
     var lpstab2: Tab[]
     var trace: Bool
     var x_verify_rules: Bool
@@ -1229,6 +1259,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_epochs = 0
         self.fv_seen = 0
         self.fv_name = 0
+        self.fv_redo = False
+        self.fv_locals = List[UInt32]()
+        # the high bits, which choose the slot
+        var bits = env_int("LOJOK_X_HASH", 0)
+        self.x_hash = ~UInt64(0) if bits <= 0 or bits > 32 else (UInt64(0xFFFF_FFFF) << UInt64(32 - bits)) & 0xFFFF_FFFF
         self.trace = getenv("LOJOK_FAST_TRACE").byte_length() > 0
         self.x_verify_rules = getenv("LOJOK_FAST_VERIFY_RULES").byte_length() > 0
         self.hot = Tab[](10)
@@ -1493,6 +1528,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_depth = 0
         self.fv_noproj = False
         self.fv_epoch = 0
+        self.fv_redo = False
         self.fv_name = d.name
         self.decl_no += 1
         self.top = 0
@@ -1735,6 +1771,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         comptime if not CompilationTarget._has_feature["sse4.2"]():
             return same
         comptime if Self.V:
+            if self.x_hash != ~UInt64(0):
+                return same
             if not same:
                 self._fv_mismatch("record key", 0, 0)
         return True
@@ -1744,6 +1782,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var ab = UInt64(a) | (UInt64(b) << 32)
         var cd = UInt64(c) | (UInt64(d) << 32)
         var h = _crc(_crc(UInt64(k), ab), cd)
+        comptime if Self.V:
+            h &= self.x_hash
         var i = self.vtab.slot(h)
         if self.vtab.hash(i) == UInt32(h):
             var v = self.vtab.id(i)
@@ -2154,6 +2194,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if x == NONE:
             x = self.local(ty)
             self.cltab.put(n, ty, x)
+        comptime if Self.V:
+            self._fv_enter(d, ty, x)
         self.depth = d + 1
         return x
 
@@ -2162,6 +2204,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var st = (sub << 1) | (UInt32(1) if typed else UInt32(0))
         var key = (UInt64(body) << 32) | UInt64(env)
         var h = _crc(UInt64(st), key)
+        comptime if Self.V:
+            h &= self.x_hash
         var i = self.ctab.slot(h)
         # most closures are new
         while self.ctab.id(i) != 0:
@@ -2182,6 +2226,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var sub = sub0 if (sub0 == 0 or self.elp(e)) else UInt32(0)
         var key = (UInt64(e) << 32) | UInt64(env)
         var h = _crc(UInt64(sub), key)
+        comptime if Self.V:
+            h &= self.x_hash
         var i = self.ztab.slot(h)
         while self.ztab.id(i) != 0:
             if self.ztab.hash(i) == UInt32(h):
@@ -2196,6 +2242,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     def force(mut self, lz: UInt32) raises Fault -> UInt32:
         var v = self.lzs.unsafe_get(Int(lz)).val
+        comptime if Self.V:
+            v = self._fv_use(F_THUNK, v, lz)
         if v != NONE:
             return v
         v = self.eval(self._z_env(lz), self._z_sub(lz), self._z_e(lz))
@@ -2205,6 +2253,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     @always_inline
     def push(mut self, env: UInt32, v: UInt32) raises Fault -> UInt32:
         var h = _crc(0, (UInt64(v) << 32) | UInt64(env))
+        comptime if Self.V:
+            h &= self.x_hash
         var i = self.etab.slot(h)
         if self.etab.hash(i) == UInt32(h):
             var x = self.etab.id(i)
@@ -2365,6 +2415,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             k1 = (UInt64(r) << 32) | UInt64(e)
             k2 = env | (2 << 30)
         var hit = self.trimtab.get(k1, k2)
+        comptime if Self.V:
+            hit = self._fv_use(F_REMAP, hit, env, e, r)
         if hit != NONE:
             return hit
         return self._remap_build(env, me, mr, k1, k2)
@@ -2539,6 +2591,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if n == size and m == ((UInt64(1) << UInt64(n)) - 1):
             return env
         var hit = self.trimtab.get(m, env)
+        comptime if Self.V:
+            hit = self._fv_use(F_TRIM, hit, env, e)
         if hit != NONE:
             return hit
         return self._trim_build(env, m, n)
@@ -2650,6 +2704,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if sub == 0:
             return l
         var hit = self.lvtab.get(UInt64(l), sub)
+        comptime if Self.V:
+            hit = self._fv_use(F_LEVEL, hit, sub, l)
         if hit != NONE:
             return hit
         var si = Int(sub)
@@ -2662,6 +2718,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if sub == 0 or ll == 0:
             return ll
         var hit = self.lltab.get(UInt64(ll), sub)
+        comptime if Self.V:
+            hit = self._fv_use(F_LEVELS, hit, sub, ll)
         if hit != NONE:
             return hit
         return self._inst_ll_miss(sub, ll)
@@ -2988,6 +3046,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if self._c_typed(c):
             return self.inst(c, a)
         var hit = self.insttab.get(UInt64(p), a)
+        comptime if Self.V:
+            hit = self._fv_use(F_INST, hit, c, a)
         if hit != NONE and hit != NOV:
             return hit
         var r = self.inst(c, a)
@@ -3060,6 +3120,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     def const_type(mut self, i: UInt32, ll: UInt32) raises Fault -> UInt32:
         var hit = self.ctytab.get(UInt64(i), ll)
+        comptime if Self.V:
+            hit = self._fv_use(F_CONST_TYPE, hit, i, ll)
         if hit != NONE:
             return hit
         var d = self.tc[].decl(i)
@@ -3123,6 +3185,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             self.vals.unsafe_get(Int(v)).unf = r
             return r
         var body = self.deltab.get(UInt64(i), ll)
+        comptime if Self.V:
+            body = self._fv_use(F_BODY, body, i, ll)
         if body == NONE:
             if COUNTS:
                 self.dc[7] += 1
@@ -3138,6 +3202,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         """1 + the index in pjs of definition i, if it is a projection
         function and v gives it all its arguments, else 0."""
         var r = self.pjtab.get(UInt64(i))
+        comptime if Self.V:
+            r = self._fv_use(F_PROJ_FN, r, i)
         if r == NONE:
             r = self._proj_fn_rec(i)
         if r != 0 and Int(self.pjs.unsafe_get(Int(r - 1)).k) > self.nargs(v):
@@ -3441,6 +3507,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         """Whether the major premise of recursor ri is a proof, which
         v4.38.0 does not reduce."""
         var c = self.mptab.get(UInt64(ri))
+        comptime if Self.V:
+            c = self._fv_use(F_MAJOR, c, ri)
         if c == NONE:
             c = self._major_sort(d)
             self.mptab.put(UInt64(ri), c)
@@ -3625,6 +3693,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return NONE
         var rk1 = (UInt64(ri) << 32) | UInt64(rule_j)
         var rhs = self.rhstab.get(rk1, ll)
+        comptime if Self.V:
+            rhs = self._fv_use(F_RULE, rhs, ri, UInt32(rule_j), ll)
         if rhs == NONE:
             rhs = self.eval(0, self.sub(d, ll), self._root(rl[2]))
             self.rhstab.put(rk1, ll, rhs)
@@ -4093,6 +4163,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return t
         var kx = (UInt64(xid) << 32) | UInt64(v)
         var hit = self.zetatab.get(kx, t)
+        comptime if Self.V:
+            hit = self._fv_use(F_ZETA, hit, xid, v, t)
         if hit != NONE:
             return hit
         self.tick()
@@ -4128,6 +4200,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var kx = (UInt64(xid) << 32) | UInt64(v)
         var k2 = env | (1 << 31)
         var hit = self.zetatab.get(kx, k2)
+        comptime if Self.V:
+            hit = self._fv_use(F_ZETA_ENV, hit, xid, v, env)
         if hit != NONE:
             return hit
         var tl = self.envs.unsafe_get(Int(env)).tail()
@@ -4792,6 +4866,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         their type lives in, in i's parameters, or 0 when it does not show."""
         var key2 = UInt64(nargs) | (UInt64(2) << 40)
         var hit = self.reltab.get(UInt64(i), key2)
+        comptime if Self.V:
+            hit = self._fv_use(F_CONST_PROOF, hit, i, UInt32(nargs))
         if hit != NONE:
             return hit
         var doms = self.take()
@@ -4812,6 +4888,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var k1 = (UInt64(idx) << 32) | UInt64(sname)
         var key2 = UInt64(nargs) | (UInt64(3) << 40)
         var hit = self.reltab.get(k1, key2)
+        comptime if Self.V:
+            hit = self._fv_use(F_FIELD_PROOF, hit, sname, idx, UInt32(nargs))
         if hit != NONE:
             return hit
         var r: UInt32 = 0
@@ -4933,6 +5011,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         body, under the first n lambdas, reads it. Arguments past 63 and
         past the lambdas always matter."""
         var hit = self.reltab.get(UInt64(i), UInt64(n))
+        comptime if Self.V:
+            hit = self._fv_use(F_RELEVANCE, hit, i, UInt32(n))
         if hit != NONE:
             return self.rel_masks[Int(hit)]
         var d = self.tc[].decl(i)
@@ -5052,6 +5132,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         only arguments that are compared or are such proofs themselves."""
         var key2 = UInt64(n) | (UInt64(1) << 40)
         var hit = self.reltab.get(UInt64(i), key2)
+        comptime if Self.V:
+            hit = self._fv_use(F_CMP_MASK, hit, i, UInt32(n))
         if hit != NONE:
             return self.rel_masks[Int(hit)]
         return self._cmp_mask_miss(i, n, key2)
@@ -5714,6 +5796,110 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             self._fv_mismatch("memo " + String(which), r, want)
 
     @no_inline
+    def _fv_enter(mut self, d: Int, ty: UInt32, x: UInt32):
+        """x is the local for a binder of type ty in d others: it must have
+        that type and not be the local of one of them."""
+        while len(self.fv_locals) <= d:
+            self.fv_locals.append(NONE)
+        var ok = self.l_type.unsafe_get(Int(self._va(x))) == ty
+        for i in range(d):
+            ok = ok and self.fv_locals[i] != x
+        if not ok:
+            self._fv_mismatch("local", x, ty)
+        self.fv_locals[d] = x
+
+    @no_inline
+    def _fv_use(mut self, which: Int, hit: UInt32, a: UInt32, b: UInt32 = 0, c: UInt32 = 0) raises Fault -> UInt32:
+        """What a cache gave, after computing it again from the arguments of
+        the function that asks. That function is called for it, and then NONE
+        makes its own look into the cache a miss."""
+        if hit == NONE or hit == NOV:
+            return hit
+        if self.fv_redo:
+            self.fv_redo = False
+            return NONE
+        if not self.fv_on or not self._fv_pick():
+            return hit
+        var d0 = self.depth
+        self.fv_depth += 1
+        self.fv_redo = which < F_DIRECT
+        var ok: Bool
+        try:
+            ok = self._fv_again(which, hit, a, b, c)
+        except err:
+            self.fv_depth -= 1
+            self.fv_redo = False
+            raise err^
+        self.fv_depth -= 1
+        self.depth = d0
+        if not ok or self.fv_redo:
+            self.fv_redo = False
+            self._fv_mismatch("entry of kind " + String(which) + " for", a, b)
+        return hit
+
+    def _fv_again(mut self, which: Int, hit: UInt32, a: UInt32, b: UInt32, c: UInt32) raises Fault -> Bool:
+        """Whether hit is what the function for which gives now."""
+        if which == F_TRIM:
+            return self.trim(a, b) == hit
+        if which == F_REMAP:
+            return self.remap(a, b, c) == hit
+        if which == F_LEVEL:
+            return self.inst_level(a, b) == hit
+        if which == F_LEVELS:
+            return self.inst_ll(a, b) == hit
+        if which == F_ZETA:
+            return self._fv_same(self.zeta(a, b, c), hit if Int(hit) < len(self.vals) else NONE)
+        if which == F_ZETA_ENV:
+            return self._fv_same_env(self.zeta_env(a, b, c), hit)
+        if which == F_SUBST:
+            return self._fv_same(self.subst(a), hit if Int(hit) < len(self.vals) else NONE)
+        if which == F_SUBST_ENV:
+            return self._fv_same_env(self.subst_env(a), hit)
+        if which == F_CONST_TYPE:
+            return self._fv_same(self.const_type(a, b), hit)
+        if which == F_CONST_PROOF:
+            return self.const_proof(a, Int(b)) == hit
+        if which == F_FIELD_PROOF:
+            return self.field_proof(a, b, Int(c)) == hit
+        if which == F_RELEVANCE:
+            var m = self.rel_masks[Int(hit)]
+            return self.relevance(a, Int(b)) == m
+        if which == F_CMP_MASK:
+            var m = self.rel_masks[Int(hit)]
+            return self.cmp_mask(a, Int(b)) == m
+        if which == F_THUNK:
+            return self._fv_same(self.force(a), hit)
+        if which == F_INST:
+            return self._fv_same(self.inst(a, b), hit)
+        if which == F_BODY:
+            var d = self.tc[].decl(a)
+            return self._fv_same(self.eval(0, self.sub(d, b), self._root(d.value)), hit)
+        if which == F_RULE:
+            var d = self.tc[].decl(a)
+            return self._fv_same(self.eval(0, self.sub(d, c), self._root(self.tc[].rule(d, Int(b))[2])), hit)
+        if which == F_MAJOR:
+            return self._major_sort(self.tc[].decl(a)) == hit
+        var r = self._proj_fn_rec(a)
+        if r == 0 or hit == 0:
+            return r == hit
+        var p = self.pjs.unsafe_get(Int(r - 1))
+        var q = self.pjs.unsafe_get(Int(hit - 1))
+        return p.k == q.k and p.pos == q.pos and p.ind == q.ind and p.idx == q.idx
+
+    def _fv_same_env(mut self, a: UInt32, b: UInt32) -> Bool:
+        """_fv_same for the values in two environments."""
+        var x = a
+        var y = b
+        if Int(max(a, b)) >= len(self.envs) or self._e_size(x) != self._e_size(y):
+            return False
+        while x != y:
+            if not self._fv_same(self.envs.unsafe_get(Int(x)).head(), self.envs.unsafe_get(Int(y)).head()):
+                return False
+            x = self.envs.unsafe_get(Int(x)).tail()
+            y = self.envs.unsafe_get(Int(y)).tail()
+        return True
+
+    @no_inline
     def _fv_field(mut self, st: UInt32, sname: UInt32, idx: UInt32, hit: UInt32) raises Fault:
         """Read a remembered field again, from the whole structure."""
         if not self._fv_pick():
@@ -5827,6 +6013,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return H_NEVER
         self.derivations += 1
         var f = self.deltab.get(UInt64(i), ll)
+        comptime if Self.V:
+            f = self._fv_use(F_BODY, f, i, ll)
         if f == NONE:
             f = self.eval(0, self.sub(d, ll), self._root(d.value))
             self.deltab.put(UInt64(i), ll, f)
@@ -6129,6 +6317,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if not self._vopen(t):
             return t
         var hit = self.sbtab.get(UInt64(t), self.sb_fid << 1)
+        comptime if Self.V:
+            hit = self._fv_use(F_SUBST, hit, t)
         if hit != NONE:
             return hit
         self.tick()
@@ -6163,6 +6353,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if env == 0 or not self._e_open(env):
             return env
         var hit = self.sbtab.get(UInt64(env), (self.sb_fid << 1) | 1)
+        comptime if Self.V:
+            hit = self._fv_use(F_SUBST_ENV, hit, env)
         if hit != NONE:
             return hit
         var tl = self.envs.unsafe_get(Int(env)).tail()

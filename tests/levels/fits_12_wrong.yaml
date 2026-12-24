@@ -1,0 +1,2 @@
+outcome: reject
+# ('succ', ('imax', ('imax', 'v', 1), 1)) and ('succ', ('imax', ('imax', 'v', 1), ('imax', 1, ('max', 'w', 'u'))))
