@@ -319,3 +319,13 @@ projections of constructors on the way in, so it cannot tell
 `2 ^ ((fun x => x) 33554432)` from `2 ^ 33554432` and accepts them as the same
 term. Lean sees two different terms, computes them and refuses. The statement
 is true in this case too.
+
+Operations on numbers below 2^64 are computed on the way in too
+(`_nat_call`), so `2 ^ (33554431 + 1)` on bare literals would become the same
+term as `2 ^ 33554432`. Here lojok does follow Lean: when it makes a power,
+shift, product, sum or successor on closed numbers, it estimates the size
+(`_op_bytes`), and leaves the declaration to the reference engine if the
+number may be over the limit. The estimate never is too low for terms built
+from literals with Lean's operations. The `raw` cases of `tests/limits` show
+it. 1,950 random statements, run with `LEAN_NAT_MAX_SIZE=1024`, get the
+verdict of leanchecker v4.38.0-rc1.

@@ -120,6 +120,7 @@ scripts/gen_prelude_tests.py        # rewrite tests/prelude
 scripts/gen_limit_tests.py          # rewrite tests/limits
 scripts/check_fixtures.sh           # what CI runs: tracked fixtures, and the cache tests with every hit recomputed
 scripts/gen_key_tests.py tests/keys  # rewrite tests/keys
+scripts/gen_number_tests.py         # rewrite tests/numbers, proofs by computation on 64 and 128 bit numbers
 scripts/gen_block_tests.py tests/blocks      # inductive blocks and quotients
 scripts/gen_compare_tests.py tests/compare   # comparisons and type inference
 scripts/gen_level_tests.py tests/levels       # universe levels that differ for few values

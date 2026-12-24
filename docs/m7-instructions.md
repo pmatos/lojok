@@ -78,6 +78,32 @@ It was found by changing proofs of projects that nothing here was tuned on
 (Lean's own `Lean` library, lean4lean, LNSym and Compfiles) at random and
 comparing each verdict with the official kernel's.
 
+### Number paths on 2026-12-24
+
+The changes for arithmetic-heavy proofs in
+[lean-kernel-challenge.md](lean-kernel-challenge.md) also run on mathlib,
+which computes little. Counted with callgrind at `-j 1`, against commit
+`7faf9aa`, each with a profile trained on m2:
+
+| Corpus | Before | After | Change |
+|---|---:|---:|---:|
+| init | 6.43 G | 6.36 G | −1.1% |
+| m2 | 5.34 G | 5.33 G | 0.0% |
+| mathlib | 107.8 G | 107.5 G | −0.3% |
+
+A gain this small can be register allocation, so all this shows is that
+mathlib isn't slower.
+
+A profile trained on m2 and three arithmetic cases saves another 1 to 6% on
+those, but costs 0.3% on m2 and 0.2% on init (measured before the changes of
+"Less memory" below). The arena ranks by mathlib, so the profile stays trained
+on m2 alone.
+
+Tried and rejected: replacing a variable's value by its number, once known,
+when a rule fires. It turned more operations into numbers at once, but terms
+that differ only in how far they are computed were no longer shared, and
+Keccak-256 H2-0 rose from 584 M to 861 M.
+
 ### Longer sessions on 2026-12-23
 
 A count of every table's lookups, misses and probes on mathlib at `-j 1`
