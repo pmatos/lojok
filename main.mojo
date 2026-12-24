@@ -27,8 +27,20 @@ def _capacity(size: Int, workers: Int) -> Int:
 
 
 def usage():
-    print("usage: lojok [-j N] [--stats] [--dump] [--no-check] [--verify-caches] [--verify-sample N] [--verify-shallow N] [--verify-fresh N]\n"
-          "             [--verify-budget STEPS] [--prelude-digests] FILE.ndjson")
+    print("usage: lojok [-j N] [--stats] FILE.ndjson\n"
+          "\n"
+          "Checks a Lean export (from leanexport or lean4export) and prints the verdict.\n"
+          "Exit codes: 0 accepted, 1 rejected, 2 declined, 3 error.\n"
+          "To check a proof in a Lean project, use check_proof.py.\n"
+          "\n"
+          "  -j N                threads (default 1)\n"
+          "  --stats             also print sizes, times and counts\n"
+          "  --only NAME         check one declaration\n"
+          "  --trace             print each declaration as it is checked\n"
+          "\n"
+          "For work on lojok itself (see AGENTS.md):\n"
+          "  --dump  --no-check  --prelude-digests  --verify-caches  --verify-sample N\n"
+          "  --verify-shallow N  --verify-fresh N  --verify-budget STEPS")
 
 
 def main():
