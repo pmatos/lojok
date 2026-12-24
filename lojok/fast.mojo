@@ -5131,8 +5131,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def cmp_mask(mut self, i: UInt32, n: Int) raises Fault -> UInt64:
         """Bit j set when argument j (of n) of constant i must be compared
         for two applications of i to be equal. Arguments a definition's body
-        never reads are skipped, and so are proofs whose proposition reads
-        only arguments that are compared or are such proofs themselves."""
+        never reads are skipped, but not those of an opaque constant, which
+        never unfolds. So are proofs whose proposition reads only arguments
+        that are compared or are such proofs themselves."""
         var key2 = UInt64(n) | (UInt64(1) << 40)
         var hit = self.reltab.get(UInt64(i), key2)
         comptime if Self.V:
@@ -5145,7 +5146,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def _cmp_mask_miss(mut self, i: UInt32, n: Int, key2: UInt64) raises Fault -> UInt64:
         var d = self.tc[].decl(i)
         var rel = ~UInt64(0)
-        if d.value != NONE and (d.kind == D_DEF or d.kind == D_THM or d.kind == D_OPAQUE):
+        if d.value != NONE and (d.kind == D_DEF or d.kind == D_THM):
             rel = self.relevance(i, n)
         var skip: UInt64 = 0
         var doms = List[UInt32]()
@@ -5175,8 +5176,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return r
 
     def args_eq_rel(mut self, t: UInt32, s: UInt32, i: UInt32) raises Fault -> Bool:
-        """args_eq for two applications of definition i, skipping arguments
-        its body never reads: unfolding both sides would make them equal."""
+        """args_eq for two applications of constant i, skipping what
+        cmp_mask(i) leaves out."""
         return self._args_eq(self.spine(t), self.spine(s), i)
 
     def def_eq_app(mut self, t: UInt32, s: UInt32) raises Fault -> Bool:
