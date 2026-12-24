@@ -43,8 +43,9 @@ comptime _GROUP_BITS = 23
 comptime _GROUPS: UInt32 = (1 << _GROUP_BITS) - 1
 comptime _LAST_SWEEP: UInt32 = (1 << (32 - _GROUP_BITS)) - 1
 
-comptime KEYS_END = node_id(KEYS_BYTES // 4 - 256)
-"""A file with nodes from this id on is checked in file order."""
+comptime KEYS_END = node_id(KEYS_BYTES // 4 - 16384)
+"""A file with nodes from this id on is checked in file order. One run of
+lines goes past it by at most 10,000 nodes (Parser._hundred)."""
 
 
 struct ItemKeys(Movable):
