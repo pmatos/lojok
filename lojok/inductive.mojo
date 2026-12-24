@@ -1017,6 +1017,22 @@ def _with_lps(mut tc: TypeChecker, lps: List[UInt32]):
     tc.clear_caches()
 
 
+def _defer(mut tc: TypeChecker, name: UInt32, what: UInt8) -> Bool:
+    """With the fast engine, a constructor or recursor that the export
+    declares in this block is checked once the block is published:
+    _same_generated finds it equal to the generated one, and the fast engine
+    then sees only published constants. False if it must be checked now."""
+    var j = tc.env[].lookup(name)
+    if tc.fast == 0 or j == NONE:
+        return False
+    var d = tc.env[].decls[Int(j)]
+    if d.kind != what or d.block != tc.cur_block or d.safety != SAFE:
+        return False
+    if j not in tc.deferred_recs:
+        tc.deferred_recs.append(j)
+    return True
+
+
 def check_recursors(mut tc: TypeChecker, mut st: AddInd) raises:
     var s = tc.s
     var minors = _all_minors(st)
@@ -1026,17 +1042,7 @@ def check_recursors(mut tc: TypeChecker, mut st: AddInd) raises:
         var rec_name = mk_name_str(s, st.d.names[d_idx], "rec")
         var rec_ci = tc.get_const(rec_name)
         _with_lps(tc, rec_lps)
-        # With the fast engine, the type of a recursor the export declares in
-        # this block is checked once the block is published: _same_generated
-        # finds it equal to rec_ci, and the fast engine then sees only
-        # published constants.
-        var rj = tc.env[].lookup(rec_name)
-        if (
-            tc.fast != 0 and rj != NONE and tc.env[].decls[Int(rj)].kind == D_REC
-            and tc.env[].decls[Int(rj)].block == tc.cur_block and tc.env[].decls[Int(rj)].safety == SAFE
-        ):
-            tc.deferred_recs.append(rj)
-        else:
+        if not _defer(tc, rec_name, D_REC):
             _ = tc.check(rec_ci.type)
         var rec_pre = _apps(s, _apps(s, _apps(s, mk_const(s, rec_name, _rec_levels(tc, st)), st.params), st.C), minors)
         for j in range(len(st.d.c_names[d_idx])):
@@ -1327,8 +1333,16 @@ struct Restore(Movable):
     var aux_by_name: Dict[UInt32, Int]
     var rec_old: List[UInt32]
     var rec_new: List[UInt32]
+    # the locals for the parameters, their types, and what was restored under
+    # them with rec_map
+    var locals: List[UInt32]
+    var local_types: List[UInt32]
+    var memo: Memo
 
     def __init__(out self):
+        self.locals = List[UInt32]()
+        self.local_types = List[UInt32]()
+        self.memo = Memo()
         self.aux = List[Decl]()
         self.aux_by_name = Dict[UInt32, Int]()
         self.rec_old = List[UInt32]()
@@ -1436,25 +1450,40 @@ def _restore_replace(
     return r
 
 
-def _restore_nested(mut tc: TypeChecker, rs: Restore, el: Elim, e0: UInt32, use_rec_map: Bool) raises -> UInt32:
+def _restore_nested(mut tc: TypeChecker, mut rs: Restore, el: Elim, e0: UInt32, use_rec_map: Bool) raises -> UInt32:
     var s = tc.s
     var e = e0
     var As = List[UInt32](capacity=8)
     var is_pi = kind(s, e) == E_PI
-    for _ in range(len(el.params)):
+    for i in range(len(el.params)):
         var k = kind(s, e)
         if k != E_PI and k != E_LAM:
             raise _kerr("failed to restore nested inductive types, fewer binders than parameters")
-        var a = _raw_local(tc, s[].a(e))
+        # The recursors' types and rules have the same parameters, motives
+        # and minor premises: under the same locals the memo knows them.
+        var ty = s[].a(e)
+        if i == len(rs.locals) or rs.local_types[i] != ty:
+            rs.locals.shrink(i)
+            rs.local_types.shrink(i)
+            rs.locals.append(_raw_local(tc, ty))
+            rs.local_types.append(ty)
+            rs.memo.reset()
+        var a = rs.locals[i]
         As.append(a)
         e = instantiate1(s, s[].b(e), a)
-    var memo = s[].take_memo()
-    e = _restore_replace(tc, rs, el, As, use_rec_map, e, memo)
-    s[].give_memo(memo^)
+    if use_rec_map:
+        var memo = rs.memo^
+        rs.memo = Memo()
+        e = _restore_replace(tc, rs, el, As, use_rec_map, e, memo)
+        rs.memo = memo^
+    else:
+        var memo = s[].take_memo()
+        e = _restore_replace(tc, rs, el, As, use_rec_map, e, memo)
+        s[].give_memo(memo^)
     return _pi(tc, As, e) if is_pi else _lam(tc, As, e)
 
 
-def _process_rec(mut tc: TypeChecker, rs: Restore, el: Elim, rec_name: UInt32, all_names: List[UInt32], mut out: List[Decl]) raises:
+def _process_rec(mut tc: TypeChecker, mut rs: Restore, el: Elim, rec_name: UInt32, all_names: List[UInt32], mut out: List[Decl]) raises:
     var new_name = rs.rec_map(rec_name)
     if new_name == NONE:
         new_name = rec_name
@@ -1581,9 +1610,13 @@ def add_inductive(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparam
     tc.clear_caches()
     for i in range(ntypes):
         for c in range(len(d.c_names[i])):
-            _ = tc.check(tc.get_const(d.c_names[i][c]).type)
+            if not (tc.v438 and _defer(tc, d.c_names[i][c], D_CTOR)):
+                _ = tc.check(tc.get_const(d.c_names[i][c]).type)
     var saved = tc.lps.copy()
     for i in range(len(new_recs)):
+        if tc.v438 and _defer(tc, new_recs[i], D_REC):
+            tc.deferred_rules = True
+            continue
         var ri = tc.get_const(new_recs[i])
         _with_lps(tc, tc.decl_lparams(ri))
         _ = tc.check(ri.type)

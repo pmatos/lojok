@@ -1135,7 +1135,7 @@ struct Fault(TrivialRegisterPassable):
 struct FastChecker[V: Bool, ONE: Bool](Movable):
     comptime LEAPS = Self.ONE and not Self.V and CompilationTarget.is_x86()
     """A fault does not return through its callers. It goes straight to the
-    method that catches it: _try_decl, _try_probe or _try_explore. So no call
+    method that catches it, one of those named _try_. So no call
     needs a test, and one can be the last thing that its caller does. The
     callers' own memory is not freed, but faults are rare."""
     comptime F = Never if Self.LEAPS else Fault
@@ -1405,6 +1405,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var val_cap: Int
     var why: String
     """What the last Fault was about."""
+    var sorts: List[UInt32]
+    """The result of _pi_sorts."""
     var landings: List[Int]
     """With LEAPS: LANDING words for each method that catches faults and is
     running, as llvm.eh.sjlj.setjmp fills them, from word LANDING up."""
@@ -1647,6 +1649,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.st = List[Int](length=16, fill=0)
         self.fallbacks = 0
         self.why = String()
+        self.sorts = List[UInt32](capacity=16)
         self.landings = List[Int](length=LANDING * (MAX_LANDINGS + 1), fill=0)
         self.landing = Int(self.landings.unsafe_ptr())
         self.item_cap = env_int("LOJOK_X_ITEMS", 5 if Self.ONE else 2) << (self.x_session - 1)
@@ -7495,6 +7498,97 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if d.kind == D_THM and not normalizes_to_zero(self.s, srt):
             raise self.fault("theorem type is not Prop")
         self._lam_walk(0, 0, self._root(d.value), 0, 0, d.type, True)
+
+    @no_inline
+    def pi_sorts(mut self, d: Decl, mut out: List[UInt32]) raises:
+        """check_decl for an axiom d. out gets the universe level of each
+        domain of its type."""
+        if not self._try_pi_sorts(d):
+            raise Error(self.why)
+        out.clear()
+        for l in self.sorts:
+            out.append(l)
+
+    @no_inline
+    def _try_pi_sorts(mut self, d: Decl) -> Bool:
+        """_try_decl for _pi_sorts, which leaves its result in self.sorts. A
+        list of the caller's would not do: LLVM may keep its fields in
+        registers during a call that cannot see it, and a fault loses them."""
+        comptime if Self.LEAPS:
+            if self._land():
+                return False
+        try:
+            self._pi_sorts(d)
+        except:
+            return False
+        comptime if Self.LEAPS:
+            self._landed()
+        return True
+
+    def _pi_sorts(mut self, d: Decl) raises Self.F:
+        """_infer_pi for d's type and the empty environment, which keeps the
+        levels instead of the result."""
+        self.sorts.clear()
+        self.begin(d)
+        var e = self._root(d.type)
+        var en = UInt32(0)
+        while self.ek(e) == E_PI:
+            self.tick()
+            var dom = self.ea(e)
+            var l = self.ensure_sort(self.infer(en, 0, dom, CHECK))
+            self.sorts.append(l)
+            var x = self.enter(self.ev(en, 0, dom))
+            e = self.eb(e)
+            en = self._bind(en, x, e)
+        _ = self.ensure_sort(self.infer(en, 0, e, CHECK))
+        self.depth = 0
+
+    @no_inline
+    def check_term(mut self, d: Decl, e: UInt32) raises:
+        """Check the closed term e with d's universe parameters, or raise."""
+        if not self._try_term(d, e):
+            raise Error(self.why)
+
+    @no_inline
+    def _try_term(mut self, d: Decl, e: UInt32) -> Bool:
+        """_try_decl for a term."""
+        comptime if Self.LEAPS:
+            if self._land():
+                return False
+        try:
+            self.begin(d)
+            _ = self.infer(0, 0, self._root(e), CHECK)
+        except:
+            return False
+        comptime if Self.LEAPS:
+            self._landed()
+        return True
+
+
+def fast_check_term(mut tc: TypeChecker, d: Decl, e: UInt32) raises:
+    """check_term of tc's fast engine. d's universe parameters must differ."""
+    if tc.verify:
+        if tc.fast_one:
+            FastChecker[True, True].named(tc.fast)[].check_term(d, e)
+        else:
+            FastChecker[True, False].named(tc.fast)[].check_term(d, e)
+    elif tc.fast_one:
+        FastChecker[False, True].named(tc.fast)[].check_term(d, e)
+    else:
+        FastChecker[False, False].named(tc.fast)[].check_term(d, e)
+
+
+def fast_pi_sorts(mut tc: TypeChecker, d: Decl, mut out: List[UInt32]) raises:
+    """pi_sorts of tc's fast engine. d's universe parameters must differ."""
+    if tc.verify:
+        if tc.fast_one:
+            FastChecker[True, True].named(tc.fast)[].pi_sorts(d, out)
+        else:
+            FastChecker[True, False].named(tc.fast)[].pi_sorts(d, out)
+    elif tc.fast_one:
+        FastChecker[False, True].named(tc.fast)[].pi_sorts(d, out)
+    else:
+        FastChecker[False, False].named(tc.fast)[].pi_sorts(d, out)
 
 
 def fast_check_decl(mut tc: TypeChecker, d: Decl) raises:

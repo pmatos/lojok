@@ -275,12 +275,13 @@ is made twice. The rest led to new tests and to a wider verify mode:
   compared. The caches also keep less, so this comes on top of the runs
   with their normal size.
 - **`tests/keys`** has a file for each part of the keys of these caches,
-  **`tests/blocks`** inductive blocks and quotients, **`tests/compare`**
+  **`tests/blocks`** inductive blocks and quotients, **`tests/recursors`**
+  types of rare forms with their recursors, **`tests/compare`**
   pairs of terms that a comparison or type inference must tell apart,
   **`tests/levels`** universe levels that differ for few values of the
   parameters, **`tests/reader`** lines the reader must refuse, and
-  **`tests/v436`** copies of the first two in format 3.1. `leanchecker`
-  gives the expected verdict on all of them. Where a declaration uses a
+  **`tests/v436`** copies of `tests/blocks` and `tests/compare` in format
+  3.1. `leanchecker` gives the expected verdict on all of them. Where a declaration uses a
 recursor that the file does not write out, the fast engine leaves it to the
 reference engine. The files named `_written` have the recursor, so that the
 fast engine is tested as well.

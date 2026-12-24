@@ -25,6 +25,7 @@ it; the shallow mode and recomputation without caches cover that case.
 
 from std.atomic import Atomic
 from std.collections import Dict, Set
+from std.os import getenv
 
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC,
@@ -253,8 +254,12 @@ struct TypeChecker(Movable):
     """Ids of generated constants never repeat (TMP_BIT + tmp_base + index),
     so the fast engine's caches, keyed by constant id, outlive a block."""
     var deferred_recs: List[UInt32]
-    """Recursors of the block being checked whose type check waits until the
-    block is published (see _check_block)."""
+    """Constructors and recursors of the block being checked whose type check
+    waits until the block is published (see check._publish_block)."""
+    var deferred_rules: Bool
+    """The rules of these recursors wait as well."""
+    var quick: Bool
+    """Try lojok.quick on inductive blocks (LOJOK_X_QUICK=0 turns it off)."""
     var ll_zero: UInt32
 
     def __init__(out self, s: SPtr, env: EPtr, verify: Bool) raises:
@@ -376,6 +381,8 @@ struct TypeChecker(Movable):
         self.occ_len = -1
         self.fast_log = False
         self.deferred_recs = List[UInt32]()
+        self.deferred_rules = False
+        self.quick = getenv("LOJOK_X_QUICK") != "0"
         var zero = List[UInt32]()
         zero.append(0)
         self.ll_zero = s[].level_list(zero)
@@ -446,6 +453,7 @@ struct TypeChecker(Movable):
         # not on the items this checker happened to check before
         self.vseen = Int(cur) % self.verify_every
         self.deferred_recs.clear()
+        self.deferred_rules = False
         self.occ_len = -1
         self.clear_caches()
 

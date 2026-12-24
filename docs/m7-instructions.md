@@ -98,8 +98,12 @@ Peak memory on mathlib goes from 9.1 to 9.6 GB.
   none was a tail call. With one thread and without cache verification the
   methods now raise `Never`, and a fault jumps from where it happens to the
   method that catches it (`_leap`, `_land`), with LLVM's
-  `eh.sjlj.setjmp`. Only three methods catch faults, and each restores what
-  it changed. The other builds raise as before.
+  `eh.sjlj.setjmp`. Only the five methods named `_try_` catch faults, and each
+  restores what it changed. The other builds raise as before. What they run
+  may write only to the checker until it is done, not to an argument from
+  outside: LLVM may keep such an argument's fields in registers during a
+  call that cannot see it, and a leap loses them. A list that had grown was
+  then freed twice (`tests/recursors/many_fields_type`).
 - **Calling conventions.** Functions that call each other deeply saved and
   restored six registers each time. `scripts/call_conventions.py` gives 22 of
   them LLVM's `preserve_none`. They were chosen one at a time by count.
@@ -170,6 +174,57 @@ with `LOJOK_X_WIDE=0`. The other three change no result: two only trim less,
 and `zeta_env` may lose `z_met` when it finds nothing.
 The verify modes look for the local again in values said to lack it, and
 compute the far variables again without masks.
+
+### Inductive types on 2026-12-24
+
+Checking inductive blocks took 3.8 G of mathlib's instructions in a build
+without a profile, 5.9% of a slice of its first 100,000 declarations. Now
+most blocks are checked by comparing the exported recursors with the
+constructors (`lojok/quick.mojo`), instead of generating recursors and
+comparing those. The argument why it is sound is in
+[m3-inductive.md](m3-inductive.md#comparing-instead-of-generating).
+
+Reading the file and checking only the blocks (`LOJOK_BLOCKS_ONLY=1`),
+callgrind, `x86-64-v3` without a profile:
+
+| | Before | Comparing | And nested blocks |
+|---|---:|---:|---:|
+| m2 | 1,567 M | 1,247 M | 1,245 M |
+| slice of mathlib | 3,243 M | 2,683 M | 2,639 M |
+| mathlib | 23,085 M | 20,611 M | 20,135 M |
+
+The last column also lets the fast engine check the constructors, recursors
+and rules of nested blocks, and restores the recursors of a block under the
+same locals, so that what they share is restored once.
+
+Whole runs of the profile-guided build, counted by DynamoRIO:
+
+| | Before | Same profile | Profile trained again |
+|---|---:|---:|---:|
+| m2 | 5.183 G | 4.948 G | 4.884 G |
+| slice of mathlib | 11.235 G | 10.698 G | 10.576 G |
+| mathlib | 108.18 G | not measured | 105.00 G |
+
+The version before takes 107.01 G on mathlib if its profile is trained
+again, so 1.9% come from this change.
+
+On top of the [cheaper steps](#fewer-instructions-for-each-step-on-2026-12-24), both with their own trained profile:
+
+| | Before | Comparing | |
+|---|---:|---:|---:|
+| m2 | 3.965 G | 3.752 G | -5.4% |
+| slice of mathlib | 8.550 G | 8.181 G | -4.3% |
+| `Init` | 4.609 G | 4.526 G | -1.8% |
+| mathlib | 81.060 G | 79.024 G | -2.5% |
+
+Every entry point must reach the engine by `FastChecker.named`. Two that made
+a pointer from `tc.fast` hid its constant address from LLVM, and each hot
+function took 2 to 10% more instructions.
+
+What is left of the blocks' cost on mathlib is the check of the constructors'
+types (176 M) and of the recursors' types (157 M). About 40 blocks of
+`CategoryTheory`, such as `Presieve`, have a type that must be unfolded to
+see its indices. They still generate their recursors, which costs little.
 
 ### Opaque constants on 2026-12-24
 
