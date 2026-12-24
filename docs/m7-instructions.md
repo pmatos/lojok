@@ -63,6 +63,63 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Fewer instructions for each step on 2026-12-24
+
+The engine takes the same steps as before on every file. This round only made
+each step cheaper, by reading the machine code of the functions that count
+most on mathlib and removing what they didn't need. Counts are DynamoRIO's
+(`inscount`), which are 3 to 5% below callgrind's, with a retrained profile:
+
+| File | main (e0d4500) | now | |
+|---|---:|---:|---:|
+| Mathlib | 105.90 G | 81.05 G | −23.5% |
+| Init | 6.00 G | 4.61 G | −23.1% |
+| p100k, the first part of mathlib | 11.01 G | 8.55 G | −22.4% |
+| m2, a slice of mathlib | 5.10 G | 3.96 G | −22.2% |
+| Lean's own library, not in the arena | 14.63 G | 11.77 G | −19.5% |
+
+Peak memory on mathlib goes from 9.1 to 9.6 GB.
+
+- **Ids say where a record is.** A value, closure, spine or environment is
+  named by its distance in words from a constant address, and a node by its
+  distance in units of 8 bytes. A dense number had to be multiplied by the
+  size of the record first. The caches index their slots by bytes for the
+  same reason.
+- **A node is one record of 32 bytes** with its mask, hash and first copy,
+  which were three more arrays. Its kind is a byte of its own, so one
+  instruction loads and tests it, and one bit each tells heads and binders.
+  An application's use count moved to its flags, and its `c` is its number of
+  arguments.
+- **One checker has a constant address** (`FastChecker.named`). With one
+  thread `self` is a constant, takes no register, and all fields and small
+  tables are at constant addresses. `claim` reserves the place at startup. If
+  something is there already, lojok starts itself again, as for the nodes.
+- **Faults leap.** Every call could raise, so each was followed by a test, and
+  none was a tail call. With one thread and without cache verification the
+  methods now raise `Never`, and a fault jumps from where it happens to the
+  method that catches it (`_leap`, `_land`), with LLVM's
+  `eh.sjlj.setjmp`. Only three methods catch faults, and each restores what
+  it changed. The other builds raise as before.
+- **Calling conventions.** Functions that call each other deeply saved and
+  restored six registers each time. `scripts/call_conventions.py` gives 22 of
+  them LLVM's `preserve_none`. They were chosen one at a time by count.
+- **`scripts/sink_addresses.py`** also moves the shift of an index next to its
+  use now, so that one load takes base, index, scale and constant.
+- **The cache of binder locals** (`cltab`) is eight times larger with one
+  thread, 128 MB. That saves 1.2% on mathlib. No other cache gains from more
+  room there.
+
+Tried without a gain: a profile trained on mathlib itself, other late LLVM
+passes (jump threading, GVN, early CSE, correlated propagation, dead store
+elimination), LLVM's settings for splitting live ranges and for scheduling,
+and `preserve_most`.
+
+A few hazards for later changes. The ids of environments go past 2^31, so no
+tag fits in their top bit: tables that need one add a small number to the id,
+which no other environment has. The caches with `TERMS` take an all-zero slot
+for empty, so their first key must never be 0. A hash of 32 bits by one crc32
+step (`LOW2`) spreads badly when the first key is below 2^32.
+
 ### Proofs under many binders on 2026-12-24
 
 LNSym's `AESHWEncryptProgram.aes_hw_encrypt_program_run_60` used up the fast
@@ -394,7 +451,7 @@ for the compiler. The rest is in the steps that are now left out.
   list of tokens and compares keys only when their fingerprints collide.
 - **Compiled code** (4% of m2). The tables lie at constant distances from
   the checker, so an access needs no pointer from memory. The nodes start at
-  address 0x60000000 for the same reason. If something is mapped there
+  a constant address for the same reason. If something is mapped there
   already, which the allocator's random addresses cause now and then, lojok
   starts itself again for a new layout, up to 20 times. `pgo.sh` switches off
   workarounds for processor quirks that add instructions, runs two late LLVM
@@ -1142,7 +1199,8 @@ trained.
 Since the sixth round `scripts/pgo.sh` builds for x86-64-v3 on every machine
 that can run it. Mojo's library picks vector widths by processor, and on one
 with AVX-512 over 50 functions no longer matched the profile. The script also
-passes the optimised IR through `scripts/sink_addresses.py` before `llc`. Set
+passes the optimised IR through `scripts/sink_addresses.py` and
+`scripts/call_conventions.py` before `llc`. Set
 `MOJO_FLAGS="--debug-level line-tables"` to profile the result, but not to
 count it: line tables change the code of about 50 functions.
 

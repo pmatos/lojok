@@ -3,13 +3,14 @@ from std.sys import argv, exit
 from lojok.dump import dump_decls
 from lojok.check import CheckResult, check_env
 from lojok.exit_codes import ACCEPT, REJECT, DECLINE, ERROR
+from lojok.fast import FastChecker
 from lojok.io import MappedFile, max_rss_bytes, monotonic_ns, restart
 from lojok.env import Env
 from lojok.loader import Parser
 from lojok.prelude import print_digests
 from lojok.copysearch import CopySearch
 from lojok.pload import CHUNK_BYTES, LoadStats, SearchPtr, load_parallel
-from lojok.store import Store
+from lojok.store import Store, FIRST_NODE, MAX_NODES
 from lojok.threads import Pool, CHECKER_STACK_BYTES
 
 # Room for terms built while checking, above the loaded ones. It is
@@ -19,11 +20,9 @@ comptime SCRATCH_NODES = 1 << 28
 
 def _capacity(size: Int, workers: Int) -> Int:
     """Node slots to reserve: the loaded terms, then one scratch range for
-    the main checker and one per worker. Ids stay below NONE."""
-    var base = size // 16 + 1024
-    if workers <= 1:
-        return base + SCRATCH_NODES
-    return min(base + SCRATCH_NODES * (workers + 1), 0xFFFF_FF00)
+    the main checker and one per worker."""
+    var scratch = SCRATCH_NODES if workers <= 1 else SCRATCH_NODES * (workers + 1)
+    return min(size // 16 + 1024 + scratch, MAX_NODES)
 
 
 def usage():
@@ -152,6 +151,11 @@ def main():
     var store: Store
     try:
         store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES)
+        # needed with threads too: they may leave the file to one checker
+        if verify:
+            FastChecker[True, True].claim()
+        else:
+            FastChecker[False, True].claim()
     except e:
         restart()
         print("error:", e)
@@ -180,6 +184,7 @@ def main():
     var loader = Parser[False](file.data(), file.size, sp, 0, file.size)
     try:
         loader.run()
+        store.loading = False
     except e:
         var msg = String(e)
         if msg.startswith("resource:"):
@@ -281,7 +286,7 @@ def finish(
     if search != 0 and (dump or digests or not check):
         end_search(search)
     if dump:
-        store.hash_all(0, store.count)
+        store.hash_all(FIRST_NODE, store.count)
         dump_decls(store, env)
         print("declined: checking skipped with --dump")
         exit(DECLINE)

@@ -31,7 +31,7 @@ from lojok.memo import Memo, MISS
 from lojok.prelude_table import known_digests
 from lojok.sha256 import sha256_hex
 from lojok.store import (
-    NONE, N_NUM, L_ZERO, L_SUCC, L_PARAM, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR,
+    NONE, KIND_BITS, N_NUM, L_ZERO, L_SUCC, L_PARAM, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR,
     E_PROJ,
 )
 
@@ -187,6 +187,19 @@ def _find_bytes(s: SPtr, env: EPtr, tc: TypeChecker, base: UInt32, n_list: UInt3
 # digests of definitions
 
 
+def _code(kind: UInt32) -> Int:
+    """The number that stands for a node's kind in the digests of the table."""
+    if kind == E_LET:
+        return 6
+    if kind == E_NAT:
+        return 7
+    if kind == E_STR:
+        return 8
+    if kind == E_PROJ:
+        return 9
+    return Int(kind)
+
+
 struct Digester(Movable):
     """SHA-256 digests of declarations together with all they use.
 
@@ -284,7 +297,7 @@ struct Digester(Movable):
                     continue
                 nodes.put(UInt64(e), 0)
                 var x = self.s[].node(e)
-                var kd = x.info & 0xF
+                var kd = x.info & KIND_BITS
                 var used = NONE
                 if kd == E_CONST:
                     used = x.a
@@ -388,14 +401,14 @@ struct Digester(Movable):
         """The number of node e, whose children are numbered. Written out if
         no equal node was."""
         var x = self.s[].node(e)
-        var k = x.info & 0xF
+        var k = x.info & KIND_BITS
         if k == E_NAT or k == E_STR:
             for j in range(len(self.lits)):
                 if self.s[].kind(self.lits[j]) == k and self.s[].lit_eq(self.lits[j], e):
                     return self.lit_ids[j]
             self.lits.append(e)
             self.lit_ids.append(self._new_id())
-            self._byte(Int(k))
+            self._byte(_code(k))
             if k == E_STR:
                 var o = Int(self.s[].str_off[Int(x.a)])
                 var n = Int(self.s[].str_len[Int(x.a)])
@@ -435,7 +448,7 @@ struct Digester(Movable):
             return hit.value()
         var id = self._new_id()
         self.by_content[key] = id
-        self._byte(Int(k))
+        self._byte(_code(k))
         if k == E_SORT:
             self._level(a, 0)
         elif k == E_CONST:
@@ -466,7 +479,7 @@ struct Digester(Movable):
                 _ = stack.pop()
                 continue
             var x = self.s[].node(e)
-            var k = x.info & 0xF
+            var k = x.info & KIND_BITS
             var n0 = len(stack)
             if k == E_LET and self.local.get(UInt64(x.c)) == MISS:
                 stack.append(x.c)
