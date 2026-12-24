@@ -27,7 +27,7 @@ from lojok.env import Env, D_REC
 from lojok.io import release_pages
 from lojok.level import SPtr
 from lojok.store import (
-    E_APP, E_CONST, E_LAM, E_LET, E_PI, E_PROJ, KEYS_AT, KEYS_BYTES, KIND_BITS, N_NUM, NODE_STEP, NONE, Names, key_ptr,
+    E_APP, E_CONST, E_LAM, E_LET, E_PI, E_PROJ, FIRST_NODE, KEYS_AT, KEYS_BYTES, KIND_BITS, N_NUM, NODE_STEP, NONE, Names, key_ptr,
     node_id, node_ptr,
 )
 
@@ -70,7 +70,7 @@ struct ItemKeys(Movable):
         self.used = False
         self.decls = List[UInt32]()
         self.items = List[UInt64]()
-        self.start = 0
+        self.start = FIRST_NODE
         self.open = List[UInt32]()
         self.first = _FIRST
         self.least = _LEAST

@@ -171,6 +171,44 @@ and `zeta_env` may lose `z_met` when it finds nothing.
 The verify modes look for the local again in values said to lack it, and
 compute the far variables again without masks.
 
+### Inductive types on 2026-12-24
+
+Checking inductive blocks took 3.8 G of mathlib's instructions in a build
+without a profile, 5.9% of a slice of its first 100,000 declarations. Now
+most blocks are checked by comparing the exported recursors with the
+constructors (`lojok/quick.mojo`), instead of generating recursors and
+comparing those. The argument why it is sound is in
+[m3-inductive.md](m3-inductive.md#comparing-instead-of-generating).
+
+Reading the file and checking only the blocks (`LOJOK_BLOCKS_ONLY=1`),
+callgrind, `x86-64-v3` without a profile:
+
+| | Before | Comparing | And nested blocks |
+|---|---:|---:|---:|
+| m2 | 1,567 M | 1,247 M | 1,245 M |
+| slice of mathlib | 3,243 M | 2,683 M | 2,639 M |
+| mathlib | 23,085 M | 20,611 M | 20,135 M |
+
+The last column also lets the fast engine check the constructors, recursors
+and rules of nested blocks, and restores the recursors of a block under the
+same locals, so that what they share is restored once.
+
+Whole runs of the profile-guided build, counted by DynamoRIO:
+
+| | Before | Same profile | Profile trained again |
+|---|---:|---:|---:|
+| m2 | 5.183 G | 4.948 G | 4.884 G |
+| slice of mathlib | 11.235 G | 10.698 G | 10.576 G |
+| mathlib | 108.18 G | not measured | 105.00 G |
+
+The version before takes 107.01 G on mathlib if its profile is trained
+again, so 1.9% come from this change.
+
+What is left of the blocks' cost on mathlib is the check of the constructors'
+types (176 M) and of the recursors' types (157 M). About 40 blocks of
+`CategoryTheory`, such as `Presieve`, have a type that must be unfolded to
+see its indices. They still generate their recursors, which costs little.
+
 ### Opaque constants on 2026-12-24
 
 Two applications of one definition are equal when the arguments that its body
