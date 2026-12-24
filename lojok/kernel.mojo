@@ -258,6 +258,9 @@ struct TypeChecker(Movable):
     waits until the block is published (see check._publish_block)."""
     var deferred_rules: Bool
     """The rules of these recursors wait as well."""
+    var rules_of: UInt32
+    """The published recursor whose rules are being checked, or NONE. The
+    current item is then the end of its block, not a record of it."""
     var quick: Bool
     """Try lojok.quick on inductive blocks (LOJOK_X_QUICK=0 turns it off)."""
     var ll_zero: UInt32
@@ -382,6 +385,7 @@ struct TypeChecker(Movable):
         self.fast_log = False
         self.deferred_recs = List[UInt32]()
         self.deferred_rules = False
+        self.rules_of = NONE
         self.quick = getenv("LOJOK_X_QUICK") != "0"
         var zero = List[UInt32]()
         zero.append(0)
@@ -454,6 +458,7 @@ struct TypeChecker(Movable):
         self.vseen = Int(cur) % self.verify_every
         self.deferred_recs.clear()
         self.deferred_rules = False
+        self.rules_of = NONE
         self.occ_len = -1
         self.clear_caches()
 
@@ -507,10 +512,11 @@ struct TypeChecker(Movable):
         what replay replays before adding it: a declaration's type and
         value, or a block's types and constructor types."""
         var env = self.env
-        if self.uses_at != self.cur:
-            self.uses_at = self.cur
+        var item = self.cur if self.rules_of == NONE else self.rules_of
+        if self.uses_at != item:
+            self.uses_at = item
             self.uses_blocks.clear()
-            var d = env[].decls[Int(self.cur)]
+            var d = env[].decls[Int(item)]
             var stack = List[UInt32](capacity=32)
             if d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC:
                 for j in range(env[].n_file):

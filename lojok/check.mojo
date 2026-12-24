@@ -518,6 +518,7 @@ def _check_rules(mut tc: TypeChecker, j: Int, end: Int) raises:
     for r in range(Int(e.list_len)):
         var rhs = tc.rule(e, r)[2]
         tc.begin(UInt32(end), lps)
+        tc.rules_of = UInt32(j)
         var accepted = False
         try:
             fast_check_term(tc, e, rhs)
@@ -528,6 +529,7 @@ def _check_rules(mut tc: TypeChecker, j: Int, end: Int) raises:
         if accepted and tc.engine == 1:
             continue
         tc.begin(UInt32(end), lps)
+        tc.rules_of = UInt32(j)
         _ = tc.check(rhs)
 
 

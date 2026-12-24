@@ -1017,16 +1017,25 @@ def _with_lps(mut tc: TypeChecker, lps: List[UInt32]):
     tc.clear_caches()
 
 
+def _exported(tc: TypeChecker, name: UInt32, what: UInt8) -> UInt32:
+    """The record of a generated constant if the export declares it in this
+    block, else NONE."""
+    var j = tc.env[].lookup(name)
+    if j == NONE:
+        return NONE
+    var d = tc.env[].decls[Int(j)]
+    if d.kind != what or d.block != tc.cur_block or d.safety != SAFE:
+        return NONE
+    return j
+
+
 def _defer(mut tc: TypeChecker, name: UInt32, what: UInt8) -> Bool:
     """With the fast engine, a constructor or recursor that the export
     declares in this block is checked once the block is published:
     _same_generated finds it equal to the generated one, and the fast engine
     then sees only published constants. False if it must be checked now."""
-    var j = tc.env[].lookup(name)
+    var j = _exported(tc, name, what)
     if tc.fast == 0 or j == NONE:
-        return False
-    var d = tc.env[].decls[Int(j)]
-    if d.kind != what or d.block != tc.cur_block or d.safety != SAFE:
         return False
     if j not in tc.deferred_recs:
         tc.deferred_recs.append(j)
@@ -1608,13 +1617,21 @@ def add_inductive(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparam
     if not tc.v438:
         _check_nested_args(tc, el)
     tc.clear_caches()
+    # the rules may name every constant of the block, so nothing waits when
+    # the export lacks one
+    var later = tc.v438
     for i in range(ntypes):
         for c in range(len(d.c_names[i])):
-            if not (tc.v438 and _defer(tc, d.c_names[i][c], D_CTOR)):
+            later = later and _exported(tc, d.c_names[i][c], D_CTOR) != NONE
+    for name in new_recs:
+        later = later and _exported(tc, name, D_REC) != NONE
+    for i in range(ntypes):
+        for c in range(len(d.c_names[i])):
+            if not (later and _defer(tc, d.c_names[i][c], D_CTOR)):
                 _ = tc.check(tc.get_const(d.c_names[i][c]).type)
     var saved = tc.lps.copy()
     for i in range(len(new_recs)):
-        if tc.v438 and _defer(tc, new_recs[i], D_REC):
+        if later and _defer(tc, new_recs[i], D_REC):
             tc.deferred_rules = True
             continue
         var ri = tc.get_const(new_recs[i])
