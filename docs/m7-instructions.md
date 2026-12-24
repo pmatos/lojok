@@ -212,6 +212,42 @@ description in the arena. Its other ideas on that list give nothing here:
 - Exact keys for comparisons, and keys for short substitutions without a copy:
   lojok has both. A substitution's levels are compared in place.
 
+### Compiled rules on 2026-12-24
+
+Proofs by computation (`omega`, `grind`, `decide`) take about 6% of the
+instructions on p100k, the first 100,000 declarations of mathlib. In the
+heaviest `omega` proof 91% of the comparison steps occur only once, so a
+better memo has little to save there. The work is many small reductions, and
+30% of it was using derived rules: `subst` walked the result of a rule each
+time, looking up each variable in a list and each part in a memo.
+
+A rule's result is now compiled when the rule is derived (`compile_leaf`):
+into a list of operations that make its open parts in order, each shared part
+once. Their operands are values, or the numbers of registers with the rule's
+variables and earlier results. `fire` puts the arguments and the fields of
+matched constructors into registers on the stack and runs the list. The memo
+and the lists of variables are gone. Also, a recursor whose major premise is
+already a constructor no longer looks up whether its type has structure eta.
+
+| Instructions, `-j 1`, PGO | Before | After | Change |
+|---|---:|---:|---:|
+| init | 6.405 G | 6.140 G | −4.1% |
+| m2 | 5.343 G | 5.299 G | −0.8% |
+| mathlib (DynamoRIO, the others callgrind) | 107.1 G | 105.4 G | −1.6% |
+
+keccak256 and divisorsum in `docs/lean-kernel-challenge.md` take 6 to 13%
+less. Tried without gain: rules after 8 or 16 unfoldings instead of 32, and
+at most 2 or 5 nested case splits instead of 3.
+
+`LOJOK_FAST_VERIFY_RULES=1` compared every use with plain unfolding on m2,
+init, p100k, std and mathlib, also in a build with `-D LOJOK_HOT=1`, which
+derives a rule at the first unfolding: about 142,000 rules and 2.3 million
+uses on mathlib, no mismatch. `--verify-shallow 1` and `--verify-fresh 1`
+find none on the same five files either. Of three faults planted in the
+compiler, only one showed: an environment taken for a value with the same number. Taking a
+closure for such a value, or not comparing the levels of a matched
+constructor, changed no result on m2, init or the test files.
+
 ### Less memory on 2026-12-23
 
 Mathlib at `-j 1` took 11.4 GiB at its peak. About 4.5 GiB of that belonged to
@@ -1319,7 +1355,8 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   substitution, so a leaf instantiated at arguments that pass the guards
   is a reduct of the call. K-like and structure eta reductions on open
   majors are disabled while deriving, because the slots have no real
-  types. `LOJOK_FAST_VERIFY_RULES=1` compares every fire with plain
+  types. Since 2026-12-24 the leaves are compiled: see "Compiled rules"
+  below. `LOJOK_FAST_VERIFY_RULES=1` compares every fire with plain
   unfolding: 247,380 fires on init with an earlier build, no mismatch.
   On 2026-11-28 it ran on mathlib with the final code: a disagreeing
   fire raises and falls back to the reference engine, and there were no

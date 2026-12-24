@@ -102,21 +102,19 @@ comptime F_LEVEL = 2
 comptime F_LEVELS = 3
 comptime F_ZETA = 4
 comptime F_ZETA_ENV = 5
-comptime F_SUBST = 6
-comptime F_SUBST_ENV = 7
-comptime F_CONST_TYPE = 8
-comptime F_CONST_PROOF = 9
-comptime F_FIELD_PROOF = 10
-comptime F_RELEVANCE = 11
-comptime F_CMP_MASK = 12
-comptime F_THUNK = 13
+comptime F_CONST_TYPE = 6
+comptime F_CONST_PROOF = 7
+comptime F_FIELD_PROOF = 8
+comptime F_RELEVANCE = 9
+comptime F_CMP_MASK = 10
+comptime F_THUNK = 11
 # then those that don't
-comptime F_DIRECT = 14
-comptime F_INST = 14
-comptime F_BODY = 15
-comptime F_RULE = 16
-comptime F_MAJOR = 17
-comptime F_PROJ_FN = 18
+comptime F_DIRECT = 12
+comptime F_INST = 12
+comptime F_BODY = 13
+comptime F_RULE = 14
+comptime F_MAJOR = 15
+comptime F_PROJ_FN = 16
 
 comptime ONLY: UInt64 = 0
 comptime CHECK: UInt64 = 1
@@ -167,7 +165,8 @@ comptime SESSION_ENVS = 1 << 25
 comptime MAX_SUBS: UInt32 = 1 << 20
 
 # derived rules: a definition unfolded HOT times in a session gets a rule
-comptime HOT: UInt32 = 32
+comptime HOT = UInt32(get_defined_int["LOJOK_HOT", 32]())
+"""A test build with -D LOJOK_HOT=1 derives a rule at the first unfolding."""
 comptime H_NEVER: UInt32 = 0x7FFF_FFFF
 comptime H_RULE: UInt32 = 0x8000_0000
 comptime MAX_DERIVATIONS = 256
@@ -177,7 +176,20 @@ comptime MAX_SPLITS = 3
 comptime MAX_CTORS = 8
 comptime MAX_NODES = 64
 comptime TEMPLATE_NODES = 256
-comptime SB_SLOTS = 1 << max(12 - SMALL, 2)
+# words in the compiled leaves of a session's rules, and operations in one
+comptime MAX_CODE = 1 << 26
+comptime MAX_OPS = 1 << 12
+# operations of a compiled leaf
+comptime P_CONST: UInt32 = 0
+comptime P_NAT: UInt32 = 1
+comptime P_LOCAL: UInt32 = 2
+comptime P_PROJ: UInt32 = 3
+comptime P_PUSH: UInt32 = 4
+comptime P_CLO: UInt32 = 5
+comptime P_PI: UInt32 = 6
+comptime P_LAM: UInt32 = 7
+# an operand is a value or environment, or P_REG | the number of a register
+comptime P_REG: UInt32 = 0x8000_0000
 comptime BLOCKER_DEPTH = 8
 comptime N_MISS: UInt8 = 0
 comptime N_LEAF: UInt8 = 1
@@ -1170,7 +1182,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var deriving: Bool
     var derivations: Int
     var r_arity: List[UInt32]
-    var r_id0: List[UInt32]
     var r_root: List[UInt32]
     var n_kind: List[UInt8]
     var n_a: List[UInt32]
@@ -1179,21 +1190,16 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var b_ctor: List[UInt32]
     var b_ls: List[UInt32]
     var b_nargs: List[UInt32]
-    var b_id0: List[UInt32]
     var b_node: List[UInt32]
     var ds_id: List[UInt32]
     var ds_local: List[UInt32]
     var ds_head: List[UInt32]
     var ds_k: List[UInt32]
     var ds_n: List[UInt32]
-    var sb_ids: List[UInt32]
-    var sb_vals: List[UInt32]
-    var sbtab: ZArr[Slot]
-    """What subst made of a value, or subst_env of an environment, in the fire
-    with the number in k2. A new entry replaces the one in its slot."""
-    var sb_base: Int
-    var sb_fid: UInt64
-    var sb_next: UInt64
+    var code: Recs[UInt32]
+    """The compiled leaves of the rules: see compile_leaf."""
+    var cp_key: List[UInt64]
+    var cp_reg: List[UInt32]
     var n_derives: Int
     var n_derive_fails: Int
     var n_fires: Int
@@ -1293,7 +1299,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.deriving = False
         self.derivations = 0
         self.r_arity = List[UInt32]()
-        self.r_id0 = List[UInt32]()
         self.r_root = List[UInt32]()
         self.n_kind = List[UInt8]()
         self.n_a = List[UInt32]()
@@ -1302,19 +1307,15 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.b_ctor = List[UInt32]()
         self.b_ls = List[UInt32]()
         self.b_nargs = List[UInt32]()
-        self.b_id0 = List[UInt32]()
         self.b_node = List[UInt32]()
         self.ds_id = List[UInt32]()
         self.ds_local = List[UInt32]()
         self.ds_head = List[UInt32]()
         self.ds_k = List[UInt32]()
         self.ds_n = List[UInt32]()
-        self.sb_ids = List[UInt32]()
-        self.sb_vals = List[UInt32]()
-        self.sbtab = ZArr[Slot](SB_SLOTS)
-        self.sb_base = 0
-        self.sb_fid = 0
-        self.sb_next = 0
+        self.code = Recs[UInt32](MAX_CODE)
+        self.cp_key = List[UInt64]()
+        self.cp_reg = List[UInt32]()
         self.n_derives = 0
         self.n_derive_fails = 0
         self.n_fires = 0
@@ -1505,8 +1506,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.hot.reset()
         self.mptab.reset()
         self.unittab.reset()
+        self.code.clear()
         self.r_arity.clear()
-        self.r_id0.clear()
         self.r_root.clear()
         self.n_kind.clear()
         self.n_a.clear()
@@ -1515,7 +1516,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.b_ctor.clear()
         self.b_ls.clear()
         self.b_nargs.clear()
-        self.b_id0.clear()
         self.b_node.clear()
         self.n_session_resets += 1
 
@@ -1555,9 +1555,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_name = d.name
         self.decl_no += 1
         self.top = 0
-        self.sb_ids.clear()
-        self.sb_vals.clear()
-        self.sb_base = 0
         self.depth = 0
         self.left = self.step_trip
         self.poll_at = 0 if self.tc[].slow_tick else NO_POLL
@@ -3262,6 +3259,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 return UInt32(i)
         return OP_BYTES
 
+    @always_inline
+    def _is_ctor(mut self, name: UInt32) raises Fault -> Bool:
+        var i = self.find(name)
+        return i != NONE and self.tc[].decl(i).kind == D_CTOR
+
     def ctor_info(mut self, v: UInt32) raises Fault -> Decl:
         """The constructor at the head of v, or a declaration of another kind."""
         var i = self.find(self._va(v))
@@ -3845,8 +3847,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             cname = self._va(major)
             margs = self.nargs(major)
         var rule_j = -1
+        ref rules = self.tc[].env[].rules
         for j in range(Int(d.list_len)):
-            if self.tc[].rule(d, j)[0] == cname:
+            if rules.unsafe_get(3 * (Int(d.list_off) + j)) == cname:
                 rule_j = j
                 break
         if rule_j < 0:
@@ -3927,10 +3930,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return new
 
     def to_ctor_when_structure(mut self, d: Decl, e: UInt32) raises Fault -> UInt32:
+        if self.kind(e) == V_CONST and self._is_ctor(self._va(e)):
+            return e
         var induct = self._tc_major_induct(d)
         if not self._tc_is_non_rec_structure(induct):
-            return e
-        if self.kind(e) == V_CONST and self.ctor_info(e).kind == D_CTOR:
             return e
         if self.deriving and self._vopen(e):
             return e
@@ -6216,10 +6219,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return self._fv_same(self.zeta(a, b, c), hit if Int(hit) < len(self.vals) else NONE)
         if which == F_ZETA_ENV:
             return self._fv_same_env(self.zeta_env(a, b, c), hit)
-        if which == F_SUBST:
-            return self._fv_same(self.subst(a), hit if Int(hit) < len(self.vals) else NONE)
-        if which == F_SUBST_ENV:
-            return self._fv_same_env(self.subst_env(a), hit)
         if which == F_CONST_TYPE:
             return self._fv_same(self.const_type(a, b), hit)
         if which == F_CONST_PROOF:
@@ -6396,7 +6395,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.ds_head.clear()
         self.ds_k.clear()
         self.ds_n.clear()
-        var id0 = UInt32(len(self.l_type))
         for _ in range(arity):
             self._ds_push()
         var nodes = len(self.n_kind)
@@ -6420,13 +6418,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             self.b_ctor.resize(branches, 0)
             self.b_ls.resize(branches, 0)
             self.b_nargs.resize(branches, 0)
-            self.b_id0.resize(branches, 0)
             self.b_node.resize(branches, 0)
             self.n_derive_fails += 1
             return H_NEVER
         self.n_derives += 1
         self.r_arity.append(UInt32(arity))
-        self.r_id0.append(id0)
         self.r_root.append(root)
         return H_RULE | UInt32(len(self.r_arity) - 1)
 
@@ -6474,19 +6470,18 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var app = self.apply(f, args, 0, arity)
         self.give(args^)
         var r = self.whnf(app)
-        var leaf_k = N_LEAF if self.template_size(r) <= TEMPLATE_NODES else N_MISS
         if depth >= MAX_SPLITS:
-            return self._node(leaf_k, r, 0, 0)
+            return self._leaf(r)
         var bl = self.blocker(r)
         if bl[0] < 0:
-            return self._node(leaf_k, r, 0, 0)
+            return self._leaf(r)
         var slot = bl[0]
         var rd = self.tc[].decl(bl[1])
         var rll = bl[2]
         var ind = self._tc_major_induct(rd)
         var idecl = self._tc_get_const(ind)
         if idecl.kind != D_INDUCT:
-            return self._node(leaf_k, r, 0, 0)
+            return self._leaf(r)
         var nl = Int(idecl.lparams_len)
         var nls = self.tc[].num_levels(rll)
         var cls = rll
@@ -6497,19 +6492,18 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 tail.append(items[j])
             cls = self.s[].level_list(tail)
         elif nls != nl:
-            return self._node(leaf_k, r, 0, 0)
+            return self._leaf(r)
         var nctors = Int(idecl.list_len)
         if nctors > MAX_CTORS:
-            return self._node(leaf_k, r, 0, 0)
+            return self._leaf(r)
         var bc = List[UInt32]()
         var bn = List[UInt32]()
-        var bi = List[UInt32]()
         var bnode = List[UInt32]()
         for q in range(nctors):
             var c = self.tc[].env[].ids[Int(idecl.list_off) + q]
             var cd = self._tc_get_const(c)
             if cd.kind != D_CTOR:
-                return self._node(leaf_k, r, 0, 0)
+                return self._leaf(r)
             var n = Int(cd.n2) + Int(cd.n3)
             var k = len(self.ds_id)
             for _ in range(n):
@@ -6519,18 +6513,15 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             self.ds_n[slot] = UInt32(n)
             var node = self.explore(f, arity, depth + 1, base)
             self.ds_head[slot] = NONE
-            var bid0 = self.ds_id[k] if k < len(self.ds_id) else UInt32(0)
             self._ds_truncate(k)
             bc.append(c)
             bn.append(UInt32(n))
-            bi.append(bid0)
             bnode.append(node)
         var start = len(self.b_ctor)
         for q in range(nctors):
             self.b_ctor.append(bc[q])
             self.b_ls.append(cls)
             self.b_nargs.append(bn[q])
-            self.b_id0.append(bi[q])
             self.b_node.append(bnode[q])
         return self._node(N_SPLIT, UInt32(slot), UInt32(start), UInt32(nctors))
 
@@ -6569,6 +6560,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self._tsize(v, n)
         return n
 
+    def _leaf(mut self, r: UInt32) raises Fault -> UInt32:
+        if self.template_size(r) > TEMPLATE_NODES:
+            return self._node(N_MISS, r, 0, 0)
+        return self._node(N_LEAF, self.compile_leaf(r), 0, 0)
+
     def _tsize(mut self, v: UInt32, mut n: Int) raises Fault:
         if not self._vopen(v) or n > TEMPLATE_NODES:
             return
@@ -6585,59 +6581,231 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         elif k == V_LAM:
             n += Int(self._e_size(self._z_env(self._va(v)))) + Int(self._e_size(self._c_env(self._vb(v))))
 
-    @no_inline
-    def fire(mut self, rule: UInt32, v: UInt32) raises Fault -> UInt32:
-        var ri = Int(rule)
-        var arity = Int(self.r_arity[ri])
-        if self.nargs(v) < arity:
-            return NONE
-        var base = len(self.sb_ids)
-        var saved_base = self.sb_base
-        var saved_fid = self.sb_fid
-        self.sb_next += 1
-        self.sb_fid = self.sb_next
-        self.sb_base = base
-        var r = NONE
-        try:
-            r = self._fire(ri, arity, v, base)
-        except e:
-            self.sb_ids.resize(base, 0)
-            self.sb_vals.resize(base, 0)
-            self.sb_base = saved_base
-            self.sb_fid = saved_fid
-            raise e^
-        self.sb_ids.resize(base, 0)
-        self.sb_vals.resize(base, 0)
-        self.sb_base = saved_base
-        self.sb_fid = saved_fid
-        if r == NONE:
-            self.n_fire_misses += 1
+    # A leaf t is compiled into straight-line code that builds t with the
+    # rule's variables replaced, each open part of t once. Registers first
+    # hold the values of the variables, in the order in which fire finds them
+    # (the order of ds_id), then the results of the operations. A leaf's code
+    # is: the number of variables, of operations, the operand that is the
+    # result, and the operations with their operands.
+
+    @always_inline
+    def _emit(mut self, w: UInt32) raises Fault:
+        if len(self.code) >= MAX_CODE:
+            raise self.fault("rule code limit")
+        self.code.append(w)
+
+    def compile_leaf(mut self, t: UInt32) raises Fault -> UInt32:
+        self.cp_key.clear()
+        self.cp_reg.clear()
+        var at = len(self.code)
+        for _ in range(3):
+            self._emit(0)
+        var r = self._cp_value(t)
+        self.code.unsafe_get(at) = UInt32(len(self.ds_id))
+        self.code.unsafe_get(at + 1) = UInt32(len(self.cp_key))
+        self.code.unsafe_get(at + 2) = r
+        return UInt32(at)
+
+    def _cp_find(self, key: UInt64) -> UInt32:
+        for i in range(len(self.cp_key)):
+            if self.cp_key[i] == key:
+                return self.cp_reg[i]
+        return NONE
+
+    def _cp_done(mut self, key: UInt64) raises Fault -> UInt32:
+        """The register of the operation just emitted, which builds key."""
+        if len(self.cp_key) >= MAX_OPS:
+            raise self.fault("rule code limit")
+        var r = P_REG | UInt32(len(self.ds_id) + len(self.cp_key))
+        self.cp_key.append(key)
+        self.cp_reg.append(r)
         return r
 
-    def _fire(mut self, ri: Int, arity: Int, v: UInt32, base: Int) raises Fault -> UInt32:
-        var na = self.nargs(v)
-        var id0 = self.r_id0[ri]
+    def _cp_value(mut self, t: UInt32) raises Fault -> UInt32:
+        """The operand for t, after the operations that build it."""
+        if not self._vopen(t):
+            return t
+        self.tick()
+        var key = UInt64(t) << 1
+        var hit = self._cp_find(key)
+        if hit != NONE:
+            return hit
+        var k = self.kind(t)
+        if k == V_PI:
+            var dom = self._cp_value(self._va(t))
+            var c = self._cp_clo(self._vb(t))
+            self._emit(P_PI)
+            self._emit(dom)
+            self._emit(c)
+            return self._cp_done(key)
+        if k == V_LAM:
+            var lz = self._va(t)
+            var env = self._cp_env(self._z_env(lz))
+            var c = self._cp_clo(self._vb(t))
+            self._emit(P_LAM)
+            self._emit(env)
+            self._emit(self._z_sub(lz))
+            self._emit(self._z_e(lz))
+            self._emit(c)
+            return self._cp_done(key)
+        if k != V_LOCAL and k != V_CONST and k != V_PROJ:
+            return t
+        var n = self.nargs(t)
+        var head = NONE
+        if k == V_LOCAL:
+            for j in range(len(self.ds_id)):
+                if self.ds_id[j] == self._va(t):
+                    head = P_REG | UInt32(j)
+                    break
+            if head == NONE:
+                head = self.mk(V_LOCAL, self._va(t), 0, 0, 0)
+            if n == 0:
+                return head
+        elif k == V_PROJ:
+            head = self._cp_value(self._vc(t))
+        var args = self.take()
+        for j in range(n):
+            args.append(self._cp_value(self.arg(t, j)))
+        var op = P_LOCAL
+        if k == V_PROJ:
+            op = P_PROJ
+        elif k == V_CONST:
+            op = P_CONST
+            if n <= 2 and self._vb(t) == 0 and (self.name_info(self._va(t)).cls & NC_NAT) != 0:
+                op = P_NAT
+        self._emit(op | (UInt32(n) << 3))
+        if k == V_LOCAL:
+            self._emit(head)
+        else:
+            self._emit(self._va(t))
+            self._emit(self._vb(t))
+            if k == V_PROJ:
+                self._emit(head)
+        for j in range(n):
+            self._emit(args[j])
+        self.give(args^)
+        return self._cp_done(key)
+
+    def _cp_env(mut self, env: UInt32) raises Fault -> UInt32:
+        if env == 0 or not self._e_open(env):
+            return env
+        var key = (UInt64(env) << 1) | 1
+        var hit = self._cp_find(key)
+        if hit != NONE:
+            return hit
+        var tl = self._cp_env(self.envs.unsafe_get(Int(env)).tail())
+        var hd = self._cp_value(self.envs.unsafe_get(Int(env)).head())
+        self._emit(P_PUSH)
+        self._emit(tl)
+        self._emit(hd)
+        return self._cp_done(key)
+
+    def _cp_clo(mut self, c: UInt32) raises Fault -> UInt32:
+        """The operand for closure c. Its key is that of no value: they are
+        below 2^33."""
+        var env = self._cp_env(self._c_env(c))
+        if env == self._c_env(c):
+            return c
+        var key = (UInt64(1) << 40) | UInt64(c)
+        var hit = self._cp_find(key)
+        if hit != NONE:
+            return hit
+        self._emit(P_CLO | ((self.clos.unsafe_get(Int(c)).st & 1) << 3))
+        self._emit(env)
+        self._emit(self._c_sub(c))
+        self._emit(self.clos.unsafe_get(Int(c)).body)
+        return self._cp_done(key)
+
+    @no_inline
+    def fire(mut self, rule: UInt32, v: UInt32) raises Fault -> UInt32:
+        """What the rule makes of v, or NONE. A caught fault leaves the stack
+        to the one who catches it."""
+        var ri = Int(rule)
+        var arity = Int(self.r_arity[ri])
+        var sp = self.sps.unsafe_get(Int(self.spine(v)))
+        var na = Int(sp.n)
+        if na < arity:
+            return NONE
+        var base = self._reserve(arity)
         for j in range(arity):
-            self.sb_ids.append(id0 + UInt32(j))
-            self.sb_vals.append(self.arg(v, j))
+            self.stack.unsafe_set(base + j, self.sp_items.unsafe_get(Int(sp.off) + j))
         var node = Int(self.r_root[ri])
         while True:
-            var nk = self.n_kind[node]
-            if nk == N_MISS:
-                return NONE
+            var nk = self.n_kind.unsafe_get(node)
             if nk == N_LEAF:
-                self.n_fires += 1
-                var x = self.subst(self.n_a[node])
-                if na == arity:
-                    return x
-                return self.apply_args(x, v, arity)
-            var w = self.whnf(self.sb_vals[base + Int(self.n_a[node])])
-            var b = self.guard_match(w, Int(self.n_b[node]), Int(self.n_c[node]))
-            if b == NONE:
-                return NONE
-            node = Int(b)
+                break
+            if nk == N_SPLIT:
+                var w = self.whnf(self.stack.unsafe_get(base + Int(self.n_a.unsafe_get(node))))
+                var b = self.guard_match(w, Int(self.n_b.unsafe_get(node)), Int(self.n_c.unsafe_get(node)))
+                if b != NONE:
+                    node = Int(b)
+                    continue
+            self.n_fire_misses += 1
+            self.top = base
+            return NONE
+        self.n_fires += 1
+        var r = self._run(Int(self.n_a.unsafe_get(node)), base)
+        self.top = base
+        if na == arity:
+            return r
+        return self.apply_args(r, v, arity)
+
+    @always_inline
+    def _operand(self, w: UInt32, base: Int) -> UInt32:
+        return self.stack.unsafe_get(base + Int(w & ~P_REG)) if w >= P_REG else w
+
+    @always_inline
+    def _run(mut self, at: Int, base: Int) raises Fault -> UInt32:
+        """The value of the leaf whose code is at at, with the variables on
+        the stack from base on, up to its top."""
+        var code = self.code.p
+        var ops = Int(code[unsafe_offset=at + 1])
+        self.left -= ops
+        if self.left < 0:
+            self._over_budget()
+        var out = self._reserve(ops)
+        var pc = at + 3
+        for i in range(ops):
+            var w = code[unsafe_offset=pc]
+            var op = w & 7
+            var r: UInt32
+            if op <= P_PROJ:
+                var n = Int(w >> 3)
+                var a = code[unsafe_offset=pc + 1]
+                pc += 3 if op <= P_NAT else (2 if op == P_LOCAL else 4)
+                var args = self._reserve(n)
+                for j in range(n):
+                    self.stack.unsafe_set(args + j, self._operand(code[unsafe_offset=pc + j], base))
+                if op <= P_NAT:
+                    r = NONE
+                    if op == P_NAT:
+                        r = self._nat_call(a, self.stack.ptr().unsafe_offset(args), n)
+                    if r == NONE:
+                        r = self._mk_capp(a, code[unsafe_offset=pc - 1], self.intern_spine_st(args, n))
+                else:
+                    var head = self._operand(code[unsafe_offset=pc - 1], base)
+                    if op == P_PROJ:
+                        head = self.proj(a, code[unsafe_offset=pc - 2], head)
+                    r = self.apply_st(head, args, n)
+                self.top = args
+                pc += n
+            elif op == P_PUSH:
+                r = self.push(self._operand(code[unsafe_offset=pc + 1], base), self._operand(code[unsafe_offset=pc + 2], base))
+                pc += 3
+            elif op == P_CLO:
+                r = self.clo(self._operand(code[unsafe_offset=pc + 1], base), code[unsafe_offset=pc + 2], code[unsafe_offset=pc + 3], (w >> 3) != 0)
+                pc += 4
+            elif op == P_PI:
+                r = self.mk_pi(self._operand(code[unsafe_offset=pc + 1], base), self._operand(code[unsafe_offset=pc + 2], base))
+                pc += 3
+            else:
+                r = self._lam(self._operand(code[unsafe_offset=pc + 1], base), code[unsafe_offset=pc + 2], code[unsafe_offset=pc + 3], self._operand(code[unsafe_offset=pc + 4], base))
+                pc += 5
+            self.stack.unsafe_set(out + i, r)
+        return self._operand(code[unsafe_offset=at + 2], base)
 
     def guard_match(mut self, w0: UInt32, start: Int, n: Int) raises Fault -> UInt32:
+        """The branch for w0, whose fields are put on the stack, or NONE."""
         var w = w0
         if self.kind(w) == V_STR and not self.str_bytes:
             w = self.whnf(self.str_to_ctor(w))
@@ -6649,8 +6817,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                     if not zero:
                         if self.b_nargs[q] != 1:
                             return NONE
-                        self.sb_ids.append(self.b_id0[q])
-                        self.sb_vals.append(self.nat_pred(w))
+                        var p = self.nat_pred(w)
+                        self.stack.unsafe_set(self._reserve(1), p)
                     elif self.b_nargs[q] != 0:
                         return NONE
                     return self.b_node[q]
@@ -6659,101 +6827,15 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return NONE
         var c = self._va(w)
         for q in range(start, start + n):
-            if self.b_ctor[q] == c:
-                if self.b_ls[q] != self._vb(w) or UInt32(self.nargs(w)) != self.b_nargs[q]:
+            if self.b_ctor.unsafe_get(q) == c:
+                var sp = self.sps.unsafe_get(Int(self.spine(w)))
+                if self.b_ls.unsafe_get(q) != self._vb(w) or sp.n != self.b_nargs.unsafe_get(q):
                     return NONE
-                var id0 = self.b_id0[q]
-                for j in range(self.nargs(w)):
-                    self.sb_ids.append(id0 + UInt32(j))
-                    self.sb_vals.append(self.arg(w, j))
-                return self.b_node[q]
+                var to = self._reserve(Int(sp.n))
+                for j in range(Int(sp.n)):
+                    self.stack.unsafe_set(to + j, self.sp_items.unsafe_get(Int(sp.off) + j))
+                return self.b_node.unsafe_get(q)
         return NONE
-
-    def _sb_lookup(self, id: UInt32) -> UInt32:
-        for j in range(self.sb_base, len(self.sb_ids)):
-            if self.sb_ids[j] == id:
-                return self.sb_vals[j]
-        return NONE
-
-    def subst(mut self, t: UInt32) raises Fault -> UInt32:
-        """t with the bound locals of the current fire replaced."""
-        if not self._vopen(t):
-            return t
-        var memo = Slot(UInt64(t), self.sb_fid << 1, 0)
-        var at = Int(t) & (SB_SLOTS - 1)
-        ref sl = self.sbtab.unsafe_get(at)
-        var hit = sl.val if sl.k1 == memo.k1 and sl.k2 == memo.k2 else NONE
-        comptime if Self.V:
-            hit = self._fv_use(F_SUBST, hit, t)
-        if hit != NONE:
-            return hit
-        self.tick()
-        var k = self.kind(t)
-        var r = t
-        if k == V_PI:
-            r = self.mk_pi(self.subst(self._va(t)), self.subst_clo(self._vb(t)))
-        elif k == V_LAM:
-            r = self.mk_lam(self.subst_lazy(self._va(t)), self.subst_clo(self._vb(t)))
-        elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
-            var sp = self.sps.unsafe_get(Int(self.spine(t)))
-            var n = Int(sp.n)
-            var base = self._reserve(n)
-            for j in range(n):
-                self.stack.unsafe_set(base + j, self.subst(self.sp_items.unsafe_get(Int(sp.off) + j)))
-            if k == V_CONST:
-                r = NONE
-                if 0 < n <= 2 and self._vb(t) == 0:
-                    r = self._nat_call(self._va(t), self.stack.ptr().unsafe_offset(base), n)
-                if r == NONE:
-                    r = self.mk_capp(self._va(t), self._vb(t), self.intern_spine_st(base, n))
-            else:
-                var head: UInt32
-                if k == V_LOCAL:
-                    head = self._sb_lookup(self._va(t))
-                    if head == NONE:
-                        head = self.mk(V_LOCAL, self._va(t), 0, 0, 0)
-                else:
-                    head = self.proj(self._va(t), self._vb(t), self.subst(self._vc(t)))
-                r = self.apply_st(head, base, n)
-            self.top = base
-        memo.val = r
-        self.sbtab.unsafe_set(at, memo)
-        return r
-
-    def subst_env(mut self, env: UInt32) raises Fault -> UInt32:
-        if env == 0 or not self._e_open(env):
-            return env
-        var memo = Slot(UInt64(env), (self.sb_fid << 1) | 1, 0)
-        var at = Int(env) & (SB_SLOTS - 1)
-        ref sl = self.sbtab.unsafe_get(at)
-        var hit = sl.val if sl.k1 == memo.k1 and sl.k2 == memo.k2 else NONE
-        comptime if Self.V:
-            hit = self._fv_use(F_SUBST_ENV, hit, env)
-        if hit != NONE:
-            return hit
-        var tl = self.envs.unsafe_get(Int(env)).tail()
-        var hd = self.envs.unsafe_get(Int(env)).head()
-        var tl2 = self.subst_env(tl)
-        var hd2 = self.subst(hd)
-        var r = env if (tl2 == tl and hd2 == hd) else self.push(tl2, hd2)
-        memo.val = r
-        self.sbtab.unsafe_set(at, memo)
-        return r
-
-    def subst_clo(mut self, c: UInt32) raises Fault -> UInt32:
-        var ci = Int(c)
-        var env = self.clos.unsafe_get(ci).env
-        var env2 = self.subst_env(env)
-        if env2 == env:
-            return c
-        return self.clo(env2, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body, ((self.clos.unsafe_get(ci).st & 1) != 0))
-
-    def subst_lazy(mut self, lz: UInt32) raises Fault -> UInt32:
-        var env = self._z_env(lz)
-        var env2 = self.subst_env(env)
-        if env2 == env:
-            return lz
-        return self.lazy(env2, self._z_sub(lz), self._z_e(lz))
 
     # ------------------------------------------------------------------
     # declarations
