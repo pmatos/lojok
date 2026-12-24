@@ -8,10 +8,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 jobs=${JOBS:-2}
-caches="tests/blocks tests/compare tests/inductive tests/keys tests/levels tests/numbers tests/opaque"
+caches="tests/blocks tests/compare tests/deep tests/inductive tests/keys tests/levels tests/numbers tests/opaque"
 # shellcheck disable=SC2086
 python3 scripts/run_tests.py --jobs "$jobs" $caches \
   tests/copies tests/limits tests/loader tests/order tests/parallel tests/prelude tests/reader tests/v436 tests/v438
+# the trimming that otherwise starts only in long declarations
+LOJOK_X_WIDE=0 python3 scripts/run_tests.py --jobs "$jobs" tests/deep
 # shellcheck disable=SC2086
 python3 scripts/compare_orders.py --jobs "$jobs" $caches tests/copies tests/order tests/parallel tests/prelude
 # shellcheck disable=SC2086

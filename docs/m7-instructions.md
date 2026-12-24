@@ -63,6 +63,57 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Proofs under many binders on 2026-12-24
+
+LNSym's `AESHWEncryptProgram.aes_hw_encrypt_program_run_60` used up the fast
+engine's 2^26 steps and went to the reference engine: 34 G instructions with
+what it depends on. It checks 60 steps of a program one after the other, under
+up to 210 binders. It had two problems.
+
+- `zeta` puts a redex's argument for its variable `x` into the type of the
+  redex's body. It walked through everything in the type that contains any
+  local, a million values each time, to find `x` in a few of them. Values and
+  environments that were made before `x` can't contain it, so they are left
+  out now. Once a walk for one local took more than 4,096 steps, values also
+  remember that they lack it (`VRec.lacks`, for up to 16 locals a session).
+- The mask of a term's loose variables is exact below 63 only, so a term that
+  reads a variable further out was never trimmed to what it reads. Each new
+  binder around it then made it another term, which was inferred and evaluated
+  again, eight times as often at each stage of this proof. `_far_reads` finds the
+  exact variables of such a term, and `trim` and `same_values` use them.
+
+Environments are trimmed 31 slots at a time, and each block is remembered.
+Terms that differ by a binder share the blocks further out. With one lookup
+for the whole environment instead, lean4lean needed 8% more instructions than
+before the change; its proofs trim 460,000 environments of about 180 slots.
+
+Trimming to far variables costs more than it saves in ordinary declarations.
+So it starts only after 65,536 steps in a declaration (`WIDE_STEPS`;
+`LOJOK_X_WIDE` changes it). Doing it always costs 3% on Lean's library. The
+verify modes always do it.
+
+Instructions in G, callgrind, one thread, build with the profile retrained on
+m2:
+
+| file | main (007723b) | this change | diesis 1.6.0 |
+|---|---|---|---|
+| m2 (mathlib slice) | 5.299 | 5.310 | |
+| Lean's library | 15.10 | 15.02 | 19.36 |
+| lean4lean | 22.21 | 22.34 | 25.60 |
+| LNSym | 56.35 | 17.94 | 24.82 |
+| 120 Compfiles problems | 16.58 | 16.74 | 19.79 |
+
+Without a profile m2 goes from 6.141 to 6.076 G. So the 0.2% there most likely
+come from what the compiler inlines. Two other ways to write the changed
+part of `same_values` gave 5.314 and 5.352 G.
+
+`tests/deep` has 178 exports for both changes, made by `Gen.lean` there.
+Of 22 faults put into the new code one at a time, 19 give a wrong accept there
+with `LOJOK_X_WIDE=0`. The other three change no result: two only trim less,
+and `zeta_env` may lose `z_met` when it finds nothing.
+The verify modes look for the local again in values said to lack it, and
+compute the far variables again without masks.
+
 ### Opaque constants on 2026-12-24
 
 Two applications of one definition are equal when the arguments that its body
@@ -112,9 +163,9 @@ Keccak-256 H2-0 rose from 584 M to 861 M.
 | Checked in the order of names | 104.69 G |
 | and small terms without an environment | 104.15 G |
 
-Each row has its own profile, trained on m2. These counts are without the
-compiled rules below. With them it is 102.73 G, and 105.4 G without this
-section's changes.
+Each row has its own profile, trained on m2. These counts are from
+before the compiled rules (below) and the change for proofs under many
+binders (above). With those it is 102.93 G, and 105.88 G without this section's changes.
 
 **Order.** Declarations of one namespace share more work than neighbours in
 the file, which stand where something first needed them. So at `-j 1` a file
