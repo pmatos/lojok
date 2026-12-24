@@ -95,18 +95,19 @@ verify modes always do it.
 Instructions in G, callgrind, one thread, build with the profile retrained on
 m2:
 
-| file | main (da7f981) | this change | diesis 1.6.0 |
+| file | main (007723b) | this change | diesis 1.6.0 |
 |---|---|---|---|
-| m2 (mathlib slice) | 5.337 | 5.334 | |
-| Lean's library | 15.41 | 15.27 | 19.36 |
-| lean4lean | 22.85 | 22.73 | 25.60 |
-| LNSym | 59.77 | 20.15 | 24.82 |
-| 120 Compfiles problems | 18.71 | 18.81 | 19.79 |
+| m2 (mathlib slice) | 5.299 | 5.310 | |
+| Lean's library | 15.10 | 15.02 | 19.36 |
+| lean4lean | 22.21 | 22.34 | 25.60 |
+| LNSym | 56.35 | 17.94 | 24.82 |
+| 120 Compfiles problems | 16.58 | 16.74 | 19.79 |
 
-Without a profile Compfiles goes from 22.06 to 21.98 G, so the 0.5% there
-most likely comes from the layout of the code.
+Without a profile m2 goes from 6.141 to 6.076 G. So the 0.2% there most likely
+come from what the compiler inlines. Two other ways to write the changed
+part of `same_values` gave 5.314 and 5.352 G.
 
-`tests/deep` has 174 exports for both changes, made by `Gen.lean` there.
+`tests/deep` has 178 exports for both changes, made by `Gen.lean` there.
 Of 22 faults put into the new code one at a time, 19 give a wrong accept there
 with `LOJOK_X_WIDE=0`. The other three change no result: two only trim less,
 and `zeta_env` may lose `z_met` when it finds nothing.
