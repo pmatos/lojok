@@ -15,7 +15,8 @@ import sys
 
 NAMES = """
 _abstract _arg_other _eq _eval_app _eval_binder _hash_lazy _infer_app
-_infer_const _inst _inst_ll_miss _lam_walk _mentions _mk_on _proj_end
+_infer_const _inst _inst_ll_miss _lam_walk _mentions _mk_on _napp _nother
+_proj_end
 _remap_build _trim_build _type_of_miss _unfold_new _whnf_core_miss _whnf_miss
 apply_at instantiate_at
 """.split()

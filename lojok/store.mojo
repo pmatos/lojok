@@ -204,6 +204,36 @@ def node_number(id: Int) -> Int:
     return (id - FIRST_NODE) // NODE_STEP
 
 
+comptime KEYS_AT = 0x8000_0000
+"""In the place of the only checker of a process (FastChecker.claim), which is
+made once the file is read."""
+comptime KEYS_BYTES = 0x3800_0000
+
+
+struct NodeKeys(TrivialRegisterPassable):
+    """For each of the first nodes, by id, its key while the loader runs (see
+    order.ItemKeys). As NODE_STEP is the size of a key, an id is an offset."""
+
+    @always_inline
+    def __init__(out self):
+        comptime assert NODE_STEP == 4
+
+    @always_inline
+    def unsafe_offset(self, id: Int) -> Pointer[UInt32, MutUntrackedOrigin]:
+        return Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_from_address=KEYS_AT - FIRST_NODE
+        ).unsafe_offset(id).unsafe_bitcast[UInt32]()
+
+    @always_inline
+    def __getitem__(self, *, unsafe_offset: Int) -> ref[MutUntrackedOrigin] UInt32:
+        return self.unsafe_offset(unsafe_offset)[]
+
+
+@always_inline
+def key_ptr() -> NodeKeys:
+    return {}
+
+
 @always_inline
 def _word8(p: Pointer[UInt8, ImmUntrackedOrigin], i: Int) -> UInt64:
     """The 8 bytes of p from i on."""
