@@ -139,6 +139,18 @@ def node_ptr() -> Pointer[Node, MutUntrackedOrigin]:
     return Pointer[Node, MutUntrackedOrigin](unsafe_from_address=NODES_AT)
 
 
+comptime KEYS_AT = 0x2000_0000
+comptime KEYS_BYTES = 0x3800_0000
+"""They end before the place that valgrind takes for itself."""
+
+
+@always_inline
+def key_ptr() -> Pointer[UInt32, MutUntrackedOrigin]:
+    """For each of the first nodes its key while the loader runs (see
+    order.ItemKeys), at a constant address like the nodes."""
+    return Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=KEYS_AT)
+
+
 @always_inline
 def _word8(p: Pointer[UInt8, ImmUntrackedOrigin], i: Int) -> UInt64:
     """The 8 bytes of p from i on."""
@@ -452,6 +464,7 @@ struct Store(Movable):
             release_pages(NODES_AT, expr_capacity * 16)
         else:
             reserve_at(NODES_AT, expr_capacity * 16)
+            reserve_at(KEYS_AT, KEYS_BYTES)
         self.hashes = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4, huge=False))
         self.masks = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 8))
         self.track_masks = True
@@ -787,6 +800,7 @@ struct Store(Movable):
     def __deinit__(deinit self):
         if self.owns_nodes and self.cap > 0:
             release(NODES_AT, self.cap * 16)
+            release(KEYS_AT, KEYS_BYTES)
             self._release_beside()
 
     def leave_nodes(mut self):

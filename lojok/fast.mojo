@@ -34,6 +34,7 @@ from lojok.nat import (
     lit_limbs, mk_nat_lit, nat_size_bytes, nat_small, nat_add, nat_sub, nat_mul, nat_pow, nat_gcd,
     nat_mod, nat_div, nat_cmp, nat_land, nat_lor, nat_xor, nat_shl, nat_shr,
 )
+from lojok.copies import ranks
 from lojok.store import (
     Node, Reps, MASK_WIDE, node_ptr,
     L_PARAM, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, APP_ARG, APP_USES, LIST_HASH, fold, mix,
@@ -2917,6 +2918,122 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             i -= 1
         return r
 
+    # ------------------------------------------------------------------
+    # terms of up to four variables, without an environment
+
+    @always_inline
+    def _sub_reads(self, reads: SIMD[DType.uint32, 4], mq: UInt64, mc: UInt64) -> SIMD[DType.uint32, 4]:
+        """Of the values of the variables mq, those of the ones in mc."""
+        return self._pack(reads, 0, ranks(mc, mq))
+
+    @always_inline
+    def _nev(mut self, sub0: UInt32, b: UInt32, info: UInt32, mq: UInt64, reads: SIMD[DType.uint32, 4]) raises Fault -> UInt32:
+        """The value of b, no variable, inside a term whose variables mq have
+        the values reads."""
+        var sub = sub0 if (sub0 == 0 or (info & 0x10) != 0) else UInt32(0)
+        if (info >> 11) == 0:
+            return self._closed(sub, b)
+        var mc = self.masks[unsafe_offset=Int(b)]
+        var cr = self._sub_reads(reads, mq, mc)
+        var q = self.reps[unsafe_offset=Int(b)]
+        var pi = self.evp.index(q, sub, cr, True) if not Self.V else self.evp.index(q, 0, cr, False)
+        ref ps = self.evp.slots.unsafe_get(pi)
+        if ps.q == q and ps.sub == sub and all(ps.reads.eq(cr)):
+            var hit = ps.val
+            comptime if Self.V:
+                self._fv_reads(sub, b, mq, mc, cr, hit)
+            return hit
+        var r: UInt32
+        if (info & 0xF) == E_APP:
+            r = self._napp(sub, q, cr, pi)
+        else:
+            r = self._nother(sub, q, cr, pi)
+        comptime if Self.V:
+            self._fv_reads(sub, b, mq, mc, cr, r)
+        return r
+
+    @no_inline
+    def _closed(mut self, sub: UInt32, b: UInt32) raises Fault -> UInt32:
+        return self.eval(0, sub, b)
+
+    @no_inline
+    def _env_from(mut self, m0: UInt64, reads: SIMD[DType.uint32, 4]) raises Fault -> UInt32:
+        """The trimmed environment with the values reads for the variables m."""
+        var i = 64 - Int(count_leading_zeros(m0))
+        var c = Int(pop_count(m0))
+        var r = UInt32(0)
+        while i > 0:
+            i -= 1
+            if ((m0 >> UInt64(i)) & 1) != 0:
+                c -= 1
+                r = self.push(r, reads[c])
+            else:
+                r = self.push(r, self.dummy)
+        return r
+
+    @no_inline
+    def _nother(mut self, sub: UInt32, q: UInt32, reads: SIMD[DType.uint32, 4], pi: Int) raises Fault -> UInt32:
+        """_nev for what is no application and not in evp."""
+        self.tick()
+        var nd = node_ptr()[unsafe_offset=Int(q)]
+        var k = nd.info & 0xF
+        var mq = self.masks[unsafe_offset=Int(q)]
+        var r: UInt32
+        if k == E_LAM:
+            var te = self._env_from(mq, reads)
+            r = self._lam(te, sub, nd.a, self.clo(te, sub, nd.b, False))
+        elif k == E_PI:
+            var dom = self._nany(sub, nd.a, mq, reads)
+            r = self.mk_pi(dom, self.clo(self._env_from(mq, reads), sub, nd.b, False))
+        elif k == E_PROJ:
+            r = self.proj(nd.b, nd.c, self._nany(sub, nd.a, mq, reads))
+        else:
+            r = self.eval(self._env_from(mq, reads), sub, q)
+        self.evp.slots.unsafe_set(pi, VSlot(reads, q, sub, r, 0))
+        return r
+
+    @always_inline
+    def _nany(mut self, sub: UInt32, b: UInt32, mq: UInt64, reads: SIMD[DType.uint32, 4]) raises Fault -> UInt32:
+        ref bn = node_ptr()[unsafe_offset=Int(b)]
+        if (bn.info & 0xF) == E_BVAR:
+            return reads[Int(pop_count(mq & ((UInt64(1) << UInt64(bn.a)) - 1)))]
+        return self._nev(sub, b, bn.info, mq, reads)
+
+    @no_inline
+    def _napp(mut self, sub: UInt32, q: UInt32, reads: SIMD[DType.uint32, 4], pi: Int) raises Fault -> UInt32:
+        """The value of the application q, which is not in evp, for slot pi
+        there."""
+        self.tick()
+        var n = Int(self.ec(q) // APP_ARG)
+        var base = self._reserve(n + 4)
+        var rd = self.stack.ptr().unsafe_offset(base)
+        rd.unsafe_store(reads)
+        var lo = rd.unsafe_offset(4)
+        var mq = self.masks[unsafe_offset=Int(q)]
+        var f = q
+        var to = lo.unsafe_offset(n)
+        while to != lo:
+            to = to.unsafe_offset(-1)
+            ref nd = node_ptr()[unsafe_offset=Int(f)]
+            var b = nd.b
+            f = nd.a
+            ref bn = node_ptr()[unsafe_offset=Int(b)]
+            var info = bn.info
+            if (info & 0xF) != E_BVAR:
+                to[unsafe_offset=0] = self._nev(sub, b, info, mq, reads)
+                continue
+            to[unsafe_offset=0] = rd[unsafe_offset=Int(pop_count(mq & ((UInt64(1) << (UInt64(bn.a) & 63)) - 1)))]
+        var r: UInt32
+        ref hn = node_ptr()[unsafe_offset=Int(f)]
+        if (hn.info & 0xF) == E_CONST:
+            var sp = self._intern_args(lo, n)
+            r = self._mk_capp(hn.a, self.inst_ll(sub, hn.b) if (sub != 0 and self.elp(f)) else hn.b, sp)
+        else:
+            r = self.apply_st(self._nany(sub, f, mq, reads), base + 4, n)
+        self.top = base
+        self.evp.slots.unsafe_set(pi, VSlot(reads, q, sub, r, 0))
+        return r
+
     @no_inline
     def _eval_app(mut self, sub: UInt32, k1: UInt64, at: Int) raises Fault -> UInt32:
         """_eval_miss for an application."""
@@ -2944,6 +3061,14 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                         if self.fv_on:
                             self._fv_copy(sub, k1, hit)
                     return hit
+                # a recomputation of the verify build takes the way below
+                if look:
+                    var r = self._napp(sub, q, reads, pi)
+                    self.evtab.put_at(at, k1, self._sub_key(sub), r)
+                    comptime if Self.V:
+                        if self.fv_on:
+                            self._fv_copy(sub, k1, r)
+                    return r
             else:
                 reads = SIMD[DType.uint32, 4](en, e, 0, 0)
                 pi = self.evp.index(q, sub if not Self.V else 0, reads, False)
@@ -5865,6 +5990,16 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         """Check a value that evp gave for another copy of the term."""
         var e = UInt32(k1 >> 32)
         self._fv_eval(sub, e, self.ek(e), UInt32(k1 & 0xFFFF_FFFF), k1, hit)
+
+    @no_inline
+    def _fv_reads(mut self, sub: UInt32, e: UInt32, mq: UInt64, m: UInt64, reads: SIMD[DType.uint32, 4], r: UInt32) raises Fault:
+        """Check a value that _nev found or made for e, whose variables m have
+        the values reads, inside a term with the variables mq: with an
+        environment, _eval_app has to give the same."""
+        if (m & ~mq) != 0 or m == 0 or pop_count(m) > 4:
+            self._fv_mismatch("reads", e, r)
+        if self.fv_on:
+            self._fv_copy(sub, (UInt64(e) << 32) | UInt64(self._env_from(m, reads)), r)
 
     @no_inline
     def _fv_copy_type(mut self, sub: UInt32, e: UInt32, k: UInt32, en: UInt32, k1: UInt64, hit: UInt32) raises Fault:

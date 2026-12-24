@@ -104,6 +104,63 @@ when a rule fires. It turned more operations into numbers at once, but terms
 that differ only in how far they are computed were no longer shared, and
 Keccak-256 H2-0 rose from 584 M to 861 M.
 
+### The order of names on 2026-12-24
+
+| Mathlib, DynamoRIO's count | Instructions |
+|---|---:|
+| Before | 107.11 G |
+| Checked in the order of names | 104.69 G |
+| and small terms without an environment | 104.15 G |
+
+Each row has its own profile, trained on m2.
+
+**Order.** Declarations of one namespace share more work than neighbours in
+the file, which stand where something first needed them. So at `-j 1` a file
+with 65,536 items or more is checked along the tree of names, as
+[Diesis](https://github.com/michaelreaton/Diesis) (Apache-2.0) does; only the
+idea is from there. Every item still comes after all it uses. The code is in
+`lojok/order.mojo`:
+
+- Each item gets a key: a sweep over the names, then the namespace around that
+  of the declaration. Its sweep is the last one of all it uses, or the next one
+  if its namespace comes before that of something it uses there. So its key is
+  never less than theirs, and a stable sort by the keys is an order in which
+  everything comes after what it uses.
+- The loader keeps for each node the greatest key of the constants in it, which
+  takes three instructions for each application or binder and 4 bytes until the
+  file is read. An item's key comes from its type and value alone.
+- The first 4,096 items stay in file order, and so does everything up to the
+  last declaration that literals and the quotient need, as terms use those
+  without naming them.
+- A constant that is not declared yet where it is met has to be one of the
+  block that comes next. Any other such file is checked in file order.
+
+The keys only choose an order. That nothing uses an unchecked declaration
+rests on `TypeChecker.find_const`, which every engine asks before it uses a
+declaration for the first time: it finds none that is not checked yet. Each
+fact in a cache then follows from declarations that were checked before it was
+made. If anything does not pass, the program starts again in file order
+(`LOJOK_ORDER=file`), so verdicts and messages stay those of file order, and a
+file that is rejected or declined can take up to twice as long.
+
+Without a profile, on mathlib, the order saves 3.0% of all instructions when
+it is worked out beforehand, and 2.35% with the cost of working it out. Ready
+items along the tree of names, taken with the full dependencies, would save
+3.2%. Grouping by top-level namespace, by the declaration's own namespace or by
+place in the tree was no better. Depth first by dependencies saves nothing
+(see "Reordering in lojok" below). Small files gain nothing: m2 takes 0.4%
+more.
+
+**Small terms without an environment.** Inside a term of up to four variables
+the values of all terms within it are found from those four, in a vector
+register: a term's variables are among its parent's, so `pext` and one byte
+shuffle give the child's values. Such terms need no environment and no entry
+in the table of environments. The verify build does the same and compares each
+value with the one from an environment.
+
+`scripts/compare_orders.py` compares verdict and message in both orders. It
+finds no difference in tests/, and no accepted file there is checked twice.
+
 ### Longer sessions on 2026-12-23
 
 A count of every table's lookups, misses and probes on mathlib at `-j 1`
@@ -1107,8 +1164,8 @@ nano-lean was measured here with its features turned off one at a time:
 
 ### Reordering in lojok (removed on 2026-12-23)
 
-Since the fifth round lojok always checks in file order. This section
-describes what it did before.
+This section describes what lojok did before the fifth round. Since
+2026-12-24 it uses another order (see "The order of names" above).
 
 At `-j 1` lojok checked the items (declarations, blocks, the quotient)
 in a dependency order (`LOJOK_REORDER=0` restored file order) and then absorbed their outcomes in file order, so

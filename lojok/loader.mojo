@@ -37,8 +37,9 @@ comptime Bytes32 = SIMD[DType.uint8, 32]
 comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.level import SPtr
+from lojok.order import ItemKeys, KEYS_END
 from lojok.store import (
-    mix, node_ptr,
+    mix, key_ptr, node_ptr,
     BIG_NUM,
     Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
     put_loaded, put_app, put_binder, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO, _LBR_SHIFT,
@@ -683,9 +684,9 @@ def _at[T: TrivialRegisterPassable](p: Pointer[T, MutUntrackedOrigin], bytes: In
     return _place(p, bytes)[]
 
 
-struct TermTables(TrivialRegisterPassable):
+struct TermTables[KEYS: Bool](TrivialRegisterPassable):
     """Where _term_lines puts its nodes. The places in it are byte offsets: at
-    is 8 times a node's number, and a and b are 4 times theirs."""
+    is 4 times a node's number, as a and b are theirs."""
 
     var nodes: Pointer[UInt32, MutUntrackedOrigin]
     var masks: Pointer[UInt64, MutUntrackedOrigin]
@@ -704,19 +705,29 @@ struct TermTables(TrivialRegisterPassable):
         """Make the application of ab[0] to ab[1]."""
         var a = Int(UInt32(ab[0]))
         var b = Int(UInt32(ab[1]))
-        var place = _place(self.nodes, 2 * at)
+        var place = _place(self.nodes, 4 * at)
         put_app(place, self.nodes.unsafe_offset(a), self.nodes.unsafe_offset(b), bitcast[DType.uint32, 4](ab) >> 2)
+        self.put_key(at, a, b)
         var ma = _at(self.masks, 2 * a)
         var mb = _at(self.masks, 2 * b)
         var m = ma | mb
-        _place(self.masks, at)[] = m
+        _place(self.masks, 2 * at)[] = m
         # at most 30 variables: this is the usual case
         if m - 1 < (1 << 30) - 1:
-            _place(self.reps, at)[] = self.copies.first(
-                UInt64(at) << 29, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m)
+            _place(self.reps, 2 * at)[] = self.copies.first(
+                UInt64(at) << 30, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m)
             )
         else:
             self.fill(at)
+
+    @always_inline
+    def put_key(self, at: Int, a: Int, b: Int):
+        """ItemKeys.pair, if the keys are wanted. Reading three more keys than
+        needed saves instructions."""
+        comptime if Self.KEYS:
+            var x = _place(key_ptr(), a).unsafe_load[width=4]()
+            var y = _place(key_ptr(), b).unsafe_load[width=4]()
+            _place(key_ptr(), at)[] = max(x, y)[0]
 
     @no_inline
     def last_app(self, at: Int, ab: SIMD[DType.int32, 4]):
@@ -724,36 +735,37 @@ struct TermTables(TrivialRegisterPassable):
 
     @no_inline
     def fill(self, at: Int):
-        self.copies.fill(self.reps, self.masks, self.nodes.unsafe_bitcast[UInt64](), at >> 3)
+        self.copies.fill(self.reps, self.masks, self.nodes.unsafe_bitcast[UInt64](), at >> 2)
 
     @always_inline
     def put_binder(self, at: Int, is_pi: Bool, type: SIMD[DType.int32, 4], body: SIMD[DType.int32, 4]):
         """Make the lambda or Pi with the type type[0] and the body body[0]."""
         var a = Int(UInt32(type[0]))
         var b = Int(UInt32(body[0]))
-        var place = _place(self.nodes, 2 * at)
+        var place = _place(self.nodes, 4 * at)
         put_binder(place, _at(self.nodes, 4 * a), _at(self.nodes, 4 * b), E_LAM + UInt32(Int(is_pi)), UInt32(a) >> 2, UInt32(b) >> 2)
+        self.put_key(at, a, b)
         var ma = _at(self.masks, 2 * a)
         var mb = _at(self.masks, 2 * b)
         # Bit 63 stands for all variables from 63 on: it stays, and as one of
         # them may now be 62, it goes there as well.
         var m = ma | UInt64(Int64(mb) >> 1)
-        _place(self.masks, at)[] = m
+        _place(self.masks, 2 * at)[] = m
         if m - 1 < (1 << 30) - 1:
-            _place(self.reps, at)[] = self.copies.first_binder(
-                UInt64(at) << 29, is_pi, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m << 1 | 1)
+            _place(self.reps, 2 * at)[] = self.copies.first_binder(
+                UInt64(at) << 30, is_pi, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m << 1 | 1)
             )
         else:
             # a mask with bit 63 is not exact, so the node may be closed
             if (place[] >> _LBR_SHIFT) == 0:
-                _place(self.masks, at)[] = 0
+                _place(self.masks, 2 * at)[] = 0
             self.fill(at)
 
 
     @always_inline
     def put_raw(self, at: Int, kind: UInt32, ab: SIMD[DType.int32, 4]):
         """Store.set_node for the kind and the operands ab[0] and ab[1]."""
-        var place = _place(self.nodes, 2 * at)
+        var place = _place(self.nodes, 4 * at)
         place.unsafe_store(SIMD[DType.uint32, 4](kind, UInt32(ab[0]) >> 2, UInt32(ab[1]) >> 2, 0))
 
 
@@ -887,6 +899,7 @@ struct Parser[PAR: Bool](Movable):
     var size: Int
     var st: Pointer[Store, MutUntrackedOrigin]
     var env: Env
+    var keys: ItemKeys
     var doc: JsonDoc
     var scratch: List[UInt8]
     var ids: List[UInt32]
@@ -933,7 +946,7 @@ struct Parser[PAR: Bool](Movable):
     """Level lists met in const lines, at places by the hash of their text.
     Without text it is the empty list."""
     var ten: Int
-    """8 times the next id that ends in 0, for _term_lines."""
+    """4 times the next id that ends in 0, for _term_lines."""
     var ie_size: Int
     """The length of ie_text without that start."""
     var next_mask: SIMD[DType.uint8, 32]
@@ -987,6 +1000,7 @@ struct Parser[PAR: Bool](Movable):
         self.size = size
         self.st = st
         self.env = Env()
+        self.keys = ItemKeys()
         self.doc = JsonDoc()
         self.scratch = List[UInt8]()
         self.ids = List[UInt32]()
@@ -1150,13 +1164,19 @@ struct Parser[PAR: Bool](Movable):
             self.st[].finish(idx)
         except why:
             raise why.error()
+        if self.v32:
+            self.keys.node(self.env, idx)
         return idx
 
     def _add_decl(mut self, var d: Decl) raises:
         comptime if Self.PAR:
             self.env.decls.append(d^)
         else:
+            var i = len(self.env.decls)
+            var in_block = d.block != NONE
             _ = self.env.add(d^)
+            if not in_block:
+                self.keys.declaration(self.st, self.env, i)
 
     # ------------------------------------------------------------------
     # record handlers, shared by the fast and slow paths
@@ -1542,7 +1562,10 @@ struct Parser[PAR: Bool](Movable):
             comptime if _LAYOUTS:
                 if pos <= runs:
                     if p[unsafe_offset=pos + 2] != 99:
-                        q = self._term_lines(pos, runs, next)
+                        if self.keys.on and next < KEYS_END:
+                            q = self._term_lines[True](pos, runs, next)
+                        else:
+                            q = self._term_lines[False](pos, runs, next)
             if q == pos:
                 var c = p[unsafe_offset=pos + 2]
                 if c == 99:
@@ -1598,7 +1621,7 @@ struct Parser[PAR: Bool](Movable):
         self.next_n = self.tn.next if self.tn.defined else (self.tn.pre_max + 1 if self.tn.has_pre else 0)
         self.next_n = min(self.next_n, 1 << 29)
         while pos <= end:
-            var q = self._term_lines(pos, end, next)
+            var q = self._term_lines[False](pos, end, next)
             if q == pos:
                 break
             pos = q
@@ -1647,20 +1670,21 @@ struct Parser[PAR: Bool](Movable):
             return 0
         ref st = self.st[]
         put_loaded[E_APP](node_ptr(), st.masks, next, a, b)
+        self.keys.pair(next, a, b)
         return r + m + self.id_len + 9
 
     @no_inline
-    def _term_lines(mut self, start: Int, end: Int, mut node: Int) -> Int:
+    def _term_lines[KEYS: Bool](mut self, start: Int, end: Int, mut node: Int) -> Int:
         """Read app, lam and forallE lines from `start` on into the nodes from
         `node` on, up to the first line that is not a usual one of these, or
         to a multiple of 100, or to one of the 10 lines after `end`. Returns
         where the last one ends, and leaves `node` at the next node.
 
-        A node's number is held 4 times as large in the vectors and 8 times as
-        large in `at`, to serve as an offset."""
+        A node's number is held 4 times as large in the vectors and in `at`, to
+        serve as an offset. With KEYS, the nodes get their ItemKeys."""
         var line = self.p.unsafe_offset(start)
         var past = self.p.unsafe_offset(end)
-        var to = TermTables(self.st)
+        var to = TermTables[KEYS](self.st)
         var layouts = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.layouts.unsafe_ptr()))
         var heads = Pointer[BinderHead, MutUntrackedOrigin](unsafe_from_address=Int(self.heads.unsafe_ptr()))
         var binders = Pointer[Layout, MutUntrackedOrigin](unsafe_from_address=Int(self.binder_layouts.unsafe_ptr()))
@@ -1675,12 +1699,12 @@ struct Parser[PAR: Bool](Movable):
         var text = self.ie_text
         var one = self.ie_one
         var whole = self.next_mask
-        var at = 8 * node
+        var at = 4 * node
         # the greatest number that a line may name; the other two do not count
         var most = SIMD[DType.int32, 4](Int32(4 * node - 4), Int32(4 * node - 4), Int32.MAX, Int32.MAX)
         # The text of an id is made from that of the id before, up to the next
         # that ends in 0.
-        self.ten = 8 * (node - node % 10 + 10)
+        self.ten = 4 * (node - node % 10 + 10)
         var app = _is16['{"app":{"arg":'](line, 0)
         var done = False
         while not done:
@@ -1701,7 +1725,7 @@ struct Parser[PAR: Bool](Movable):
                         to.put_raw(at, E_APP, ab)
                     else:
                         to.put_app(at, ab)
-                    at += 8
+                    at += 4
                     text += one
                     most += SIMD[DType.int32, 4](4, 4, 0, 0)
                     if at == self.ten:
@@ -1718,7 +1742,7 @@ struct Parser[PAR: Bool](Movable):
                     to.put_raw(at, E_APP, ab)
                 else:
                     to.last_app(at, ab)
-                at += 8
+                at += 4
                 text += one
                 most += SIMD[DType.int32, 4](4, 4, 0, 0)
                 if at == self.ten:
@@ -1782,26 +1806,26 @@ struct Parser[PAR: Bool](Movable):
                     to.put_raw(at, E_PI if is_pi else E_LAM, ab)
                 else:
                     to.put_binder(at, is_pi, values.slice[4, offset=4](), values.slice[4]())
-                at += 8
+                at += 4
                 text += one
                 most += SIMD[DType.int32, 4](4, 4, 0, 0)
                 if at == self.ten:
                     done = self._ten(at, line > past, text)
                     if done:
                         break
-        node = at >> 3
+        node = at >> 2
         self.ie_text = text
         return Int(line) - Int(self.p)
 
     @always_inline
     def _ten(mut self, at: Int, past: Bool, mut text: Bytes32) -> Bool:
-        """Carry in the text of the id at / 8, a multiple of 10. Whether
+        """Carry in the text of the id at / 4, a multiple of 10. Whether
         _term_lines has to end there."""
-        if past or at % 800 == 0:
-            text = self._carry(at >> 3, text)
+        if past or at % 400 == 0:
+            text = self._carry(at >> 2, text)
             return True
         text += self.ie_ten
-        self.ten = at + 80
+        self.ten = at + 40
         return False
 
     @no_inline
@@ -1835,6 +1859,7 @@ struct Parser[PAR: Bool](Movable):
                 return 0
             known[] = LevelText(us, l, self.st[].level_list_has_param(l))
         self.st[].put_const(next, name, known[].list, known[].has_param)
+        self.keys.put_const(self.env, next, name)
         return q + n + 1 + self.ie_size
 
     @no_inline
@@ -2022,6 +2047,7 @@ struct Parser[PAR: Bool](Movable):
             put_loaded[E_LAM](node_ptr(), st.masks, next, a, b)
         else:
             put_loaded[E_PI](node_ptr(), st.masks, next, a, b)
+        self.keys.pair(next, a, b)
         return q
 
     @always_inline
@@ -2927,6 +2953,7 @@ struct Parser[PAR: Bool](Movable):
         var recs = self._req(o, "recs")
         if self.doc.kind(types) != 2 or self.doc.kind(ctors) != 2 or self.doc.kind(recs) != 2:
             raise Error("inductive invalid")
+        var first = len(self.env.decls)
         var block = self.env.num_blocks
         self.env.num_blocks += 1
         var e = self.doc.array_first(types)
@@ -2994,6 +3021,8 @@ struct Parser[PAR: Bool](Movable):
             d.list_len = UInt32(n)
             self._add_decl(d)
             e = self.doc.array_next(recs, e)
+        comptime if not Self.PAR:
+            self.keys.block(self.st, self.env, first)
 
     # ------------------------------------------------------------------
     # driver
@@ -3025,6 +3054,7 @@ struct Parser[PAR: Bool](Movable):
                 self.us_lists = List[LevelText](length=1 << 12, fill=LevelText(Bytes32(0), 0, False))
                 # lines of mathlib have 63 bytes on average
                 open_copies(self.st, size // 56)
+                self.keys.begin()
             pos += 1
             stop = size
         var dropped = pos
@@ -3086,6 +3116,7 @@ struct Parser[PAR: Bool](Movable):
                     self._slow(pos, end)
                     pos = end + 1
         comptime if not Self.PAR:
+            self.keys.end(self.env)
             self.expr_map = List[UInt32]()
             self.name_map = List[UInt32]()
             self.level_map = List[UInt32]()
