@@ -44,17 +44,17 @@ commit `7faf9aa`.
 | Case | official | lojok before | lojok | Change | lojok / official |
 |---|---:|---:|---:|---:|---:|
 | tau T1-0 | 569 M | 163 M | 132 M | −19% | 0.23 |
-| tau T2-0 | 3,161 M | 942 M | 751 M | −20% | 0.24 |
-| tau T3-0 | 17,221 M | 4,091 M | 3,273 M | −20% | 0.19 |
-| bell B1-0 | 752 M | 311 M | 273 M | −12% | 0.36 |
-| bell B2-0 | 2,264 M | 1,161 M | 1,055 M | −9% | 0.47 |
-| bell B3-0 | 9,448 M | 4,773 M | 4,424 M | −7% | 0.47 |
-| divisorsum D1-0 | 111 M | 26 M | 13 M | −49% | 0.12 |
-| divisorsum D2-0 | 1,077 M | 393 M | 128 M | −67% | 0.12 |
-| divisorsum D3-0 | 10,705 M | 3,925 M | 1,275 M | −68% | 0.12 |
-| keccak256 H1-0 | 570 M | 59 M | 29 M | −51% | 0.05 |
-| keccak256 H2-0 | 3,747 M | 446 M | 200 M | −55% | 0.05 |
-| keccak256 H3-0 | 58,233 M | 6,972 M | 3,143 M | −55% | 0.05 |
+| tau T2-0 | 3,161 M | 942 M | 752 M | −20% | 0.24 |
+| tau T3-0 | 17,221 M | 4,091 M | 3,275 M | −20% | 0.19 |
+| bell B1-0 | 752 M | 311 M | 276 M | −11% | 0.37 |
+| bell B2-0 | 2,264 M | 1,161 M | 1,062 M | −9% | 0.47 |
+| bell B3-0 | 9,448 M | 4,773 M | 4,435 M | −7% | 0.47 |
+| divisorsum D1-0 | 111 M | 26 M | 14 M | −45% | 0.13 |
+| divisorsum D2-0 | 1,077 M | 393 M | 141 M | −64% | 0.13 |
+| divisorsum D3-0 | 10,705 M | 3,925 M | 1,402 M | −64% | 0.13 |
+| keccak256 H1-0 | 570 M | 59 M | 31 M | −47% | 0.06 |
+| keccak256 H2-0 | 3,747 M | 446 M | 211 M | −53% | 0.06 |
+| keccak256 H3-0 | 58,233 M | 6,972 M | 3,318 M | −52% | 0.06 |
 
 `base` alone (tau / bell / divisorsum / keccak256) takes 176 M / 434 M / 161 M / 192 M
 in lojok and 632 M / 7,043 M / 387 M / 815 M in the official kernel.
@@ -74,7 +74,7 @@ lookup in the caches, then a result. What changed:
   the application's arguments, record and entries in the caches. It is the
   value that `reduce_nat` would give later. It never takes more than a few
   steps: powers, shifts and products that don't fit 64 bits are left as they
-  are.
+  are. Numbers that Lean may refuse to compute go to the reference engine.
 - **Recursors read literals directly**, as zero or as the successor of the
   number before, without building `Nat.succ n`.
 - **The memo of a rule's substitution** is a small direct-mapped table. The

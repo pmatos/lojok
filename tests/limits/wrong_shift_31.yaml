@@ -1,0 +1,2 @@
+outcome: reject
+# Lean: the kernel refused a `Nat` numeral because its size exceeds the maximum; increase the LEAN_NAT_MAX_SIZE environment variable to allow it

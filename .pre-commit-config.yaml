@@ -26,10 +26,10 @@ repos:
     hooks:
       - id: lojok-fixtures
         name: Build lojok and check tracked fixtures
-        entry: bash -c 'scripts/build.sh && python3 scripts/run_tests.py --jobs 2 tests/copies tests/inductive tests/loader tests/numbers tests/opaque tests/parallel tests/prelude tests/v438'
+        entry: bash -c 'scripts/build.sh && scripts/check_fixtures.sh'
         language: unsupported
         pass_filenames: false
-        files: '^(lojok/|main\.mojo$|scripts/(build\.sh|run_tests\.py)$|tests/|pyproject\.toml$|uv\.lock$)'
+        files: '^(lojok/|main\.mojo$|scripts/(build\.sh|check_fixtures\.sh|run_tests\.py)$|tests/|pyproject\.toml$|uv\.lock$)'
         stages: [pre-commit]
 
       - id: lojok-arithmetic

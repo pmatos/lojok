@@ -563,6 +563,19 @@ struct JsonDoc(Movable):
             k = self.next(v)
         return -1
 
+    def count(self, obj: Int, key: StaticString) raises -> Int:
+        """How often `key` occurs in object `obj`, where the parser allowed it
+        to be repeated."""
+        if self.kind(obj) != T_OBJ:
+            raise Error("expected an object")
+        var n = 0
+        var k = obj + 1
+        var stop = self.next(obj)
+        while k < stop:
+            n += Int(self.key_is(k, key))
+            k = self.next(k + 1)
+        return n
+
     def require(self, obj: Int, key: StaticString) raises -> Int:
         var v = self.field(obj, key)
         if v < 0:
