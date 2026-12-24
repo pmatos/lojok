@@ -3099,8 +3099,29 @@ def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) r
     var doc = JsonDoc()
     var version = String()
     var keys: Int
+    var repeated = False
     try:
         doc.parse(p, 0, end)
+    except e:
+        if String(e) != "duplicate key":
+            return
+        repeated = True
+    if repeated:
+        # The reader of format 3.2 skips the header and allows these in it,
+        # but they must leave no doubt about the version.
+        doc.ints_only = True
+        var sure = False
+        try:
+            doc.parse(p, 0, end)
+            var meta = doc.field(0, "meta")
+            if meta < 0:
+                return
+            sure = doc.count(meta, "format") == 1 and doc.count(doc.field(meta, "format"), "version") == 1
+        except:
+            pass
+        if not sure:
+            raise Error("decline: duplicate key in the first line")
+    try:
         var meta = doc.field(0, "meta")
         var format = doc.field(meta, "format") if meta >= 0 else -1
         var v = doc.field(format, "version") if format >= 0 else -1

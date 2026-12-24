@@ -1,0 +1,2 @@
+outcome: reject
+# Lean: the kernel refused to evaluate `Nat.pow` because its second argument does not fit in a 32-bit unsigned integer
