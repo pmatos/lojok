@@ -3,6 +3,7 @@
 # caches with every cache hit recomputed. The last runs make faults show that
 # need two entries to meet: one cuts record hashes to a few bits and starts a
 # new session at every declaration, the other uses a build with tiny caches.
+# The last one derives a rule for every definition and compares its uses.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 jobs=${JOBS:-2}
@@ -15,3 +16,6 @@ LOJOK_X_HASH=6 LOJOK_X_SESSION=6 python3 scripts/run_tests.py --jobs "$jobs" --a
 MOJO_FLAGS="-D LOJOK_SMALL=13" scripts/build.sh build/lojok-small
 # shellcheck disable=SC2086
 python3 scripts/run_tests.py --checker build/lojok-small --jobs "$jobs" --args "--verify-shallow 1" $caches
+MOJO_FLAGS="-D LOJOK_HOT=1" scripts/build.sh build/lojok-hot
+# shellcheck disable=SC2086
+LOJOK_FAST_VERIFY_RULES=1 python3 scripts/run_tests.py --checker build/lojok-hot --jobs "$jobs" $caches

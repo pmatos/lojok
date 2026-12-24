@@ -43,20 +43,20 @@ commit `7faf9aa`.
 
 | Case | official | lojok before | lojok | Change | lojok / official |
 |---|---:|---:|---:|---:|---:|
-| tau T1-0 | 569 M | 163 M | 132 M | −19% | 0.23 |
-| tau T2-0 | 3,161 M | 942 M | 752 M | −20% | 0.24 |
-| tau T3-0 | 17,221 M | 4,091 M | 3,275 M | −20% | 0.19 |
-| bell B1-0 | 752 M | 311 M | 276 M | −11% | 0.37 |
-| bell B2-0 | 2,264 M | 1,161 M | 1,062 M | −9% | 0.47 |
-| bell B3-0 | 9,448 M | 4,773 M | 4,435 M | −7% | 0.47 |
-| divisorsum D1-0 | 111 M | 26 M | 14 M | −45% | 0.13 |
-| divisorsum D2-0 | 1,077 M | 393 M | 141 M | −64% | 0.13 |
-| divisorsum D3-0 | 10,705 M | 3,925 M | 1,402 M | −64% | 0.13 |
-| keccak256 H1-0 | 570 M | 59 M | 31 M | −47% | 0.06 |
-| keccak256 H2-0 | 3,747 M | 446 M | 211 M | −53% | 0.06 |
-| keccak256 H3-0 | 58,233 M | 6,972 M | 3,318 M | −52% | 0.06 |
+| tau T1-0 | 569 M | 163 M | 127 M | −22% | 0.22 |
+| tau T2-0 | 3,161 M | 942 M | 741 M | −21% | 0.23 |
+| tau T3-0 | 17,221 M | 4,091 M | 3,253 M | −20% | 0.19 |
+| bell B1-0 | 752 M | 311 M | 270 M | −13% | 0.36 |
+| bell B2-0 | 2,264 M | 1,161 M | 1,051 M | −9% | 0.46 |
+| bell B3-0 | 9,448 M | 4,773 M | 4,413 M | −8% | 0.47 |
+| divisorsum D1-0 | 111 M | 26 M | 13 M | −48% | 0.12 |
+| divisorsum D2-0 | 1,077 M | 393 M | 125 M | −68% | 0.12 |
+| divisorsum D3-0 | 10,705 M | 3,925 M | 1,229 M | −69% | 0.11 |
+| keccak256 H1-0 | 570 M | 59 M | 28 M | −53% | 0.05 |
+| keccak256 H2-0 | 3,747 M | 446 M | 185 M | −59% | 0.05 |
+| keccak256 H3-0 | 58,233 M | 6,972 M | 2,905 M | −58% | 0.05 |
 
-`base` alone (tau / bell / divisorsum / keccak256) takes 176 M / 434 M / 161 M / 192 M
+`base` alone (tau / bell / divisorsum / keccak256) takes 176 M / 430 M / 161 M / 192 M
 in lojok and 632 M / 7,043 M / 387 M / 815 M in the official kernel.
 
 The profiles of the old version showed little arithmetic on Keccak-256 and
@@ -77,8 +77,11 @@ lookup in the caches, then a result. What changed:
   are. Numbers that Lean may refuse to compute go to the reference engine.
 - **Recursors read literals directly**, as zero or as the successor of the
   number before, without building `Nat.succ n`.
-- **The memo of a rule's substitution** is a small direct-mapped table. The
-  hash table before it was filled and cleared for each rule.
+- **The results of derived rules are compiled.** Before, each use of a rule
+  walked its result and replaced the variables, with a memo in a hash table.
+  Now the result is turned once into a short list of operations that build
+  it, each shared part once, and a use runs the list. No memo is left. This
+  saved 6 to 13% on Keccak-256 and divisorsum.
 - **Fields of a structure whose definition has more than 16 `let`s** are not
   computed one by one, because each would evaluate all the `let`s again. This
   is the round function of Keccak-256.
@@ -87,7 +90,7 @@ lookup in the caches, then a result. What changed:
 
 On tau and bell about 60% of the rest is the transforms that multiply large
 numbers. On Keccak-256 and divisorsum it is evaluation spread over many
-functions, `subst` the largest of them.
+functions.
 
 `scripts/gen_number_tests.py` writes proofs about numbers around 2^32, 2^64
 and 2^128, 37 of them wrong by an overflow, a shift by the full width or a
