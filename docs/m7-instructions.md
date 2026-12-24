@@ -113,7 +113,7 @@ Keccak-256 H2-0 rose from 584 M to 861 M.
 | and small terms without an environment | 104.15 G |
 
 Each row has its own profile, trained on m2. These counts are without the
-compiled rules below. With them it is 102.87 G, and 105.4 G without this
+compiled rules below. With them it is 102.73 G, and 105.4 G without this
 section's changes.
 
 **Order.** Declarations of one namespace share more work than neighbours in

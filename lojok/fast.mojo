@@ -3023,8 +3023,12 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var r: UInt32
         ref hn = node_ptr()[unsafe_offset=Int(f)]
         if (hn.info & 0xF) == E_CONST:
-            var sp = self._intern_args(lo, n)
-            r = self._mk_capp(hn.a, self.inst_ll(sub, hn.b) if (sub != 0 and self.elp(f)) else hn.b, sp)
+            r = NONE
+            if n <= 2 and hn.b == 0:
+                r = self._nat_call(hn.a, lo, n)
+            if r == NONE:
+                var sp = self._intern_args(lo, n)
+                r = self._mk_capp(hn.a, self.inst_ll(sub, hn.b) if (sub != 0 and self.elp(f)) else hn.b, sp)
         else:
             r = self.apply_st(self._nany(sub, f, mq, reads), base + 4, n)
         self.top = base
