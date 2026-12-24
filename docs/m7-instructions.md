@@ -63,6 +63,56 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Proofs under many binders on 2026-12-24
+
+LNSym's `AESHWEncryptProgram.aes_hw_encrypt_program_run_60` used up the fast
+engine's 2^26 steps and went to the reference engine: 34 G instructions with
+what it depends on. It checks 60 steps of a program one after the other, under
+up to 210 binders. It had two problems.
+
+- `zeta` puts a redex's argument for its variable `x` into the type of the
+  redex's body. It walked through everything in the type that contains any
+  local, a million values each time, to find `x` in a few of them. Values and
+  environments that were made before `x` can't contain it, so they are left
+  out now. Once a walk for one local took more than 4,096 steps, values also
+  remember that they lack it (`VRec.lacks`, for up to 16 locals a session).
+- The mask of a term's loose variables is exact below 63 only, so a term that
+  reads a variable further out was never trimmed to what it reads. Each new
+  binder around it then made it another term, which was inferred and evaluated
+  again, eight times as often at each stage of this proof. `_wide` finds the
+  exact variables of such a term, and `trim` and `same_values` use them.
+
+Environments are trimmed 31 slots at a time, and each block is remembered.
+Terms that differ by a binder share the blocks further out. With one lookup
+for the whole environment instead, lean4lean needed 8% more instructions than
+before the change; its proofs trim 460,000 environments of about 180 slots.
+
+Trimming to far variables costs more than it saves in ordinary declarations.
+So it starts only after 65,536 steps in a declaration (`WIDE_STEPS`;
+`LOJOK_X_WIDE` changes it). Doing it always costs 3% on Lean's library. The
+verify modes always do it.
+
+Instructions in G, callgrind, one thread, build with the profile retrained on
+m2:
+
+| file | main (da7f981) | this change | diesis 1.6.0 |
+|---|---|---|---|
+| m2 (mathlib slice) | 5.337 | 5.334 | |
+| Lean's library | 15.41 | 15.27 | 19.36 |
+| lean4lean | 22.85 | 22.73 | 25.60 |
+| LNSym | 59.77 | 20.15 | 24.82 |
+| 120 Compfiles problems | 18.71 | 18.81 | 19.79 |
+
+Without a profile Compfiles goes from 22.06 to 21.98 G, so the 0.5% there
+most likely comes from the layout of the code.
+
+`tests/deep` has 174 exports for both changes, made by `Gen.lean` there.
+Of 22 faults put into the new code one at a time, 19 give a wrong accept there
+with `LOJOK_X_WIDE=0`. The other three change no result: two only trim less,
+and `zeta_env` may lose `z_met` when it finds nothing.
+The verify modes look for the local again in values said to lack it, and
+compute the far variables again without masks.
+
 ### Opaque constants on 2026-12-24
 
 Two applications of one definition are equal when the arguments that its body
