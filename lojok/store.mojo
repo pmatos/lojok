@@ -21,6 +21,7 @@ those take memory.
 from std.atomic import Atomic, Ordering
 from std.sys.intrinsics import prefetch
 
+from std.sys import exit
 from std.memory import ArcPointer, bitcast
 
 from lojok.io import BytePtr, reserve, reserve_at, release, release_pages, drop_pages
@@ -43,30 +44,29 @@ comptime L_IMAX: UInt8 = 3
 comptime L_PARAM: UInt8 = 4
 
 # ---- expressions ----
-comptime E_BVAR: UInt32 = 0
-comptime E_SORT: UInt32 = 1
-comptime E_CONST: UInt32 = 2
-comptime E_APP: UInt32 = 3
-comptime E_LAM: UInt32 = 4
-comptime E_PI: UInt32 = 5
-comptime E_LET: UInt32 = 6
-comptime E_NAT: UInt32 = 7
-comptime E_STR: UInt32 = 8
-comptime E_PROJ: UInt32 = 9
-comptime E_COPY: UInt32 = 10
+# Bit 1 tells constants and applications from the others, and bit 2 the two
+# binders.
+comptime E_BVAR = 0
+comptime E_SORT = 1
+comptime E_CONST = 2
+comptime E_APP = 3
+comptime E_LAM = 4
+comptime E_PI = 5
+comptime E_LET = 8
+comptime E_NAT = 9
+comptime E_STR = 16
+comptime E_PROJ = 17
+comptime E_COPY = 24
 # A free variable made by the type checker; `a` is its index in the
 # checker's local context. Never in a loaded term.
-comptime E_FVAR: UInt32 = 11
+comptime E_FVAR = 32
 """Transient: a node equal to node `a`, made by parallel loading for mdata.
 finish() replaces it with a copy of node `a`."""
 # A byte array literal; `a` indexes the pool that string literals use.
-comptime E_BYTES: UInt32 = 12
+comptime E_BYTES = 25
 
-# the parts of an application's c (Store.finish)
-comptime APP_USES: UInt32 = 3
 comptime LIST_HASH: UInt64 = 0x4C4C4953
 """Where the hash of a list of levels starts."""
-comptime APP_ARG: UInt32 = 4
 
 comptime F_LPARAM: UInt32 = 1
 comptime F_FVAR: UInt32 = 2
@@ -74,16 +74,37 @@ comptime F_NONDEP: UInt32 = 4
 """Set on a `let` node whose `nondep` field is true. Unlike the other
 flags it describes the node itself and does not propagate to parents."""
 comptime F_INHERITED: UInt32 = F_LPARAM | F_FVAR
-comptime NONDEP_INFO: UInt32 = F_NONDEP << 4
-comptime APP_INFO: UInt32 = 1 << 7
-"""Set in the info of every finished application, and of no other node: one
-bit is quicker to test than the kind."""
 
+# a node's info: the kind in a byte of its own, which one instruction can test
+# in memory, 4 flags, and one more than the greatest loose bound variable
+comptime KIND_BITS: UInt32 = 0xFF
+comptime _FLAG_SHIFT = 8
+comptime _LBR_SHIFT = 12
+comptime _FLAG_BITS: UInt32 = 0xF
+comptime _LBR_BITS = ~UInt32((1 << _LBR_SHIFT) - 1)
+comptime NONDEP_INFO: UInt32 = F_NONDEP << _FLAG_SHIFT
+comptime LPARAM_INFO: UInt32 = F_LPARAM << _FLAG_SHIFT
+comptime USED_INFO: UInt32 = 4 << _FLAG_SHIFT
+"""In a loaded application: another application has it as its function. One
+more use makes it SHARED_INFO, and later ones are not counted."""
+comptime SHARED_INFO: UInt32 = 8 << _FLAG_SHIFT
 comptime MAX_LBR = (1 << 20) - 1
-comptime _KIND_BITS = 4
-comptime _FLAG_SHIFT = 4
-comptime _LBR_SHIFT = 11
 comptime MASK_WIDE: UInt64 = 1 << 63
+comptime MASK_FAR: UInt64 = 0xF8 << 56
+"""The mask of a variable from 63 up. It has more bits than MASK_WIDE so that a
+mask of up to four bits is always exact."""
+
+
+@always_inline
+def is_head(kind: UInt8) -> Bool:
+    """Whether it is a constant or an application."""
+    return (kind & 2) != 0
+
+
+@always_inline
+def is_binder(kind: UInt8) -> Bool:
+    """Whether it is a lambda or a Pi."""
+    return (kind & 4) != 0
 
 
 @always_inline
@@ -128,15 +149,59 @@ struct Node(TrivialRegisterPassable):
     var c: UInt32
 
 
-comptime NODES_AT = 0x6000_0000
-"""Where the process's nodes start. An x86 address can hold a constant below
-2^31, so reaching a node takes no pointer from memory."""
+comptime NODES_AT = 0x3_B000_0000
+"""Where the process's nodes start, above the only FastChecker of a process that
+has one. An x86 address can hold a constant below 2^31, so with the ids below
+reaching a node takes no pointer from memory."""
+comptime NODE_BYTES = 32
+"""What a node takes: a Node, its mask (Store.masks), its hash and the first
+node that it is a copy of (Store.reps)."""
+comptime NODE_STEP = NODE_BYTES // 8
+comptime FIRST_NODE = (NODES_AT - 0x7000_0000) // 8 + 1
+"""The ids of the nodes go on from here in steps of NODE_STEP. An address can hold an id times
+8, so an id reaches its node in one instruction. As none is 0, the tables
+keyed by nodes need no other mark for an empty place."""
+comptime MAX_NODES = ((1 << 32) - FIRST_NODE) // NODE_STEP - 128
+
+
+struct NodePart[T: TrivialRegisterPassable, AT: Int](TrivialRegisterPassable):
+    """What every node has at byte AT, by the node's id."""
+
+    @always_inline
+    def __init__(out self):
+        pass
+
+    @always_inline
+    def unsafe_offset(self, id: Int) -> Pointer[Self.T, MutUntrackedOrigin]:
+        return Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_from_address=NODES_AT - 8 * FIRST_NODE + Self.AT
+        ).unsafe_offset(8 * id).unsafe_bitcast[Self.T]()
+
+    @always_inline
+    def __getitem__(self, *, unsafe_offset: Int) -> ref[MutUntrackedOrigin] Self.T:
+        return self.unsafe_offset(unsafe_offset)[]
 
 
 @always_inline
-def node_ptr() -> Pointer[Node, MutUntrackedOrigin]:
+def node_ptr() -> NodePart[Node, 0]:
     """The nodes of all stores of this process."""
-    return Pointer[Node, MutUntrackedOrigin](unsafe_from_address=NODES_AT)
+    return {}
+
+
+comptime Masks = NodePart[UInt64, 16]
+comptime Hashes = NodePart[UInt32, 24]
+comptime Reps = NodePart[UInt32, 28]
+
+
+@always_inline
+def node_id(number: Int) -> Int:
+    """The id of the node of that number, counted from 0."""
+    return number * NODE_STEP + FIRST_NODE
+
+
+@always_inline
+def node_number(id: Int) -> Int:
+    return (id - FIRST_NODE) // NODE_STEP
 
 
 @always_inline
@@ -253,16 +318,15 @@ def put_app(
 ):
     """put_loaded for the application of node ab[0], at na, to node ab[1], at
     nb, but for its mask. e is where the new node goes."""
-    comptime HI = UInt32(0xFFFF_F800)
+    comptime HI = _LBR_BITS
     var ia = na[unsafe_offset=0]
     var ib = nb[unsafe_offset=0]
-    var c = APP_ARG
-    if (ia & APP_INFO) != 0:
-        var ca = na[unsafe_offset=3]
-        c += ca & ~APP_USES
-        if (ca & APP_USES) < 2:
-            na[unsafe_offset=3] = ca + 1
-    e[unsafe_offset=0] = ((ia | ib) & (F_INHERITED << _FLAG_SHIFT)) | (max(ia, ib) & HI) | E_APP | APP_INFO
+    var c = UInt32(1)
+    if (ia & KIND_BITS) == E_APP:
+        c += na[unsafe_offset=3]
+        if (ia & SHARED_INFO) == 0:
+            na[unsafe_offset=0] = ia + USED_INFO
+    e[unsafe_offset=0] = ((ia | ib) & (F_INHERITED << _FLAG_SHIFT)) | (max(ia, ib) & HI) | E_APP
     e.unsafe_offset(1).unsafe_store(ab.slice[2]())
     e[unsafe_offset=3] = c
 
@@ -271,7 +335,7 @@ def put_app(
 def put_binder(e: Pointer[UInt32, MutUntrackedOrigin], ia: UInt32, ib: UInt32, kind: UInt32, a: UInt32, b: UInt32):
     """put_loaded for the lambda or Pi with the type a and the body b, whose
     infos are ia and ib, but for its mask."""
-    comptime HI = UInt32(0xFFFF_F800)
+    comptime HI = _LBR_BITS
     comptime ONE = UInt32(1 << _LBR_SHIFT)
     var under = max(ib, ONE) - ONE
     e[unsafe_offset=0] = ((ia | ib) & (F_INHERITED << _FLAG_SHIFT)) | (max(ia, under) & HI) | kind
@@ -282,24 +346,23 @@ def put_binder(e: Pointer[UInt32, MutUntrackedOrigin], ia: UInt32, ib: UInt32, k
 
 @always_inline
 def put_loaded[kind: UInt32](
-    nodes: Pointer[Node, MutUntrackedOrigin], masks: Pointer[UInt64, MutUntrackedOrigin], e: Int, a: UInt64, b: UInt64
+    nodes: NodePart[Node, 0], masks: Masks, e: Int, a: UInt64, b: UInt64
 ):
     """Store.set_node and Store.finish in one step for the loader's
     applications, lambdas and pis, whose operands are finished nodes below e.
     The hash of a fresh node is already 0."""
-    comptime HI = UInt32(0xFFFF_F800)
+    comptime HI = _LBR_BITS
     var ia = nodes[unsafe_offset=Int(a)].info
     var ib = nodes[unsafe_offset=Int(b)].info
     var flags = (ia | ib) & (F_INHERITED << _FLAG_SHIFT)
     var mb = masks[unsafe_offset=Int(b)]
     var c = UInt64(0)
     comptime if kind == E_APP:
-        c = UInt64(APP_ARG)
-        if (ia & 0xF) == E_APP:
-            var ca = nodes[unsafe_offset=Int(a)].c
-            c += UInt64(ca & ~APP_USES)
-            if (ca & APP_USES) < 2:
-                nodes[unsafe_offset=Int(a)].c = ca + 1
+        c = 1
+        if (ia & KIND_BITS) == E_APP:
+            c += UInt64(nodes[unsafe_offset=Int(a)].c)
+            if (ia & SHARED_INFO) == 0:
+                nodes[unsafe_offset=Int(a)].info = ia + USED_INFO
     else:
         ib = ib - (1 << _LBR_SHIFT) if ib >= (1 << _LBR_SHIFT) else UInt32(0)
         mb = (mb >> 1) | (mb & MASK_WIDE)
@@ -310,25 +373,11 @@ def put_loaded[kind: UInt32](
             m = 0
     masks[unsafe_offset=e] = m
     var w = nodes.unsafe_offset(e).unsafe_bitcast[UInt64]()
-    w[unsafe_offset=0] = UInt64(kind | flags | lbr | (APP_INFO if kind == E_APP else 0)) | a << 32
+    w[unsafe_offset=0] = UInt64(kind | flags | lbr) | a << 32
     comptime if kind == E_APP:
         w[unsafe_offset=1] = b | c << 32
     else:
         w[unsafe_offset=1] = b
-
-
-struct Reps(TrivialRegisterPassable):
-    """For each loaded node the first one that it is a copy of."""
-
-    var words: Pointer[UInt32, MutUntrackedOrigin]
-
-    @always_inline
-    def __init__(out self, words: Pointer[UInt32, MutUntrackedOrigin]):
-        self.words = words
-
-    @always_inline
-    def __getitem__(self, *, unsafe_offset: Int) -> UInt32:
-        return self.words[unsafe_offset=unsafe_offset]
 
 
 struct Store(Movable):
@@ -359,20 +408,18 @@ struct Store(Movable):
     var ll_table: IdTable
 
     # expressions
-    var hashes: Pointer[UInt32, MutUntrackedOrigin]
-    var masks: Pointer[UInt64, MutUntrackedOrigin]
+    comptime hashes = Hashes()
+    comptime masks = Masks()
     """Each loaded node's loose bound variables, as the fast engine reads
     them: bit i for index i below 63, bit 63 for every index from 63 up.
-    finish() fills it while track_masks is set (the loader's nodes)."""
-    var track_masks: Bool
-    var reps: Reps
-    """Filled once copies.find_copies has run."""
+    finish() fills it while `loading` is set."""
+    var loading: Bool
+    """The loader makes the nodes. No node has a hash yet."""
+    comptime reps = Reps()
+    """For each loaded node the first one that it is a copy of. Filled once
+    copies.find_copies has run."""
     var num_reps: Int
-    var rep_words: Pointer[UInt64, MutUntrackedOrigin]
-    """The same while one thread loads, in the high half of a word whose low
-    half is 0. find_copies packs them into reps, in place."""
-    var rep_bytes: Int
-    """The size of the memory of reps or rep_words, 0 before there is any."""
+    """The end of the ids that have an entry there."""
     var cp_tab: Pointer[UInt64, MutUntrackedOrigin]
     """The table of copies.mojo, while it is open."""
     var cp_log2: Int
@@ -380,11 +427,13 @@ struct Store(Movable):
     var cp_done: Int
     """The nodes below have their entry in reps."""
     var cap: Int
-    """Reserved node slots; the loader may fill them up to here."""
+    """The end of the ids that have a place; the loader may fill them up to
+    here."""
     var limit: Int
     """add_node fails at this id: the end of this store's scratch range."""
     var owns_nodes: Bool
     var count: Int
+    """The id of the next node."""
 
     # hash-consing of scratch nodes; a slot is live only in the current
     # generation, so reset() empties the table in O(1)
@@ -425,16 +474,11 @@ struct Store(Movable):
         self.limit = 0
         self.owns_nodes = True
         self.count = 0
-        self.hashes = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
-        self.masks = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
-        self.track_masks = False
-        self.reps = Reps(Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling())
+        self.loading = False
         self.num_reps = 0
-        self.rep_words = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
-        self.rep_bytes = 0
         self.cp_tab = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
         self.cp_log2 = 0
-        self.cp_done = 0
+        self.cp_done = FIRST_NODE
         self.sc_slots = List[UInt64](length=1 << 16, fill=0)
         self.sc_mask = (1 << 16) - 1
         self.sc_gen = 1
@@ -446,15 +490,14 @@ struct Store(Movable):
         self.str_off = List[UInt64]()
         self.str_len = List[UInt32]()
         self.str_bytes = List[UInt8]()
-        self.cap = expr_capacity
-        self.limit = expr_capacity
+        self.count = FIRST_NODE
+        self.cap = node_id(expr_capacity)
+        self.limit = self.cap
         if nodes_ready:
-            release_pages(NODES_AT, expr_capacity * 16)
+            release_pages(NODES_AT, expr_capacity * NODE_BYTES)
         else:
-            reserve_at(NODES_AT, expr_capacity * 16)
-        self.hashes = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4, huge=False))
-        self.masks = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 8))
-        self.track_masks = True
+            reserve_at(NODES_AT, expr_capacity * NODE_BYTES)
+        self.loading = True
         # name 0 is anonymous, level 0 is zero, level list 0 is empty
         self.l_kind.append(L_ZERO)
         self.l_a.append(NONE)
@@ -493,16 +536,11 @@ struct Store(Movable):
         self.ll_hash = fork_of.ll_hash.copy()
         self.ll_items = fork_of.ll_items.copy()
         self.ll_table = fork_of.ll_table.copy()
-        self.hashes = fork_of.hashes
-        self.masks = fork_of.masks
-        self.track_masks = False
-        self.reps = fork_of.reps
+        self.loading = False
         self.num_reps = fork_of.num_reps
-        self.rep_words = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
-        self.rep_bytes = 0
         self.cp_tab = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
         self.cp_log2 = 0
-        self.cp_done = 0
+        self.cp_done = FIRST_NODE
         self.cap = fork_of.cap
         self.limit = base + size
         self.owns_nodes = False
@@ -528,11 +566,10 @@ struct Store(Movable):
             self.sc_count = 0
 
     def drop_scratch_above(self, keep_to: Int, high: Int):
-        """Return the pages of scratch nodes in [keep_to, high) to the
-        kernel. Only call this when no node there is live."""
+        """Return the pages of scratch nodes with ids in [keep_to, high) to
+        the kernel. Only call this when no node there is live."""
         if high > keep_to:
-            drop_pages(NODES_AT + keep_to * 16, (high - keep_to) * 16)
-            drop_pages(Int(self.hashes) + keep_to * 4, (high - keep_to) * 4)
+            drop_pages(Int(node_ptr().unsafe_offset(keep_to)), (high - keep_to) // NODE_STEP * NODE_BYTES)
 
     # ------------------------------------------------------------------
     # names
@@ -786,7 +823,7 @@ struct Store(Movable):
 
     def __deinit__(deinit self):
         if self.owns_nodes and self.cap > 0:
-            release(NODES_AT, self.cap * 16)
+            release(NODES_AT, node_number(self.cap) * NODE_BYTES)
             self._release_beside()
 
     def leave_nodes(mut self):
@@ -797,15 +834,11 @@ struct Store(Movable):
 
     def _release_beside(self):
         """Give back what is kept beside the nodes."""
-        release(Int(self.hashes), self.cap * 4)
-        release(Int(self.masks), self.cap * 8)
-        if self.rep_bytes > 0:
-            release(Int(self.reps.words), self.rep_bytes)
         if self.cp_log2 > 0:
             release(Int(self.cp_tab), 24 << self.cp_log2)
 
     def num_exprs(self) -> Int:
-        return self.count
+        return node_number(self.count)
 
     @always_inline
     def node(self, e: UInt32) -> Node:
@@ -813,11 +846,11 @@ struct Store(Movable):
 
     @always_inline
     def kind(self, e: UInt32) -> UInt32:
-        return self.node(e).info & 0xF
+        return self.node(e).info & KIND_BITS
 
     @always_inline
     def flags(self, e: UInt32) -> UInt32:
-        return (self.node(e).info >> _FLAG_SHIFT) & 0x7F
+        return (self.node(e).info >> _FLAG_SHIFT) & _FLAG_BITS
 
     @always_inline
     def lbr(self, e: UInt32) -> UInt32:
@@ -846,8 +879,12 @@ struct Store(Movable):
     def _hash_lazy(self, e: UInt32) -> UInt32:
         """Hash a node, operands first. Threads that share the store may do
         this for the same node at once: they write the same value."""
+        if self.loading:
+            # the loader takes the hash and the rep of a node for one word
+            print("internal: a hash while loading")
+            exit(3)
         var n = node_ptr()[unsafe_offset=Int(e)]
-        var k = n.info & 0xF
+        var k = n.info & KIND_BITS
         var h = mix(0xB0, UInt64(k))
         if k == E_APP or k == E_LAM or k == E_PI:
             var ha = self.hash(n.a)
@@ -865,7 +902,7 @@ struct Store(Movable):
     @inline(.never)
     def _hash_other(self, h0: UInt64, n: Node) -> UInt64:
         """_hash_lazy for the rarer kinds."""
-        var k = n.info & 0xF
+        var k = n.info & KIND_BITS
         var h = h0
         if k == E_SORT:
             h = mix(h, UInt64(self.l_hash.unsafe_get(Int(n.a))))
@@ -901,7 +938,7 @@ struct Store(Movable):
 
     def hash_all(self, e0: Int, e1: Int):
         """Compute every hash still pending in [e0, e1)."""
-        for e in range(e0, e1):
+        for e in range(e0, e1, NODE_STEP):
             if self.hashes[unsafe_offset=e] == 0:
                 _ = self._hash_lazy(UInt32(e))
 
@@ -928,43 +965,42 @@ struct Store(Movable):
         return l - 1 if l > 0 else UInt32(0)
 
     @always_inline
-    def finish[loading: Bool = True](self, e: Int) raises NodeError:
+    def finish[from_file: Bool = True](self, e: Int) raises NodeError:
         """Compute the flags, loose bound-variable range and hash of node e
         from its operands, which must already be finished. The c of a loaded
-        application is APP_ARG times its number of arguments plus its number
-        of uses as a function, up to 2. Nodes made while checking have 0
-        there and count no uses, because threads share the store."""
+        application is its number of arguments. Nodes made while checking
+        count no uses, because threads share the store."""
         var n = node_ptr()[unsafe_offset=e]
-        var k = n.info & 0xF
+        var k = n.info & KIND_BITS
         if k == E_APP or k == E_LAM or k == E_PI:
-            # info = kind | flags << 4 | lbr << 11, so combining two infos
+            # as the lbr is in the high bits, combining two infos
             # is an OR of the flag bits and a max of the lbr bits.
-            comptime HI = UInt32(0xFFFF_F800)
+            comptime HI = _LBR_BITS
             var xa = node_ptr()[unsafe_offset=Int(n.a)]
             var xb = node_ptr()[unsafe_offset=Int(n.b)]
             var la = xa.info & HI
             var lb = xb.info & HI
             var c = n.c
+            var uses = UInt32(0)
             if k != E_APP:
                 lb = lb - (1 << _LBR_SHIFT) if lb != 0 else UInt32(0)
-            elif loading:
-                c = APP_ARG + (c & APP_USES)
-                if (xa.info & 0xF) == E_APP:
-                    c += xa.c & ~APP_USES
-                    if (xa.c & APP_USES) < 2:
-                        node_ptr()[unsafe_offset=Int(n.a)].c = xa.c + 1
             else:
-                c = 0
-            var info = k | ((xa.info | xb.info) & (F_INHERITED << _FLAG_SHIFT)) | max(la, lb)
-            if k == E_APP:
-                info |= APP_INFO
+                c = 1
+                var nested = (xa.info & KIND_BITS) == E_APP
+                if nested:
+                    c += xa.c
+                comptime if from_file:
+                    uses = n.info & (USED_INFO | SHARED_INFO)
+                    if nested and (xa.info & SHARED_INFO) == 0:
+                        node_ptr()[unsafe_offset=Int(n.a)].info = xa.info + USED_INFO
+            var info = k | uses | ((xa.info | xb.info) & (F_INHERITED << _FLAG_SHIFT)) | max(la, lb)
             node_ptr()[unsafe_offset=e] = Node(info, n.a, n.b, c)
             # the hash waits until hash() asks for it: the fast engine never
             # does. A loaded node's is 0 already, and storing that would use
             # memory.
-            comptime if not loading:
+            comptime if not from_file:
                 self.hashes[unsafe_offset=e] = 0
-            if self.track_masks:
+            if self.loading:
                 var m: UInt64 = 0
                 if (info >> _LBR_SHIFT) != 0:
                     var mb = self._cmask(n.b, e)
@@ -973,19 +1009,19 @@ struct Store(Movable):
                     m = self._cmask(n.a, e) | mb
                 self.masks[unsafe_offset=e] = m
             return
-        self._finish_other[loading](e)
+        self._finish_other[from_file](e)
 
     @always_inline
     def _cmask(self, c: UInt32, e: Int) -> UInt64:
         return self.masks[unsafe_offset=Int(c)] if Int(c) < e else ~UInt64(0)
 
     @inline(.never)
-    def _finish_other[loading: Bool](self, e: Int) raises NodeError:
+    def _finish_other[from_file: Bool](self, e: Int) raises NodeError:
         var n = node_ptr()[unsafe_offset=e]
-        var k = n.info & 0xF
+        var k = n.info & KIND_BITS
         if k == E_COPY:
             node_ptr()[unsafe_offset=e] = node_ptr()[unsafe_offset=Int(n.a)]
-            if self.track_masks:
+            if self.loading:
                 self.masks[unsafe_offset=e] = self._cmask(n.a, e)
             return
         var flags = UInt32(0)
@@ -1015,13 +1051,13 @@ struct Store(Movable):
         if lbr > UInt32(MAX_LBR):
             raise NodeError(NodeError.BVARS)
         node_ptr()[unsafe_offset=e] = Node(self._info(k, flags, lbr), n.a, n.b, n.c)
-        comptime if not loading:
+        comptime if not from_file:
             self.hashes[unsafe_offset=e] = 0
-        if self.track_masks:
+        if self.loading:
             var m: UInt64 = 0
             if lbr != 0:
                 if k == E_BVAR:
-                    m = (UInt64(1) << UInt64(n.a)) if n.a < 63 else MASK_WIDE
+                    m = (UInt64(1) << UInt64(n.a)) if n.a < 63 else MASK_FAR
                 elif k == E_LET:
                     var mc = self._cmask(n.c, e)
                     m = self._cmask(n.a, e) | self._cmask(n.b, e) | (mc >> 1) | (mc & MASK_WIDE)
@@ -1035,26 +1071,22 @@ struct Store(Movable):
     def reads_pools(self, e: Int) -> Bool:
         """Whether finish() reads the names, levels or literals for node e."""
         var n = node_ptr()[unsafe_offset=e]
-        var k = n.info & 0xF
+        var k = n.info & KIND_BITS
         return k == E_SORT or k == E_CONST or k == E_STR or k == E_BYTES or (k == E_NAT and n.b != 0)
 
     def finish_range(self, e0: Int, e1: Int) raises NodeError:
         """finish() the nodes in [e0, e1) but those of reads_pools(),
         prefetching the operands of nodes a little ahead. Operands are often
         far back in the store, so their cache misses dominate otherwise."""
-        comptime AHEAD = 24
-        var base = NODES_AT
-        var mbase = Int(self.masks)
-        for e in range(e0, e1):
+        comptime AHEAD = 24 * NODE_STEP
+        for e in range(e0, e1, NODE_STEP):
             var f = e + AHEAD
             if f < e1:
                 var x = node_ptr()[unsafe_offset=f]
-                prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=base + Int(x.a) * 16))
-                prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=base + Int(x.b) * 16))
-                prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=mbase + Int(x.a) * 8))
-                prefetch(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=mbase + Int(x.b) * 8))
+                prefetch(node_ptr().unsafe_offset(Int(x.a)).unsafe_bitcast[UInt32]())
+                prefetch(node_ptr().unsafe_offset(Int(x.b)).unsafe_bitcast[UInt32]())
             var n = node_ptr()[unsafe_offset=e]
-            var k = n.info & 0xF
+            var k = n.info & KIND_BITS
             if k == E_APP:
                 put_loaded[E_APP](node_ptr(), self.masks, e, UInt64(n.a), UInt64(n.b))
             elif k == E_LAM:
@@ -1083,7 +1115,7 @@ struct Store(Movable):
         if e >= self.limit:
             raise NodeError(NodeError.MEMORY)
         node_ptr()[unsafe_offset=e] = Node(kind, a, b, c)
-        self.finish[loading=False](e)
+        self.finish[from_file=False](e)
         var x = node_ptr()[unsafe_offset=e]
         var h = self.hash(UInt32(e))
         if 2 * (self.sc_count + 1) > self.sc_mask + 1:
@@ -1101,7 +1133,7 @@ struct Store(Movable):
             slot = (slot + 1) & self.sc_mask
         self.sc_slots.unsafe_set(slot, (self.sc_gen << 32) | UInt64(e))
         self.sc_count += 1
-        self.count = e + 1
+        self.count = e + NODE_STEP
         return UInt32(e)
 
     def _grow_scratch(mut self):
@@ -1184,10 +1216,10 @@ struct Store(Movable):
         inside a declaration. Their hash-cons slots are deleted, so the
         nodes before m stay hash-consed and the table does not fill with
         dead entries."""
-        var id = self.count - 1
+        var id = self.count - NODE_STEP
         while id >= Int(m.count):
             self._sc_delete(id)
-            id -= 1
+            id -= NODE_STEP
         self.count = m.count
         self.nat_off.resize(m.nat_n, 0)
         self.nat_len.resize(m.nat_n, 0)
@@ -1200,7 +1232,7 @@ struct Store(Movable):
         """Equality of two literal nodes of the same kind."""
         var nx = self.node(x)
         var ny = self.node(y)
-        if (nx.info & 0xF) == E_NAT:
+        if (nx.info & KIND_BITS) == E_NAT:
             if nx.b == 0 or ny.b == 0:
                 return nx.b == ny.b and nx.a == ny.a
             var ox = Int(self.nat_off[Int(nx.a)])
@@ -1244,7 +1276,7 @@ struct Store(Movable):
 
     def memory_bytes(self) -> Int:
         var n = 0
-        n += self.count * 20
+        n += self.num_exprs() * NODE_BYTES
         n += len(self.nm[].n_kind) * 17 + len(self.nm[].n_bytes) + (self.nm[].n_table.mask + 1) * 4
         n += len(self.l_kind) * 14 + len(self.ll_items) * 4 + len(self.ll_off) * 12
         n += len(self.nat_limbs) * 8 + len(self.str_bytes)

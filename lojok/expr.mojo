@@ -13,7 +13,7 @@ from lojok.memo import Memo, MISS
 from lojok.level import SPtr, lkind, la
 from lojok.level import instantiate as level_instantiate
 from lojok.store import (
-    NONE, NONDEP_INFO, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES,
+    NONE, KIND_BITS, NONDEP_INFO, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES,
     E_PROJ, E_FVAR, F_LPARAM, F_FVAR, L_PARAM, NodeError,
 )
 
@@ -181,10 +181,10 @@ def _rebuild(s: SPtr, e: UInt32, a: UInt32, b: UInt32, c: UInt32) raises NodeErr
     var x = s[].node(e)
     if x.a == a and x.b == b and x.c == c:
         return e
-    var k = x.info & 0xF
+    var k = x.info & KIND_BITS
     if k == E_LET:
         k |= x.info & NONDEP_INFO
-    # an application's c is a use count of the loaded node, not an operand
+    # an application's c is not an operand: finish() counts it
     return s[].make_node(k, a, b, 0 if k == E_APP else c)
 
 
@@ -564,8 +564,8 @@ def _eq(s: SPtr, a: UInt32, b: UInt32, mut memo: Memo) raises NodeError -> Bool:
         return False
     var xa = s[].node(a)
     var xb = s[].node(b)
-    var k = xa.info & 0xF
-    if k != (xb.info & 0xF):
+    var k = xa.info & KIND_BITS
+    if k != (xb.info & KIND_BITS):
         return False
     if k == E_BVAR or k == E_FVAR or k == E_SORT:
         return xa.a == xb.a

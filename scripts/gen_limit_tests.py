@@ -56,6 +56,15 @@ claim wrong_fits : P (2 ^ 1048576) := h (2 ^ (1048576 + 1))
 claim wrong_exponent : P (2 ^ 33554432) := h (2 ^ (33554432 + 1))
 claim wrong_base : P (2 ^ 33554432) := h (3 ^ 33554432)
 claim wrong_shift : P (1 <<< 1073741824) := h (1 <<< (1073741824 + 1))
+/- Sums of bare literals that lojok computes early. -/
+claim raw : P (Nat.pow (nat_lit 2) (nat_lit 33554432)) := h (Nat.pow (nat_lit 2) (Nat.add (nat_lit 33554431) (nat_lit 1)))
+claim raw_edge : P (Nat.pow (nat_lit 2) (nat_lit 16777216)) := h (Nat.pow (nat_lit 2) (Nat.add (nat_lit 16777215) (nat_lit 1)))
+claim raw_literal : P (Nat.pow (nat_lit 36893488147419103232) (nat_lit 8388609)) := h (Nat.pow (nat_lit 36893488147419103232) (Nat.add (nat_lit 8388608) (nat_lit 1)))
+claim raw_nested : P (Nat.pow (Nat.pow (nat_lit 2) (nat_lit 100)) (nat_lit 8388609)) := h (Nat.pow (Nat.pow (nat_lit 2) (nat_lit 100)) (Nat.add (nat_lit 8388608) (nat_lit 1)))
+claim raw_shift : P (Nat.shiftLeft (nat_lit 1) (nat_lit 1073741824)) := h (Nat.shiftLeft (nat_lit 1) (Nat.add (nat_lit 1073741823) (nat_lit 1)))
+claim raw_product : P (Nat.mul (Nat.shiftLeft (nat_lit 1) (nat_lit 1073741700)) (nat_lit 340282366920938463463374607431768211456)) := h (Nat.mul (Nat.shiftLeft (nat_lit 1) (Nat.add (nat_lit 1073741699) (nat_lit 1))) (nat_lit 340282366920938463463374607431768211456))
+claim raw_open : ∀ n : Nat, P (Nat.pow n (nat_lit 33554432)) := fun n => h (Nat.pow n (Nat.add (nat_lit 33554431) (nat_lit 1)))
+claim raw_order : P (Nat.pow (nat_lit 2) (nat_lit 33554432)) := h (Nat.pow (Nat.add (nat_lit 1) (nat_lit 1)) (nat_lit 33554432))
 end B
 """
 

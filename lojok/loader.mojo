@@ -38,7 +38,7 @@ comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.level import SPtr
 from lojok.store import (
-    mix, node_ptr,
+    mix, node_ptr, FIRST_NODE, NODE_STEP, node_id, node_number,
     BIG_NUM,
     Store, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
     put_loaded, put_app, put_binder, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO, _LBR_SHIFT,
@@ -576,7 +576,8 @@ struct Layout(Copyable, TrivialRegisterPassable):
     second number to the end of the first 8 bytes, and those of the first to
     the end of the next 8. The second number may lie in both halves."""
     var add: SIMD[DType.int32, 4]
-    """4 times what the digits less `low` lack of the numbers."""
+    """8 times what the digits less `low` lack of the numbers, and 2 more for
+    the number of a term."""
     var tail: Int
     """Where the second number ends, from the start of the line."""
     var unused: Int
@@ -603,7 +604,7 @@ struct Layout(Copyable, TrivialRegisterPassable):
             var to = 8 * which + 8 - n + i
             if to >= 8 * which:
                 self.pick[to + (at + i) // 16 * 16] = UInt8((at + i) % 16)
-        var first = 4
+        var first = 8
         for _ in range(n - 1):
             first *= 10
         if n == 1:
@@ -645,13 +646,13 @@ def _nondigits(v: Bytes32) -> UInt64:
 
 @always_inline
 def _two_values(d: SIMD[DType.uint8, 16]) -> SIMD[DType.int32, 4]:
-    """4 times the value of the first 8 digits, then of the last 8, then both
+    """8 times the value of the first 8 digits, then of the last 8, then both
     again."""
     var x2 = llvm_intrinsic["llvm.x86.ssse3.pmadd.ub.sw.128", SIMD[DType.int16, 8]](
         d, bitcast[DType.int8, 16](SIMD[DType.uint16, 8](10 | 1 << 8)))
     var x4 = llvm_intrinsic["llvm.x86.sse2.pmadd.wd", SIMD[DType.int32, 4]](
         x2, bitcast[DType.int16, 8](SIMD[DType.uint32, 4](100 | 1 << 16)))
-    x4 *= SIMD[DType.int32, 4](40000, 4, 40000, 4)
+    x4 *= SIMD[DType.int32, 4](80000, 8, 80000, 8)
     return llvm_intrinsic["llvm.x86.ssse3.phadd.d.128", SIMD[DType.int32, 4]](x4, x4)
 
 
@@ -662,7 +663,7 @@ def _two_values2(d: Bytes32) -> SIMD[DType.int32, 8]:
         d, bitcast[DType.int8, 32](SIMD[DType.uint16, 16](10 | 1 << 8)))
     var x4 = llvm_intrinsic["llvm.x86.avx2.pmadd.wd", SIMD[DType.int32, 8]](
         x2, bitcast[DType.int16, 16](SIMD[DType.uint32, 8](100 | 1 << 16)))
-    x4 *= SIMD[DType.int32, 8](40000, 4, 40000, 4, 40000, 4, 40000, 4)
+    x4 *= SIMD[DType.int32, 8](80000, 8, 80000, 8, 80000, 8, 80000, 8)
     return llvm_intrinsic["llvm.x86.avx2.phadd.d", SIMD[DType.int32, 8]](x4, x4)
 
 
@@ -683,37 +684,56 @@ def _at[T: TrivialRegisterPassable](p: Pointer[T, MutUntrackedOrigin], bytes: In
     return _place(p, bytes)[]
 
 
+@always_inline
+def _ids(eights: SIMD[DType.int32, 4]) -> SIMD[DType.uint32, 4]:
+    """The ids of the nodes whose numbers times 8 these are."""
+    comptime assert NODE_STEP == 4
+    return (bitcast[DType.uint32, 4](eights) >> 1) + UInt32(FIRST_NODE)
+
+
 struct TermTables(TrivialRegisterPassable):
     """Where _term_lines puts its nodes. The places in it are byte offsets: at
-    is 8 times a node's number, and a and b are 4 times theirs."""
+    is 8 times a node's id."""
 
-    var nodes: Pointer[UInt32, MutUntrackedOrigin]
-    var masks: Pointer[UInt64, MutUntrackedOrigin]
-    var reps: Pointer[UInt64, MutUntrackedOrigin]
     var copies: CopyTable
 
     @always_inline
     def __init__(out self, s: SPtr):
-        self.nodes = node_ptr().unsafe_bitcast[UInt32]()
-        self.masks = s[].masks
-        self.reps = s[].rep_words
         self.copies = CopyTable(s)
+
+    @staticmethod
+    @always_inline
+    def info(bytes: Int) -> Pointer[UInt32, MutUntrackedOrigin]:
+        """The node with an eighth of `bytes` for an id."""
+        return _place(node_ptr().unsafe_offset(0), bytes).unsafe_bitcast[UInt32]()
+
+    @staticmethod
+    @always_inline
+    def mask(bytes: Int) -> Pointer[UInt64, MutUntrackedOrigin]:
+        return _place(Store.masks.unsafe_offset(0), bytes)
+
+    @staticmethod
+    @always_inline
+    def rep(bytes: Int) -> Pointer[UInt64, MutUntrackedOrigin]:
+        """The word whose high half is the entry in Store.reps. The low half is
+        the hash, which is 0 until everything is loaded."""
+        return _place(Store.hashes.unsafe_offset(0).unsafe_bitcast[UInt64](), bytes)
 
     @always_inline
     def put_app(self, at: Int, ab: SIMD[DType.int32, 4]):
         """Make the application of ab[0] to ab[1]."""
-        var a = Int(UInt32(ab[0]))
-        var b = Int(UInt32(ab[1]))
-        var place = _place(self.nodes, 2 * at)
-        put_app(place, self.nodes.unsafe_offset(a), self.nodes.unsafe_offset(b), bitcast[DType.uint32, 4](ab) >> 2)
-        var ma = _at(self.masks, 2 * a)
-        var mb = _at(self.masks, 2 * b)
+        var ids = _ids(ab)
+        var a = 8 * Int(ids[0])
+        var b = 8 * Int(ids[1])
+        put_app(self.info(at), self.info(a), self.info(b), ids)
+        var ma = self.mask(a)[]
+        var mb = self.mask(b)[]
         var m = ma | mb
-        _place(self.masks, at)[] = m
+        self.mask(at)[] = m
         # at most 30 variables: this is the usual case
         if m - 1 < (1 << 30) - 1:
-            _place(self.reps, at)[] = self.copies.first(
-                UInt64(at) << 29, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m)
+            self.rep(at)[] = self.copies.first(
+                UInt64(at) << 29, self.rep(a)[] | ranks(ma, m), self.rep(b)[] | ranks(mb, m)
             )
         else:
             self.fill(at)
@@ -724,37 +744,38 @@ struct TermTables(TrivialRegisterPassable):
 
     @no_inline
     def fill(self, at: Int):
-        self.copies.fill(self.reps, self.masks, self.nodes.unsafe_bitcast[UInt64](), at >> 3)
+        self.copies.fill(at >> 3)
 
     @always_inline
     def put_binder(self, at: Int, is_pi: Bool, type: SIMD[DType.int32, 4], body: SIMD[DType.int32, 4]):
         """Make the lambda or Pi with the type type[0] and the body body[0]."""
-        var a = Int(UInt32(type[0]))
-        var b = Int(UInt32(body[0]))
-        var place = _place(self.nodes, 2 * at)
-        put_binder(place, _at(self.nodes, 4 * a), _at(self.nodes, 4 * b), E_LAM + UInt32(Int(is_pi)), UInt32(a) >> 2, UInt32(b) >> 2)
-        var ma = _at(self.masks, 2 * a)
-        var mb = _at(self.masks, 2 * b)
+        var ta = _ids(type)[0]
+        var tb = _ids(body)[0]
+        var a = 8 * Int(ta)
+        var b = 8 * Int(tb)
+        put_binder(self.info(at), self.info(a)[], self.info(b)[], E_LAM + UInt32(Int(is_pi)), ta, tb)
+        var ma = self.mask(a)[]
+        var mb = self.mask(b)[]
         # Bit 63 stands for all variables from 63 on: it stays, and as one of
         # them may now be 62, it goes there as well.
         var m = ma | UInt64(Int64(mb) >> 1)
-        _place(self.masks, at)[] = m
+        self.mask(at)[] = m
         if m - 1 < (1 << 30) - 1:
-            _place(self.reps, at)[] = self.copies.first_binder(
-                UInt64(at) << 29, is_pi, _at(self.reps, 2 * a) | ranks(ma, m), _at(self.reps, 2 * b) | ranks(mb, m << 1 | 1)
+            self.rep(at)[] = self.copies.first_binder(
+                UInt64(at) << 29, is_pi, self.rep(a)[] | ranks(ma, m), self.rep(b)[] | ranks(mb, m << 1 | 1)
             )
         else:
             # a mask with bit 63 is not exact, so the node may be closed
-            if (place[] >> _LBR_SHIFT) == 0:
-                _place(self.masks, at)[] = 0
+            if (self.info(at)[] >> _LBR_SHIFT) == 0:
+                self.mask(at)[] = 0
             self.fill(at)
 
 
     @always_inline
     def put_raw(self, at: Int, kind: UInt32, ab: SIMD[DType.int32, 4]):
         """Store.set_node for the kind and the operands ab[0] and ab[1]."""
-        var place = _place(self.nodes, 2 * at)
-        place.unsafe_store(SIMD[DType.uint32, 4](kind, UInt32(ab[0]) >> 2, UInt32(ab[1]) >> 2, 0))
+        var ids = _ids(ab)
+        self.info(at).unsafe_store(SIMD[DType.uint32, 4](kind, ids[0], ids[1], 0))
 
 
 struct LineTables(Movable):
@@ -933,7 +954,10 @@ struct Parser[PAR: Bool](Movable):
     """Level lists met in const lines, at places by the hash of their text.
     Without text it is the empty list."""
     var ten: Int
-    """8 times the next id that ends in 0, for _term_lines."""
+    """8 times the id of the next node whose number ends in 0, for
+    _term_lines."""
+    var hundred: Int
+    """The same for one that ends in 00."""
     var ie_size: Int
     """The length of ie_text without that start."""
     var next_mask: SIMD[DType.uint8, 32]
@@ -1023,6 +1047,7 @@ struct Parser[PAR: Bool](Movable):
         self.us_masks = List[UInt8]()
         self.us_lists = List[LevelText]()
         self.ten = 0
+        self.hundred = 0
         self.ie_size = 0
         self.next_mask = 0
         self.ie_mask = 0
@@ -1121,20 +1146,21 @@ struct Parser[PAR: Bool](Movable):
     @always_inline
     def _expr(mut self, id: UInt64) raises -> UInt32:
         comptime if Self.PAR:
-            return _pref(self.te, id)
+            return UInt32(node_id(Int(_pref(self.te, id))))
         if self.v32:
             if id >= self.next_e:
                 _not_found("Expr", id)
-            return UInt32(id)
+            return UInt32(node_id(Int(id)))
         return self._get(self.expr_map, id, "Expr")
 
     @always_inline
     def _put(mut self, id: UInt64, kind: UInt32, a: UInt32, b: UInt32, c: UInt32) raises -> Int:
-        """Bind expression `id` to a new node and return the node index."""
+        """Bind expression `id` to a new node and return the node's id."""
         comptime if Self.PAR:
-            _pbind(self.te, id, UInt64(self.st[].cap))
-            self.st[].set_node(Int(id), kind, a, b, c)
-            return Int(id)
+            _pbind(self.te, id, UInt64(node_number(self.st[].cap)))
+            var e = node_id(Int(id))
+            self.st[].set_node(e, kind, a, b, c)
+            return e
         Self._in_order(self.v32, self.next_e, id)
         var idx = self.st[].count
         if idx >= self.st[].cap:
@@ -1142,9 +1168,9 @@ struct Parser[PAR: Bool](Movable):
         if not self.v32:
             if not _bind(self.expr_map, id, UInt32(idx), "Expr", self.max_id):
                 self._bind_hi(2, id, UInt32(idx), "Expr")
-        elif UInt64(idx) != id:
+        elif idx != node_id(Int(id)):
             raise Error("decline: expression ids and nodes differ")
-        self.st[].count += 1
+        self.st[].count += NODE_STEP
         self.st[].set_node(idx, kind, a, b, c)
         try:
             self.st[].finish(idx)
@@ -1518,10 +1544,10 @@ struct Parser[PAR: Bool](Movable):
         var pos = start
         ref st = self.st[]
         var next = Int(self.next_e)
-        if st.count != next or next < 10:
+        if st.count != node_id(next) or next < 10:
             return pos
         # a line here has at least 35 bytes, so ids stay below the limits
-        var stop = min(self.size - 256, pos + 35 * (min(st.cap, 1_000_000_000) - next - 1))
+        var stop = min(self.size - 256, pos + 35 * (min(node_number(st.cap), 1_000_000_000) - next - 1))
         if pos > stop:
             return pos
         if self.id_of != UInt64(next):
@@ -1529,10 +1555,10 @@ struct Parser[PAR: Bool](Movable):
                 self.ie_text += self.ie_one
             else:
                 self._spell_ie(UInt64(next))
-        if st.cp_done < next:
-            add_copies(self.st, next)
+        if st.cp_done < node_id(next):
+            add_copies(self.st, node_id(next))
         if next + 110 >= (1 << st.cp_log2):
-            grow_copies(self.st, next)
+            grow_copies(self.st, node_id(next))
         if self.id_len > 9:
             return pos
         # 10 lines of a run have less than 1,200 bytes
@@ -1553,7 +1579,7 @@ struct Parser[PAR: Bool](Movable):
                     q = self._binder_line(pos, next, self.ie_text)
                 if q == 0:
                     break
-                CopyTable(self.st).fill(st.rep_words, st.masks, node_ptr().unsafe_bitcast[UInt64](), next)
+                CopyTable(self.st).fill(node_id(next))
                 next += 1
                 self._next_text(next)
             pos = q
@@ -1562,8 +1588,8 @@ struct Parser[PAR: Bool](Movable):
         var n = next - Int(self.next_e)
         self.next_e = UInt64(next)
         self.id_of = UInt64(next)
-        st.count = next
-        st.cp_done = next
+        st.count = node_id(next)
+        st.cp_done = st.count
         self.line_no += n
         self.lines += n
         self.fast_lines += n
@@ -1582,7 +1608,7 @@ struct Parser[PAR: Bool](Movable):
         if self.tables == 0 or not self.te.defined or next < 10 or pos > end:
             return pos
         # a line here has at least 35 bytes, so ids stay below the limits
-        end = min(end, pos + 35 * (min(self.st[].cap, 1_000_000_000) - next - 20))
+        end = min(end, pos + 35 * (min(node_number(self.st[].cap), 1_000_000_000) - next - 20))
         if pos > end:
             return pos
         if self.id_of != UInt64(next):
@@ -1629,8 +1655,8 @@ struct Parser[PAR: Bool](Movable):
 
     @no_inline
     def _app_line(self, pos: Int, next: Int, text: Bytes32) -> Int:
-        """Read the app line at pos into node `next`, whose id is the one in
-        text. Returns where the line ends, or 0."""
+        """Read the app line at pos into the node of line `next`, whose id is
+        the one in text. Returns where the line ends, or 0."""
         var p = self.p
         if not _is16['{"app":{"arg":'](p, pos):
             return 0
@@ -1646,7 +1672,7 @@ struct Parser[PAR: Bool](Movable):
         if not _same_under(p, r + m, text, self.ie_mask) or max(a, b) >= UInt64(next):
             return 0
         ref st = self.st[]
-        put_loaded[E_APP](node_ptr(), st.masks, next, a, b)
+        put_loaded[E_APP](node_ptr(), st.masks, node_id(next), UInt64(node_id(Int(a))), UInt64(node_id(Int(b))))
         return r + m + self.id_len + 9
 
     @no_inline
@@ -1656,8 +1682,8 @@ struct Parser[PAR: Bool](Movable):
         to a multiple of 100, or to one of the 10 lines after `end`. Returns
         where the last one ends, and leaves `node` at the next node.
 
-        A node's number is held 4 times as large in the vectors and 8 times as
-        large in `at`, to serve as an offset."""
+        The vectors hold 8 times the numbers, and `at` holds 8 times the
+        node's id, to serve as an offset."""
         var line = self.p.unsafe_offset(start)
         var past = self.p.unsafe_offset(end)
         var to = TermTables(self.st)
@@ -1675,12 +1701,13 @@ struct Parser[PAR: Bool](Movable):
         var text = self.ie_text
         var one = self.ie_one
         var whole = self.next_mask
-        var at = 8 * node
+        var at = 8 * node_id(node)
         # the greatest number that a line may name; the other two do not count
-        var most = SIMD[DType.int32, 4](Int32(4 * node - 4), Int32(4 * node - 4), Int32.MAX, Int32.MAX)
+        var most = SIMD[DType.int32, 4](Int32(8 * (node - 1)), Int32(8 * (node - 1)), Int32.MAX, Int32.MAX)
         # The text of an id is made from that of the id before, up to the next
         # that ends in 0.
-        self.ten = 8 * (node - node % 10 + 10)
+        self.ten = 8 * node_id(node - node % 10 + 10)
+        self.hundred = 8 * node_id(node - node % 100 + 100)
         var app = _is16['{"app":{"arg":'](line, 0)
         var done = False
         while not done:
@@ -1701,9 +1728,9 @@ struct Parser[PAR: Bool](Movable):
                         to.put_raw(at, E_APP, ab)
                     else:
                         to.put_app(at, ab)
-                    at += 8
+                    at += 8 * NODE_STEP
                     text += one
-                    most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                    most += SIMD[DType.int32, 4](8, 8, 0, 0)
                     if at == self.ten:
                         done = self._ten(at, line > past, text)
                         if done:
@@ -1718,9 +1745,9 @@ struct Parser[PAR: Bool](Movable):
                     to.put_raw(at, E_APP, ab)
                 else:
                     to.last_app(at, ab)
-                at += 8
+                at += 8 * NODE_STEP
                 text += one
-                most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                most += SIMD[DType.int32, 4](8, 8, 0, 0)
                 if at == self.ten:
                     done = self._ten(at, line > past, text)
                 break
@@ -1760,7 +1787,7 @@ struct Parser[PAR: Bool](Movable):
                 var both = picked.slice[16]() | picked.slice[16, offset=16]()
                 var values = _two_values2(both.join(llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](z, t.pick).slice[16]()))
                 values += l.add.join(t.add)
-                var name_most = SIMD[DType.int32, 4](Int32.MAX, Int32(4 * self.next_n - 4), Int32.MAX, Int32.MAX)
+                var name_most = SIMD[DType.int32, 4](Int32.MAX, Int32(8 * self.next_n - 8), Int32.MAX, Int32.MAX)
                 bad |= bitcast[DType.uint8, 32](
                     values.gt(min(most, name_most).join(most)).select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0))
                 )
@@ -1779,29 +1806,29 @@ struct Parser[PAR: Bool](Movable):
                 line = tail
                 comptime if Self.PAR:
                     var ab = SIMD[DType.int32, 4](values[4], values[0], 0, 0)
-                    to.put_raw(at, E_PI if is_pi else E_LAM, ab)
+                    to.put_raw(at, UInt32(E_PI) if is_pi else E_LAM, ab)
                 else:
                     to.put_binder(at, is_pi, values.slice[4, offset=4](), values.slice[4]())
-                at += 8
+                at += 8 * NODE_STEP
                 text += one
-                most += SIMD[DType.int32, 4](4, 4, 0, 0)
+                most += SIMD[DType.int32, 4](8, 8, 0, 0)
                 if at == self.ten:
                     done = self._ten(at, line > past, text)
                     if done:
                         break
-        node = at >> 3
+        node = node_number(at >> 3)
         self.ie_text = text
         return Int(line) - Int(self.p)
 
     @always_inline
     def _ten(mut self, at: Int, past: Bool, mut text: Bytes32) -> Bool:
-        """Carry in the text of the id at / 8, a multiple of 10. Whether
+        """Carry in the text of the node at `at`, whose number is a multiple of 10. Whether
         _term_lines has to end there."""
-        if past or at % 800 == 0:
-            text = self._carry(at >> 3, text)
+        if past or at == self.hundred:
+            text = self._carry(node_number(at >> 3), text)
             return True
         text += self.ie_ten
-        self.ten = at + 80
+        self.ten += 80 * NODE_STEP
         return False
 
     @no_inline
@@ -1834,7 +1861,7 @@ struct Parser[PAR: Bool](Movable):
             if l == NONE:
                 return 0
             known[] = LevelText(us, l, self.st[].level_list_has_param(l))
-        self.st[].put_const(next, name, known[].list, known[].has_param)
+        self.st[].put_const(node_id(next), name, known[].list, known[].has_param)
         return q + n + 1 + self.ie_size
 
     @no_inline
@@ -2019,9 +2046,9 @@ struct Parser[PAR: Bool](Movable):
             return 0
         ref st = self.st[]
         if kind == E_LAM:
-            put_loaded[E_LAM](node_ptr(), st.masks, next, a, b)
+            put_loaded[E_LAM](node_ptr(), st.masks, node_id(next), UInt64(node_id(Int(a))), UInt64(node_id(Int(b))))
         else:
-            put_loaded[E_PI](node_ptr(), st.masks, next, a, b)
+            put_loaded[E_PI](node_ptr(), st.masks, node_id(next), UInt64(node_id(Int(a))), UInt64(node_id(Int(b))))
         return q
 
     @always_inline
@@ -3128,8 +3155,10 @@ def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) r
         if v < 0 or not doc.is_string(v):
             return
         var sp = doc.string_span(v)
-        for i in range(sp[0], sp[1]):
-            version += chr(Int(p[unsafe_offset=i]))
+        var text = List[UInt8]()
+        unescape(p, sp[0], sp[1], text)
+        for c in text:
+            version += chr(Int(c))
         keys = doc.num_fields(0)
     except:
         return

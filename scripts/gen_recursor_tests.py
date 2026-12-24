@@ -165,6 +165,19 @@ case("annotated_field", annotated(False), other=("outParam is not what Lean has"
 
 
 # ----------------------------------------------------------------------
+# many fields
+
+
+def many(f, change, what):
+    """T with 100 fields, the last of which is no type in the broken file."""
+    T = f.const("T")
+    block(f, [("T", f.type, [("T.c", f.pi(*[f.A] * 99, f.app(f.P, f.B if what else f.var(0)), T), 100)])])
+
+
+case("many_fields", many, type=("the last of 100 fields has a type error", None))
+
+
+# ----------------------------------------------------------------------
 # which fields are recursive
 
 

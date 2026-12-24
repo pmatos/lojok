@@ -252,9 +252,10 @@ constructor fields, because the type of the recursor is then checked in full
 ### D3: bignum arithmetic
 
 All arithmetic is Mojo. `lojok/nat.mojo` has the operations on values of one
-limb, addition, subtraction, comparison, the bitwise operations and shifts.
-`lojok/bignum.mojo` has multiplication, division, modulo, gcd and powers of
-larger ones, and `lojok/transform.mojo` the products of the largest.
+or two limbs in registers, addition, subtraction, comparison, the bitwise
+operations and shifts of larger ones.
+`lojok/bignum.mojo` has their multiplication, division, modulo, gcd and
+powers, and `lojok/transform.mojo` the products of the largest.
 
 M3 used libgmp for `bignum.mojo`'s part, because it cannot move the
 instruction count of a corpus. Measured with `--stats` (`nat_ops`,
@@ -305,8 +306,10 @@ it is faster. Instructions per operation, result allocation included
   here, and less in GMP, so the gap grows with the size.
 
 A wrong digit could make lojok accept a wrong proof. `scripts/test_nat.py`
-checks 45,905 results against Python's integers, with operands chosen to
+checks 297,398 results against Python's integers, with operands chosen to
 reach the rare carries and quotient corrections; pre-commit and CI run it.
+Where the operation also exists in one or two registers, that result is
+checked too.
 During development, 20 million random cases also agreed with GMP.
 
 ## Verification

@@ -27,7 +27,7 @@ from lojok.kernel import TypeChecker, TMP_BLOCK, intern_name
 from lojok.level import SPtr, mk_param, is_equivalent, is_geq, is_not_zero, normalizes_to_zero
 from lojok.names import mk_name_str, name_append_after
 from lojok.store import (
-    NONE, NONDEP_INFO, MASK_WIDE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES,
+    KIND_BITS, NONE, NONDEP_INFO, MASK_WIDE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES,
     E_PROJ,
 )
 
@@ -194,8 +194,8 @@ struct Quick(Movable):
                 return False
             var x = s[].node(t)
             var y = s[].node(e)
-            var k = x.info & 0xF
-            if k != (y.info & 0xF):
+            var k = x.info & KIND_BITS
+            if k != (y.info & KIND_BITS):
                 return False
             if k == E_APP:
                 if not self.lifted(x.b, y.b, under, l):
@@ -247,7 +247,7 @@ struct Quick(Movable):
 
     def is_var(self, e: UInt32, i: Int) -> Bool:
         var x = self.s[].node(e)
-        return (x.info & 0xF) == E_BVAR and Int(x.a) == i
+        return (x.info & KIND_BITS) == E_BVAR and Int(x.a) == i
 
     def vars_down(self, e0: UInt32, n: Int, last: Int) -> UInt32:
         """f, if e0 is f applied to n variables whose numbers go down by one

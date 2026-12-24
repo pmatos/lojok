@@ -35,7 +35,7 @@ from lojok.prelude import inspect
 from lojok.quick import quick_block
 from lojok.quot import add_quot, check_quot
 from lojok.replay import needs_replay, replay_plan
-from lojok.store import Store, NONE
+from lojok.store import Store, NODE_STEP, NONE
 from lojok.threads import Pool, CHECKER_STACK_BYTES, nap_us
 
 comptime OK = 0
@@ -679,7 +679,7 @@ def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Boo
     o.reason = tc.reason
     o.unverified_fail = tc.read_unverified and not tc.unknown
     tc.end_block()
-    o.peak = s[].count - mark.count
+    o.peak = (s[].count - mark.count) // NODE_STEP
     if tc.keep_scratch:
         tc.keep_scratch = False
         ids_len = len(env[].ids)
@@ -935,7 +935,7 @@ def _par_worker(ctx: Int, t: Int):
             o = Outcome(ERROR)
             o.err = String(e)
         if o.peak > DROP_NODES:
-            tc[].s[].drop_scratch_above(base + DROP_NODES, base + o.peak)
+            tc[].s[].drop_scratch_above(base + DROP_NODES * NODE_STEP, base + o.peak * NODE_STEP)
             tc[].s[].shrink_scratch_table(2 * DROP_NODES)
         var st = o.status
         outs.unsafe_offset(i)[] = o^
@@ -1018,7 +1018,6 @@ def check_env(
     var eng = String(getenv("LOJOK_ENGINE"))
     tc.engine = 0 if eng == "ref" else (2 if eng == "both" else 1)
     tc.fast_log = getenv("LOJOK_FAST_LOG").byte_length() > 0
-    s[].track_masks = False
     if only.byte_length() == 0 and needs_replay(s, env, tc):
         if search != 0:
             Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].join()
@@ -1175,7 +1174,7 @@ def _check_parallel[V: Bool](
     var loaded = s[].count
     var w = max(min(threads, len(tasks)), 1)
     var runs = _task_runs(len(tasks), w)
-    var region = (s[].limit - loaded) // (w + 1)
+    var region = (s[].limit - loaded) // (w + 1) // NODE_STEP * NODE_STEP
     # the workers' stores share the names, so they are made first: the main
     # thread's copy then holds every name a worker can see, with the same id
     var stores = List[Store](capacity=w)

@@ -5,7 +5,8 @@ The [Lean Kernel Challenge](https://competition.sair.foundation/competitions/lea
 instructions the official kernel needs to check them. lojok cannot enter,
 because every submission is measured with the official Lean 4.37.0 kernel.
 Its nine problems are still useful here: four of them make the kernel
-compute, which mathlib rarely does.
+compute, which mathlib rarely does. Without the reading of the file, lojok
+needs between 5% and 47% of the official kernel's instructions on them.
 
 ## Generate and run
 
@@ -33,6 +34,69 @@ challenge ranks. Everything else includes reading the file.
 Four problems need a cached Mathlib subset. `ggm`, `ot-complete` and
 `shamir-bgw` download the full Mathlib cache and compile CSLib modules,
 which brings `build/challenge/` to about 13 GB.
+
+## Results on 2026-12-24
+
+Callgrind counts at `-j 1`, profile-guided `x86-64-v3` builds, with the
+problem's `base` subtracted, so without reading the file. "Before" is
+commit `7faf9aa`.
+
+| Case | official | lojok before | lojok | Change | lojok / official |
+|---|---:|---:|---:|---:|---:|
+| tau T1-0 | 569 M | 163 M | 127 M | −22% | 0.22 |
+| tau T2-0 | 3,161 M | 942 M | 741 M | −21% | 0.23 |
+| tau T3-0 | 17,221 M | 4,091 M | 3,253 M | −20% | 0.19 |
+| bell B1-0 | 752 M | 311 M | 270 M | −13% | 0.36 |
+| bell B2-0 | 2,264 M | 1,161 M | 1,051 M | −9% | 0.46 |
+| bell B3-0 | 9,448 M | 4,773 M | 4,413 M | −8% | 0.47 |
+| divisorsum D1-0 | 111 M | 26 M | 13 M | −48% | 0.12 |
+| divisorsum D2-0 | 1,077 M | 393 M | 125 M | −68% | 0.12 |
+| divisorsum D3-0 | 10,705 M | 3,925 M | 1,229 M | −69% | 0.11 |
+| keccak256 H1-0 | 570 M | 59 M | 28 M | −53% | 0.05 |
+| keccak256 H2-0 | 3,747 M | 446 M | 185 M | −59% | 0.05 |
+| keccak256 H3-0 | 58,233 M | 6,972 M | 2,905 M | −58% | 0.05 |
+
+`base` alone (tau / bell / divisorsum / keccak256) takes 176 M / 430 M / 161 M / 192 M
+in lojok and 632 M / 7,043 M / 387 M / 815 M in the official kernel.
+
+The profiles of the old version showed little arithmetic on Keccak-256 and
+divisorsum. Most of the work was making values: every operation on small
+numbers became an application in the tables that make values unique, then a
+lookup in the caches, then a result. What changed:
+
+- **Numbers below 2^64 lie in their value's record**, not in the pool of
+  limbs, and are computed in one register. Operations on numbers below 2^128
+  use two, without lists of limbs. The general code gets only results that
+  don't fit.
+- **Operations on known numbers are computed at once.** When an operation is
+  about to be applied to numbers, or to values already known to reduce to
+  numbers, the result takes the place of the application. That skips
+  the application's arguments, record and entries in the caches. It is the
+  value that `reduce_nat` would give later. It never takes more than a few
+  steps: powers, shifts and products that don't fit 64 bits are left as they
+  are. Numbers that Lean may refuse to compute go to the reference engine.
+- **Recursors read literals directly**, as zero or as the successor of the
+  number before, without building `Nat.succ n`.
+- **The results of derived rules are compiled.** Before, each use of a rule
+  walked its result and replaced the variables, with a memo in a hash table.
+  Now the result is turned once into a short list of operations that build
+  it, each shared part once, and a use runs the list. No memo is left. This
+  saved 6 to 13% on Keccak-256 and divisorsum.
+- **Fields of a structure whose definition has more than 16 `let`s** are not
+  computed one by one, because each would evaluate all the `let`s again. This
+  is the round function of Keccak-256.
+- **Squares** of 8 limbs or more are computed as squares, with about half the
+  products. That saved 16% of tau T2-0 in builds without a profile.
+
+On tau and bell about 60% of the rest is the transforms that multiply large
+numbers. On Keccak-256 and divisorsum it is evaluation spread over many
+functions.
+
+`scripts/gen_number_tests.py` writes proofs about numbers around 2^32, 2^64
+and 2^128, 37 of them wrong by an overflow, a shift by the full width or a
+mixed-up literal. leanchecker 4.38.0-rc1 agrees with lojok on all of them.
+All 72 variants of the 24 cases whose expected answer is off by 1, −1 or
+2^64 are rejected.
 
 ## Results on 2026-12-22
 

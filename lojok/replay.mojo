@@ -15,7 +15,7 @@ from lojok.inductive import IndDecl, IndFlags
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
 from lojok.names import name_is_prefix_of
-from lojok.store import NONE, N_NUM, BIG_NUM, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_PROJ
+from lojok.store import node_number, NONE, N_NUM, BIG_NUM, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_PROJ
 
 comptime _M: UInt64 = 0xC6A4A7935BD1E995
 
@@ -102,7 +102,7 @@ struct _Replay:
         self.pending = List[Bool](length=nn, fill=False)
         self.n_dummy = tc.n_inhabited_dummy
         self.dummy_type = mk_const(s, self.n_dummy, 0)
-        self.estamp = List[UInt32](length=s[].count, fill=0)
+        self.estamp = List[UInt32](length=s[].num_exprs(), fill=0)
         self.nstamp = List[UInt32](length=nn, fill=0)
         self.epoch = 0
         self.n_quot_mk = tc.n_quot_mk
@@ -250,9 +250,9 @@ struct _Replay:
         stack.append(e0)
         while len(stack) > 0:
             var e = stack.pop()
-            if self.estamp[Int(e)] == self.epoch:
+            if self.estamp[node_number(Int(e))] == self.epoch:
                 continue
-            self.estamp[Int(e)] = self.epoch
+            self.estamp[node_number(Int(e))] = self.epoch
             var k = self.s[].kind(e)
             if k == E_CONST:
                 self._name(self.s[].a(e), out)

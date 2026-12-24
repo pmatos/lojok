@@ -63,6 +63,118 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Fewer instructions for each step on 2026-12-24
+
+The engine takes the same steps as before on every file. This round only made
+each step cheaper, by reading the machine code of the functions that count
+most on mathlib and removing what they didn't need. Counts are DynamoRIO's
+(`inscount`), which are 3 to 5% below callgrind's, with a retrained profile:
+
+| File | main (e0d4500) | now | |
+|---|---:|---:|---:|
+| Mathlib | 105.90 G | 81.05 G | −23.5% |
+| Init | 6.00 G | 4.61 G | −23.1% |
+| p100k, the first part of mathlib | 11.01 G | 8.55 G | −22.4% |
+| m2, a slice of mathlib | 5.10 G | 3.96 G | −22.2% |
+| Lean's own library, not in the arena | 14.63 G | 11.77 G | −19.5% |
+
+Peak memory on mathlib goes from 9.1 to 9.6 GB.
+
+- **Ids say where a record is.** A value, closure, spine or environment is
+  named by its distance in words from a constant address, and a node by its
+  distance in units of 8 bytes. A dense number had to be multiplied by the
+  size of the record first. The caches index their slots by bytes for the
+  same reason.
+- **A node is one record of 32 bytes** with its mask, hash and first copy,
+  which were three more arrays. Its kind is a byte of its own, so one
+  instruction loads and tests it, and one bit each tells heads and binders.
+  An application's use count moved to its flags, and its `c` is its number of
+  arguments.
+- **One checker has a constant address** (`FastChecker.named`). With one
+  thread `self` is a constant, takes no register, and all fields and small
+  tables are at constant addresses. `claim` reserves the place at startup. If
+  something is there already, lojok starts itself again, as for the nodes.
+- **Faults leap.** Every call could raise, so each was followed by a test, and
+  none was a tail call. With one thread and without cache verification the
+  methods now raise `Never`, and a fault jumps from where it happens to the
+  method that catches it (`_leap`, `_land`), with LLVM's
+  `eh.sjlj.setjmp`. Only the five methods named `_try_` catch faults, and each
+  restores what it changed. The other builds raise as before. What they run
+  may write only to the checker until it is done, not to an argument from
+  outside: LLVM may keep such an argument's fields in registers during a
+  call that cannot see it, and a leap loses them. A list that had grown was
+  then freed twice (`tests/recursors/many_fields_type`).
+- **Calling conventions.** Functions that call each other deeply saved and
+  restored six registers each time. `scripts/call_conventions.py` gives 22 of
+  them LLVM's `preserve_none`. They were chosen one at a time by count.
+- **`scripts/sink_addresses.py`** also moves the shift of an index next to its
+  use now, so that one load takes base, index, scale and constant.
+- **The cache of binder locals** (`cltab`) is eight times larger with one
+  thread, 128 MB. That saves 1.2% on mathlib. No other cache gains from more
+  room there.
+
+Tried without a gain: a profile trained on mathlib itself, other late LLVM
+passes (jump threading, GVN, early CSE, correlated propagation, dead store
+elimination), LLVM's settings for splitting live ranges and for scheduling,
+and `preserve_most`.
+
+A few hazards for later changes. The ids of environments go past 2^31, so no
+tag fits in their top bit: tables that need one add a small number to the id,
+which no other environment has. The caches with `TERMS` take an all-zero slot
+for empty, so their first key must never be 0. A hash of 32 bits by one crc32
+step (`LOW2`) spreads badly when the first key is below 2^32.
+
+### Proofs under many binders on 2026-12-24
+
+LNSym's `AESHWEncryptProgram.aes_hw_encrypt_program_run_60` used up the fast
+engine's 2^26 steps and went to the reference engine: 34 G instructions with
+what it depends on. It checks 60 steps of a program one after the other, under
+up to 210 binders. It had two problems.
+
+- `zeta` puts a redex's argument for its variable `x` into the type of the
+  redex's body. It walked through everything in the type that contains any
+  local, a million values each time, to find `x` in a few of them. Values and
+  environments that were made before `x` can't contain it, so they are left
+  out now. Once a walk for one local took more than 4,096 steps, values also
+  remember that they lack it (`VRec.lacks`, for up to 16 locals a session).
+- The mask of a term's loose variables is exact below 63 only, so a term that
+  reads a variable further out was never trimmed to what it reads. Each new
+  binder around it then made it another term, which was inferred and evaluated
+  again, eight times as often at each stage of this proof. `_far_reads` finds the
+  exact variables of such a term, and `trim` and `same_values` use them.
+
+Environments are trimmed 31 slots at a time, and each block is remembered.
+Terms that differ by a binder share the blocks further out. With one lookup
+for the whole environment instead, lean4lean needed 8% more instructions than
+before the change; its proofs trim 460,000 environments of about 180 slots.
+
+Trimming to far variables costs more than it saves in ordinary declarations.
+So it starts only after 65,536 steps in a declaration (`WIDE_STEPS`;
+`LOJOK_X_WIDE` changes it). Doing it always costs 3% on Lean's library. The
+verify modes always do it.
+
+Instructions in G, callgrind, one thread, build with the profile retrained on
+m2:
+
+| file | main (007723b) | this change | diesis 1.6.0 |
+|---|---|---|---|
+| m2 (mathlib slice) | 5.299 | 5.310 | |
+| Lean's library | 15.10 | 15.02 | 19.36 |
+| lean4lean | 22.21 | 22.34 | 25.60 |
+| LNSym | 56.35 | 17.94 | 24.82 |
+| 120 Compfiles problems | 16.58 | 16.74 | 19.79 |
+
+Without a profile m2 goes from 6.141 to 6.076 G. So the 0.2% there most likely
+come from what the compiler inlines. Two other ways to write the changed
+part of `same_values` gave 5.314 and 5.352 G.
+
+`tests/deep` has 178 exports for both changes, made by `Gen.lean` there.
+Of 22 faults put into the new code one at a time, 19 give a wrong accept there
+with `LOJOK_X_WIDE=0`. The other three change no result: two only trim less,
+and `zeta_env` may lose `z_met` when it finds nothing.
+The verify modes look for the local again in values said to lack it, and
+compute the far variables again without masks.
+
 ### Inductive types on 2026-12-24
 
 Checking inductive blocks took 3.8 G of mathlib's instructions in a build
@@ -96,6 +208,19 @@ Whole runs of the profile-guided build, counted by DynamoRIO:
 The version before takes 107.01 G on mathlib if its profile is trained
 again, so 1.9% come from this change.
 
+On top of the [cheaper steps](#fewer-instructions-for-each-step-on-2026-12-24), both with their own trained profile:
+
+| | Before | Comparing | |
+|---|---:|---:|---:|
+| m2 | 3.965 G | 3.752 G | -5.4% |
+| slice of mathlib | 8.550 G | 8.181 G | -4.3% |
+| `Init` | 4.609 G | 4.526 G | -1.8% |
+| mathlib | 81.060 G | 79.024 G | -2.5% |
+
+Every entry point must reach the engine by `FastChecker.named`. Two that made
+a pointer from `tc.fast` hid its constant address from LLVM, and each hot
+function took 2 to 10% more instructions.
+
 What is left of the blocks' cost on mathlib is the check of the constructors'
 types (176 M) and of the recursors' types (157 M). About 40 blocks of
 `CategoryTheory`, such as `Presieve`, have a type that must be unfolded to
@@ -115,6 +240,32 @@ the wrong rule was applied the same way when a hit was computed again.
 It was found by changing proofs of projects that nothing here was tuned on
 (Lean's own `Lean` library, lean4lean, LNSym and Compfiles) at random and
 comparing each verdict with the official kernel's.
+
+### Number paths on 2026-12-24
+
+The changes for arithmetic-heavy proofs in
+[lean-kernel-challenge.md](lean-kernel-challenge.md) also run on mathlib,
+which computes little. Counted with callgrind at `-j 1`, against commit
+`7faf9aa`, each with a profile trained on m2:
+
+| Corpus | Before | After | Change |
+|---|---:|---:|---:|
+| init | 6.43 G | 6.36 G | −1.1% |
+| m2 | 5.34 G | 5.33 G | 0.0% |
+| mathlib | 107.8 G | 107.5 G | −0.3% |
+
+A gain this small can be register allocation, so all this shows is that
+mathlib isn't slower.
+
+A profile trained on m2 and three arithmetic cases saves another 1 to 6% on
+those, but costs 0.3% on m2 and 0.2% on init (measured before the changes of
+"Less memory" below). The arena ranks by mathlib, so the profile stays trained
+on m2 alone.
+
+Tried and rejected: replacing a variable's value by its number, once known,
+when a rule fires. It turned more operations into numbers at once, but terms
+that differ only in how far they are computed were no longer shared, and
+Keccak-256 H2-0 rose from 584 M to 861 M.
 
 ### Longer sessions on 2026-12-23
 
@@ -166,6 +317,42 @@ description in the arena. Its other ideas on that list give nothing here:
   large bitwise operations. Multiplying large numbers is 0.6%.
 - Exact keys for comparisons, and keys for short substitutions without a copy:
   lojok has both. A substitution's levels are compared in place.
+
+### Compiled rules on 2026-12-24
+
+Proofs by computation (`omega`, `grind`, `decide`) take about 6% of the
+instructions on p100k, the first 100,000 declarations of mathlib. In the
+heaviest `omega` proof 91% of the comparison steps occur only once, so a
+better memo has little to save there. The work is many small reductions, and
+30% of it was using derived rules: `subst` walked the result of a rule each
+time, looking up each variable in a list and each part in a memo.
+
+A rule's result is now compiled when the rule is derived (`compile_leaf`):
+into a list of operations that make its open parts in order, each shared part
+once. Their operands are values, or the numbers of registers with the rule's
+variables and earlier results. `fire` puts the arguments and the fields of
+matched constructors into registers on the stack and runs the list. The memo
+and the lists of variables are gone. Also, a recursor whose major premise is
+already a constructor no longer looks up whether its type has structure eta.
+
+| Instructions, `-j 1`, PGO | Before | After | Change |
+|---|---:|---:|---:|
+| init | 6.405 G | 6.140 G | −4.1% |
+| m2 | 5.343 G | 5.299 G | −0.8% |
+| mathlib (DynamoRIO, the others callgrind) | 107.1 G | 105.4 G | −1.6% |
+
+keccak256 and divisorsum in `docs/lean-kernel-challenge.md` take 6 to 13%
+less. Tried without gain: rules after 8 or 16 unfoldings instead of 32, and
+at most 2 or 5 nested case splits instead of 3.
+
+`LOJOK_FAST_VERIFY_RULES=1` compared every use with plain unfolding on m2,
+init, p100k, std and mathlib, also in a build with `-D LOJOK_HOT=1`, which
+derives a rule at the first unfolding: about 142,000 rules and 2.3 million
+uses on mathlib, no mismatch. `--verify-shallow 1` and `--verify-fresh 1`
+find none on the same five files either. Of three faults planted in the
+compiler, only one showed: an environment taken for a value with the same number. Taking a
+closure for such a value, or not comparing the levels of a matched
+constructor, changed no result on m2, init or the test files.
 
 ### Less memory on 2026-12-23
 
@@ -319,7 +506,7 @@ for the compiler. The rest is in the steps that are now left out.
   list of tokens and compares keys only when their fingerprints collide.
 - **Compiled code** (4% of m2). The tables lie at constant distances from
   the checker, so an access needs no pointer from memory. The nodes start at
-  address 0x60000000 for the same reason. If something is mapped there
+  a constant address for the same reason. If something is mapped there
   already, which the allocator's random addresses cause now and then, lojok
   starts itself again for a new layout, up to 20 times. `pgo.sh` switches off
   workarounds for processor quirks that add instructions, runs two late LLVM
@@ -1067,7 +1254,8 @@ trained.
 Since the sixth round `scripts/pgo.sh` builds for x86-64-v3 on every machine
 that can run it. Mojo's library picks vector widths by processor, and on one
 with AVX-512 over 50 functions no longer matched the profile. The script also
-passes the optimised IR through `scripts/sink_addresses.py` before `llc`. Set
+passes the optimised IR through `scripts/sink_addresses.py` and
+`scripts/call_conventions.py` before `llc`. Set
 `MOJO_FLAGS="--debug-level line-tables"` to profile the result, but not to
 count it: line tables change the code of about 50 functions.
 
@@ -1274,7 +1462,8 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   substitution, so a leaf instantiated at arguments that pass the guards
   is a reduct of the call. K-like and structure eta reductions on open
   majors are disabled while deriving, because the slots have no real
-  types. `LOJOK_FAST_VERIFY_RULES=1` compares every fire with plain
+  types. Since 2026-12-24 the leaves are compiled: see "Compiled rules"
+  below. `LOJOK_FAST_VERIFY_RULES=1` compares every fire with plain
   unfolding: 247,380 fires on init with an earlier build, no mismatch.
   On 2026-11-28 it ran on mathlib with the final code: a disagreeing
   fire raises and falls back to the reference engine, and there were no

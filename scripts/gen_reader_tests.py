@@ -124,3 +124,10 @@ for n, v in enumerate(("[]", "1", '"meta"', "null", "{}")):
     emit("first_line_%d" % n, 0, v, False, "the first line has no meta")
     if EVERYTHING or n < 3:
         emit("line_%d" % n, 3, v, False, "a line that is no record")
+# Lean decodes the version and the keys that lead to it like any other string.
+VERSION = '"format":{"version":"3.2.0"}'
+assert VERSION in lines[0]
+for n, v in enumerate((
+    '"format":{"version":"\\u0033.2.0"}', '"format":{"version":"3\\u002e2.\\u0030"}', '"form\\u0061t":{"\\u0076ersion":"3.2.0"}',
+)):
+    emit("version_%d" % n, 0, lines[0].replace(VERSION, v), True, "the header has %s" % v)
