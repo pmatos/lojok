@@ -82,14 +82,15 @@ comptime _MADV_HUGEPAGE = 14
 comptime _MADV_POPULATE_WRITE = 23
 
 
-def reserve(bytes: Int) raises -> Int:
+def reserve(bytes: Int, huge: Bool = True) raises -> Int:
     """Reserve `bytes` of zeroed address space. Pages cost memory only once
     they are touched. Asks for 2 MB pages, which take one page fault instead
-    of 512; without them the memory works the same."""
+    of 512; without them the memory works the same. huge=False is for memory
+    of which only scattered bits are used."""
     var addr = syscall(Sys.MMAP, 0, bytes, _PROT_RW, _MAP_ANON_NORESERVE, -1)
     if addr < 0:
         raise Error("resource: cannot reserve memory")
-    if bytes >= (1 << 21):
+    if huge and bytes >= (1 << 21):
         _ = syscall(Sys.MADVISE, addr, bytes, _MADV_HUGEPAGE)
     return addr
 

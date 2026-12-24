@@ -13,8 +13,9 @@ A node is 16 bytes. `info` packs the kind (4 bits), flags (7 bits) and loose
 bound-variable range (21 bits); `a`, `b`, `c` are operands (see the E_*
 kinds). Binder names and binder info are not stored: the kernel never looks
 at them. `hashes` holds a structural hash per node that does not depend on
-id assignment. App, binder, let and projection nodes get theirs when
-hash() first asks (0 means not yet), also while threads share the store.
+id assignment. A node gets its own when hash() first asks (0 means not yet),
+also while threads share the store. Few nodes ever do, so only the pages of
+those take memory.
 """
 
 from std.atomic import Atomic, Ordering
@@ -191,14 +192,15 @@ struct Names(Copyable, Movable):
     var n_kind: List[UInt8]
     var n_parent: List[UInt32]
     var n_off: List[UInt32]
+    """For a string its place in n_bytes, for a number its low half (num)."""
     var n_len: List[UInt32]
-    var n_num: List[UInt64]
+    """For a string its length, for a number its high half."""
     var n_hash: List[UInt32]
     var n_bytes: List[UInt8]
     var n_table: IdTable
     var frozen: Bool
     var big_nums: List[String]
-    """Decimal digits of the numeric components from BIG_NUM up: n_num holds
+    """Decimal digits of the numeric components from BIG_NUM up: num is
     BIG_NUM + their index here."""
 
     def __init__(out self, capacity: Int):
@@ -206,12 +208,16 @@ struct Names(Copyable, Movable):
         self.n_parent = [NONE]
         self.n_off = [UInt32(0)]
         self.n_len = [UInt32(0)]
-        self.n_num = [UInt64(0)]
         self.n_hash = [fold(mix(0, 0x4E414D45))]
         self.n_bytes = List[UInt8]()
         self.n_table = IdTable(capacity)
         self.frozen = False
         self.big_nums = List[String]()
+
+    @always_inline
+    def num(self, id: Int) -> UInt64:
+        """The number of a numeric component."""
+        return UInt64(self.n_off.unsafe_get(id)) | (UInt64(self.n_len.unsafe_get(id)) << 32)
 
     def num_text(self, v: UInt64) -> String:
         """The decimal digits of numeric component v."""
@@ -220,7 +226,7 @@ struct Names(Copyable, Movable):
         return String(v)
 
     def big_num(mut self, digits: String) -> UInt64:
-        """The n_num value of a component from BIG_NUM up (canonical digits)."""
+        """The num of a component from BIG_NUM up (canonical digits)."""
         for i in range(len(self.big_nums)):
             if self.big_nums[i] == digits:
                 return BIG_NUM + UInt64(i)
@@ -312,18 +318,17 @@ def put_loaded[kind: UInt32](
 
 
 struct Reps(TrivialRegisterPassable):
-    """For each loaded node the first one that it is a copy of, in the high
-    half of a word whose low half is 0, as copies.mojo uses it."""
+    """For each loaded node the first one that it is a copy of."""
 
-    var words: Pointer[UInt64, MutUntrackedOrigin]
+    var words: Pointer[UInt32, MutUntrackedOrigin]
 
     @always_inline
-    def __init__(out self, words: Pointer[UInt64, MutUntrackedOrigin]):
+    def __init__(out self, words: Pointer[UInt32, MutUntrackedOrigin]):
         self.words = words
 
     @always_inline
     def __getitem__(self, *, unsafe_offset: Int) -> UInt32:
-        return self.words.unsafe_bitcast[UInt32]()[unsafe_offset=2 * unsafe_offset + 1]
+        return self.words[unsafe_offset=unsafe_offset]
 
 
 struct Store(Movable):
@@ -363,7 +368,11 @@ struct Store(Movable):
     var reps: Reps
     """Filled once copies.find_copies has run."""
     var num_reps: Int
-    var reps_cap: Int
+    var rep_words: Pointer[UInt64, MutUntrackedOrigin]
+    """The same while one thread loads, in the high half of a word whose low
+    half is 0. find_copies packs them into reps, in place."""
+    var rep_bytes: Int
+    """The size of the memory of reps or rep_words, 0 before there is any."""
     var cp_tab: Pointer[UInt64, MutUntrackedOrigin]
     """The table of copies.mojo, while it is open."""
     var cp_log2: Int
@@ -419,9 +428,10 @@ struct Store(Movable):
         self.hashes = Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling()
         self.masks = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
         self.track_masks = False
-        self.reps = Reps(Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling())
+        self.reps = Reps(Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling())
         self.num_reps = 0
-        self.reps_cap = 0
+        self.rep_words = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
+        self.rep_bytes = 0
         self.cp_tab = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
         self.cp_log2 = 0
         self.cp_done = 0
@@ -442,7 +452,7 @@ struct Store(Movable):
             release_pages(NODES_AT, expr_capacity * 16)
         else:
             reserve_at(NODES_AT, expr_capacity * 16)
-        self.hashes = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4))
+        self.hashes = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 4, huge=False))
         self.masks = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=reserve(expr_capacity * 8))
         self.track_masks = True
         # name 0 is anonymous, level 0 is zero, level list 0 is empty
@@ -488,7 +498,8 @@ struct Store(Movable):
         self.track_masks = False
         self.reps = fork_of.reps
         self.num_reps = fork_of.num_reps
-        self.reps_cap = 0
+        self.rep_words = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
+        self.rep_bytes = 0
         self.cp_tab = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
         self.cp_log2 = 0
         self.cp_done = 0
@@ -572,7 +583,6 @@ struct Store(Movable):
         self.nm[].n_parent.append(parent)
         self.nm[].n_off.append(UInt32(len(self.nm[].n_bytes)))
         self.nm[].n_len.append(UInt32(n))
-        self.nm[].n_num.append(0)
         self.nm[].n_hash.append(hash)
         self.nm[].n_bytes.extend(Span(unsafe_ptr=q, length=n))
         t[].slots.unsafe_set(slot, nid)
@@ -598,7 +608,7 @@ struct Store(Movable):
                 self.nm[].n_hash.unsafe_get(Int(id)) == hash
                 and self.nm[].n_kind.unsafe_get(Int(id)) == N_NUM
                 and self.nm[].n_parent.unsafe_get(Int(id)) == parent
-                and self.nm[].n_num.unsafe_get(Int(id)) == v
+                and self.nm[].num(Int(id)) == v
             ):
                 return id
             slot = (slot + 1) & t[].mask
@@ -610,9 +620,8 @@ struct Store(Movable):
         var nid = UInt32(len(self.nm[].n_kind))
         self.nm[].n_kind.append(N_NUM)
         self.nm[].n_parent.append(parent)
-        self.nm[].n_off.append(0)
-        self.nm[].n_len.append(0)
-        self.nm[].n_num.append(v)
+        self.nm[].n_off.append(UInt32(v & 0xFFFF_FFFF))
+        self.nm[].n_len.append(UInt32(v >> 32))
         self.nm[].n_hash.append(hash)
         t[].slots.unsafe_set(slot, nid)
         t[].count += 1
@@ -643,7 +652,7 @@ struct Store(Movable):
             if i != len(parts) - 1:
                 out += "."
             if self.nm[].n_kind[Int(n)] == N_NUM:
-                out += self.nm[].num_text(self.nm[].n_num[Int(n)])
+                out += self.nm[].num_text(self.nm[].num(Int(n)))
             else:
                 var o = Int(self.nm[].n_off[Int(n)])
                 var span = Span(self.nm[].n_bytes)[o : o + Int(self.nm[].n_len[Int(n)])]
@@ -778,17 +787,22 @@ struct Store(Movable):
     def __deinit__(deinit self):
         if self.owns_nodes and self.cap > 0:
             release(NODES_AT, self.cap * 16)
-            release(Int(self.hashes), self.cap * 4)
-            if self.reps_cap > 0:
-                release(Int(self.reps.words), self.reps_cap * 8)
-            if self.cp_log2 > 0:
-                release(Int(self.cp_tab), 24 << self.cp_log2)
+            self._release_beside()
 
     def leave_nodes(mut self):
         """Leave the nodes' place to another Store of the same capacity,
         made with `nodes_ready`. This one must not be used again."""
-        release(Int(self.hashes), self.cap * 4)
+        self._release_beside()
         self.owns_nodes = False
+
+    def _release_beside(self):
+        """Give back what is kept beside the nodes."""
+        release(Int(self.hashes), self.cap * 4)
+        release(Int(self.masks), self.cap * 8)
+        if self.rep_bytes > 0:
+            release(Int(self.reps.words), self.rep_bytes)
+        if self.cp_log2 > 0:
+            release(Int(self.cp_tab), 24 << self.cp_log2)
 
     def num_exprs(self) -> Int:
         return self.count
@@ -830,26 +844,60 @@ struct Store(Movable):
 
     @inline(.never)
     def _hash_lazy(self, e: UInt32) -> UInt32:
-        """Hash an app, lambda, pi, let or projection node that finish()
-        left at 0, operands first. Threads that share the store may do this
-        for the same node at once: they write the same value."""
+        """Hash a node, operands first. Threads that share the store may do
+        this for the same node at once: they write the same value."""
         var n = node_ptr()[unsafe_offset=Int(e)]
         var k = n.info & 0xF
         var h = mix(0xB0, UInt64(k))
-        var ha = self.hash(n.a)
-        if k == E_PROJ:
-            h = mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.b))))
-            h = mix(mix(h, UInt64(n.c)), UInt64(ha))
+        if k == E_APP or k == E_LAM or k == E_PI:
+            var ha = self.hash(n.a)
+            h = mix(mix(h, UInt64(ha)), UInt64(self.hash(n.b)))
+        elif k == E_CONST:
+            h = mix(mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.a)))), UInt64(self.ll_hash.unsafe_get(Int(n.b))))
+        elif k == E_BVAR or k == E_FVAR:
+            h = mix(h, UInt64(n.a))
         else:
-            var hb = self.hash(n.b)
-            h = mix(mix(h, UInt64(ha)), UInt64(hb))
-            if k == E_LET:
-                h = mix(h, UInt64(self.hash(n.c)))
-                if (n.info & (F_NONDEP << _FLAG_SHIFT)) != 0:
-                    h = mix(h, 1)
+            h = self._hash_other(h, n)
         var r = _nz(fold(h))
         Atomic[UInt32].store[ordering=Ordering.relaxed](self.hashes.unsafe_offset(Int(e)), r)
         return r
+
+    @inline(.never)
+    def _hash_other(self, h0: UInt64, n: Node) -> UInt64:
+        """_hash_lazy for the rarer kinds."""
+        var k = n.info & 0xF
+        var h = h0
+        if k == E_SORT:
+            h = mix(h, UInt64(self.l_hash.unsafe_get(Int(n.a))))
+        elif k == E_NAT:
+            h = self._nat_hash(h, n)
+        elif k == E_STR or k == E_BYTES:
+            var o = Int(self.str_off[Int(n.a)])
+            var len_ = Int(self.str_len[Int(n.a)])
+            h = mix(h, UInt64(len_))
+            for i in range(len_):
+                h = mix(h, UInt64(self.str_bytes[o + i]))
+        elif k == E_PROJ:
+            var ha = self.hash(n.a)
+            h = mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.b))))
+            h = mix(mix(h, UInt64(n.c)), UInt64(ha))
+        else:
+            var ha = self.hash(n.a)
+            var hb = self.hash(n.b)
+            h = mix(mix(mix(h, UInt64(ha)), UInt64(hb)), UInt64(self.hash(n.c)))
+            if (n.info & (F_NONDEP << _FLAG_SHIFT)) != 0:
+                h = mix(h, 1)
+        return h
+
+    def _nat_hash(self, h0: UInt64, n: Node) -> UInt64:
+        if n.b == 0:
+            return mix(h0, 0) if n.a == 0 else mix(mix(h0, 1), UInt64(n.a))
+        var o = Int(self.nat_off[Int(n.a)])
+        var len_ = Int(self.nat_len[Int(n.a)])
+        var h = mix(h0, UInt64(len_))
+        for i in range(len_):
+            h = mix(h, self.nat_limbs[o + i])
+        return h
 
     def hash_all(self, e0: Int, e1: Int):
         """Compute every hash still pending in [e0, e1)."""
@@ -868,13 +916,7 @@ struct Store(Movable):
         """set_node and finish for a constant with a level list that has a
         parameter or not."""
         node_ptr()[unsafe_offset=e] = Node(E_CONST | (F_LPARAM << _FLAG_SHIFT if has_param else 0), name, list, 0)
-        self.hashes[unsafe_offset=e] = self._const_hash(name, list)
         self.masks[unsafe_offset=e] = 0
-
-    @always_inline
-    def _const_hash(self, name: UInt32, list: UInt32) -> UInt32:
-        comptime H = mix(0xB0, UInt64(E_CONST))
-        return _nz(fold(mix(mix(H, UInt64(self.nm[].n_hash.unsafe_get(Int(name)))), UInt64(self.ll_hash.unsafe_get(Int(list))))))
 
     @always_inline
     def _info(self, kind: UInt32, flags: UInt32, lbr: UInt32) -> UInt32:
@@ -916,13 +958,12 @@ struct Store(Movable):
             var info = k | ((xa.info | xb.info) & (F_INHERITED << _FLAG_SHIFT)) | max(la, lb)
             if k == E_APP:
                 info |= APP_INFO
-            comptime H_APP = mix(0xB0, UInt64(E_APP))
-            comptime H_LAM = mix(0xB0, UInt64(E_LAM))
-            comptime H_PI = mix(0xB0, UInt64(E_PI))
-            # the hash waits until hash() asks for it: the fast engine
-            # never does
             node_ptr()[unsafe_offset=e] = Node(info, n.a, n.b, c)
-            self.hashes[unsafe_offset=e] = 0
+            # the hash waits until hash() asks for it: the fast engine never
+            # does. A loaded node's is 0 already, and storing that would use
+            # memory.
+            comptime if not loading:
+                self.hashes[unsafe_offset=e] = 0
             if self.track_masks:
                 var m: UInt64 = 0
                 if (info >> _LBR_SHIFT) != 0:
@@ -932,46 +973,31 @@ struct Store(Movable):
                     m = self._cmask(n.a, e) | mb
                 self.masks[unsafe_offset=e] = m
             return
-        self._finish_other(e)
+        self._finish_other[loading](e)
 
     @always_inline
     def _cmask(self, c: UInt32, e: Int) -> UInt64:
         return self.masks[unsafe_offset=Int(c)] if Int(c) < e else ~UInt64(0)
 
     @inline(.never)
-    def _finish_other(self, e: Int) raises NodeError:
+    def _finish_other[loading: Bool](self, e: Int) raises NodeError:
         var n = node_ptr()[unsafe_offset=e]
         var k = n.info & 0xF
         if k == E_COPY:
             node_ptr()[unsafe_offset=e] = node_ptr()[unsafe_offset=Int(n.a)]
-            self.hashes[unsafe_offset=e] = self.hashes[unsafe_offset=Int(n.a)]
             if self.track_masks:
                 self.masks[unsafe_offset=e] = self._cmask(n.a, e)
             return
-        var h = mix(0xB0, UInt64(k))
         var flags = UInt32(0)
         var lbr = UInt32(0)
-        if k == E_APP:
-            h = mix(mix(h, UInt64(self.hash(n.a))), UInt64(self.hash(n.b)))
-            flags = (self.flags(n.a) & F_INHERITED) | (self.flags(n.b) & F_INHERITED)
-            flags |= APP_INFO >> _FLAG_SHIFT
-            lbr = max(self.lbr(n.a), self.lbr(n.b))
-        elif k == E_LAM or k == E_PI:
-            h = mix(mix(h, UInt64(self.hash(n.a))), UInt64(self.hash(n.b)))
-            flags = (self.flags(n.a) & F_INHERITED) | (self.flags(n.b) & F_INHERITED)
-            lbr = max(self.lbr(n.a), self._under(n.b))
-        elif k == E_BVAR:
-            h = mix(h, UInt64(n.a))
+        if k == E_BVAR:
             lbr = n.a + 1
         elif k == E_FVAR:
-            h = mix(h, UInt64(n.a))
             flags = F_FVAR
         elif k == E_SORT:
-            h = mix(h, UInt64(self.l_hash.unsafe_get(Int(n.a))))
             if self.l_has_param.unsafe_get(Int(n.a)):
                 flags = F_LPARAM
         elif k == E_CONST:
-            h = mix(mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.a)))), UInt64(self.ll_hash.unsafe_get(Int(n.b))))
             if self.level_list_has_param(n.b):
                 flags = F_LPARAM
         elif k == E_LET:
@@ -982,40 +1008,20 @@ struct Store(Movable):
         elif k == E_PROJ:
             flags = (self.flags(n.a) & F_INHERITED)
             lbr = self.lbr(n.a)
-        elif k == E_NAT:
-            if n.b == 0:
-                if n.a == 0:
-                    h = mix(h, 0)
-                else:
-                    h = mix(mix(h, 1), UInt64(n.a))
-            else:
-                var o = Int(self.nat_off[Int(n.a)])
-                var len_ = Int(self.nat_len[Int(n.a)])
-                h = mix(h, UInt64(len_))
-                for i in range(len_):
-                    h = mix(h, self.nat_limbs[o + i])
-        elif k == E_STR or k == E_BYTES:
-            var o = Int(self.str_off[Int(n.a)])
-            var len_ = Int(self.str_len[Int(n.a)])
-            h = mix(h, UInt64(len_))
-            for i in range(len_):
-                h = mix(h, UInt64(self.str_bytes[o + i]))
+        elif k == E_NAT or k == E_STR or k == E_BYTES:
+            pass
         else:
             raise NodeError(NodeError.CORRUPT)
         if lbr > UInt32(MAX_LBR):
             raise NodeError(NodeError.BVARS)
         node_ptr()[unsafe_offset=e] = Node(self._info(k, flags, lbr), n.a, n.b, n.c)
-        self.hashes[unsafe_offset=e] = 0 if (k == E_LET or k == E_PROJ) else _nz(fold(h))
+        comptime if not loading:
+            self.hashes[unsafe_offset=e] = 0
         if self.track_masks:
             var m: UInt64 = 0
             if lbr != 0:
                 if k == E_BVAR:
                     m = (UInt64(1) << UInt64(n.a)) if n.a < 63 else MASK_WIDE
-                elif k == E_APP:
-                    m = self._cmask(n.a, e) | self._cmask(n.b, e)
-                elif k == E_LAM or k == E_PI:
-                    var mb = self._cmask(n.b, e)
-                    m = self._cmask(n.a, e) | (mb >> 1) | (mb & MASK_WIDE)
                 elif k == E_LET:
                     var mc = self._cmask(n.c, e)
                     m = self._cmask(n.a, e) | self._cmask(n.b, e) | (mc >> 1) | (mc & MASK_WIDE)
@@ -1239,7 +1245,7 @@ struct Store(Movable):
     def memory_bytes(self) -> Int:
         var n = 0
         n += self.count * 20
-        n += len(self.nm[].n_kind) * 25 + len(self.nm[].n_bytes) + (self.nm[].n_table.mask + 1) * 4
+        n += len(self.nm[].n_kind) * 17 + len(self.nm[].n_bytes) + (self.nm[].n_table.mask + 1) * 4
         n += len(self.l_kind) * 14 + len(self.ll_items) * 4 + len(self.ll_off) * 12
         n += len(self.nat_limbs) * 8 + len(self.str_bytes)
         return n

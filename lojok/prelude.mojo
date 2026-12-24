@@ -327,7 +327,7 @@ struct Digester(Movable):
             ref nm = self.s[].nm[]
             if nm.n_kind[Int(x)] == N_NUM:
                 self._byte(2)
-                var t = nm.num_text(nm.n_num[Int(x)])
+                var t = nm.num_text(nm.num(Int(x)))
                 self._u32(UInt32(t.byte_length()))
                 for c in t.as_bytes():
                     self.out.append(c)

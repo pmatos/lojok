@@ -34,7 +34,7 @@ def name_concat(s: SPtr, a: UInt32, b: UInt32) raises -> UInt32:
         return a
     var p = name_concat(s, a, name_parent(s, b))
     if s[].nm[].n_kind[Int(b)] == N_NUM:
-        return s[].name_num(p, s[].nm[].n_num[Int(b)])
+        return s[].name_num(p, s[].nm[].num(Int(b)))
     return mk_name_str(s, p, _last_str(s, b))
 
 
@@ -48,7 +48,7 @@ def name_replace_prefix(s: SPtr, n: UInt32, prefix: UInt32, new_prefix: UInt32) 
     if p == parent:
         return n
     if s[].nm[].n_kind[Int(n)] == N_NUM:
-        return s[].name_num(p, s[].nm[].n_num[Int(n)])
+        return s[].name_num(p, s[].nm[].num(Int(n)))
     return mk_name_str(s, p, _last_str(s, n))
 
 
