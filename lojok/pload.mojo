@@ -16,11 +16,11 @@ a fresh store, so the verdict and its line number never depend on -j.
 
 from std.atomic import Atomic
 
-from lojok.copysearch import CopySearch, reserve_reps
+from lojok.copysearch import CopySearch
 from lojok.env import Env, Decl, D_INDUCT, D_CTOR, D_REC
 from lojok.io import BytePtr, drop_pages, monotonic_ns, thread_cpu_ns
 from lojok.loader import LineTables, Parser, Track, find_line_end, read_format
-from lojok.store import Store, NONE, N_STR, L_PARAM, L_SUCC
+from lojok.store import Store, NODE_STEP, FIRST_NODE, node_id, NONE, N_STR, L_PARAM, L_SUCC
 from lojok.threads import Pool, nap_us
 
 comptime CHUNK_BYTES = 16 * 1024 * 1024
@@ -70,9 +70,9 @@ def _finish(ctx: Int, t: Int):
     """The second thread."""
     var c = Pointer[_Ctx, MutUntrackedOrigin](unsafe_from_address=ctx)
     var st = c[].st
-    var reps = st[].reps.words
+    var reps = st[].reps
     try:
-        var e0 = 0
+        var e0 = FIRST_NODE
         for i in range(c[].chunks):
             while Atomic[Int64].load(c[].taken) <= Int64(i):
                 if Atomic[Int64].load(c[].abort) != 0:
@@ -81,7 +81,7 @@ def _finish(ctx: Int, t: Int):
             var e1 = Int(c[].ends[unsafe_offset=i])
             var t0 = monotonic_ns()
             st[].finish_range(e0, e1)
-            for e in range(e0, e1):
+            for e in range(e0, e1, NODE_STEP):
                 reps[unsafe_offset=e] = UInt32(e)
             c[].search[].give(e1)
             c[].finish_ns += monotonic_ns() - t0
@@ -181,7 +181,7 @@ struct _Commit:
         t = monotonic_ns()
         self._operands(c, st)
         stats.phase_ns[2] += monotonic_ns() - t
-        st[].count = Int(self.next_e)
+        st[].count = node_id(Int(self.next_e))
         t = monotonic_ns()
         self._decls(c, env)
         stats.phase_ns[4] += monotonic_ns() - t
@@ -333,7 +333,6 @@ def load_parallel(
         0,
     )
     stats.phase_ns = List[Int](length=6, fill=0)
-    reserve_reps(st)
     search[].start(_last_expr(p, size) + 1)
     var t0 = monotonic_ns()
     var pool = Pool(n, threads, Int(Pointer(to=ctx)), _parse_chunk)
@@ -362,7 +361,8 @@ def load_parallel(
     if Atomic[Int64].load(ctx.abort) != 0 and err.byte_length() == 0:
         err = String("fallback")
     stats.phase_ns[3] = ctx.finish_ns
-    st[].num_reps = max(st[].count, 1)
+    st[].num_reps = st[].count
+    st[].loading = False
     search[].end(err.byte_length() == 0)
     stats.phase_ns[0] = monotonic_ns() - t0
     _ = ctx.parsers  # keeps ctx and the flags alive while workers use them

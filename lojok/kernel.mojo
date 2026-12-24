@@ -47,7 +47,7 @@ from lojok.nat import (
     mk_nat_lit,
 )
 from lojok.store import (
-    Store, ScratchMark, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT,
+    Store, ScratchMark, NONE, KIND_BITS, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT,
     E_STR, E_BYTES, E_PROJ, E_FVAR,
 )
 
@@ -720,7 +720,7 @@ struct TypeChecker(Movable):
                     r = lower_loose_bvars(self.s, r, 1, 1)
             else:
                 var ty = abstract(self.s, self.fv_type[fi], fvars, i)
-                r = mk_binder(self.s, E_LAM if is_lambda else E_PI, ty, r)
+                r = mk_binder(self.s, UInt32(E_LAM) if is_lambda else E_PI, ty, r)
         return r
 
     # ------------------------------------------------------------------
@@ -2013,11 +2013,11 @@ struct TypeChecker(Movable):
         if self.is_const_named(t, self.match_zero) and self.num_levels(self.s[].b(t)) == 0:
             return True
         var x = self.s[].node(t)
-        return (x.info & 0xF) == E_NAT and x.b == 0 and x.a == 0
+        return (x.info & KIND_BITS) == E_NAT and x.b == 0 and x.a == 0
 
     def is_nat_succ(mut self, t: UInt32) raises -> UInt32:
         var x = self.s[].node(t)
-        if (x.info & 0xF) == E_NAT:
+        if (x.info & KIND_BITS) == E_NAT:
             if x.b == 0:
                 if x.a != 0:
                     return self.s[].add_node(E_NAT, x.a - 1, 0, 0)

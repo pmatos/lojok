@@ -68,7 +68,8 @@ compile() {  # compile IR-FILE OBJ OPT-FLAGS...
     echo "pgo: $stale functions changed since the profile was trained; run scripts/pgo-train.sh" >&2
   fi
   .venv/bin/python scripts/sink_addresses.py "$work/opt.ll" "$work/sunk.ll"
-  llc "${llc_flags[@]}" "$work/sunk.ll" -o "$obj"
+  .venv/bin/python scripts/call_conventions.py "$work/sunk.ll" "$work/late.ll"
+  llc "${llc_flags[@]}" "$work/late.ll" -o "$obj"
 }
 
 case "$mode" in

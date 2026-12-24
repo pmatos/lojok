@@ -18,10 +18,9 @@ from std.sys._assembly import inlined_assembly
 
 from lojok.io import release, release_pages, reserve
 from lojok.level import SPtr
-from lojok.store import node_ptr, Reps, E_APP, E_BVAR, E_LAM, E_PI, E_PROJ, E_LET, MASK_WIDE, NONE, _LBR_SHIFT
+from lojok.store import node_ptr, NODE_STEP, FIRST_NODE, MAX_NODES, KIND_BITS, node_number, E_APP, E_BVAR, E_LAM, E_PI, E_PROJ, E_LET, MASK_WIDE, Masks, Reps, NONE, _LBR_SHIFT
 
 comptime U64s = Pointer[UInt64, MutUntrackedOrigin]
-comptime _HUGE = 1 << 21
 
 
 @always_inline
@@ -43,25 +42,22 @@ def ranks(x: UInt64, m: UInt64) -> UInt64:
 
 
 # the kind of a node, in two bits of its first part that are free there: a
-# node number is below 2^31 - 1, and so is a rank among at most 31 variables.
-# An application has neither.
+# rank among at most 31 variables is below 2^31, and the second lowest bit of
+# a node's id is 0. An application has neither.
 comptime _BINDER: UInt64 = 1 << 31
-comptime _PROJ: UInt64 = 1 << 63
+comptime _PI: UInt64 = 1 << 33
+comptime _PROJ: UInt64 = 1 << 33
 
 
 def open_copies(s: SPtr, n: Int) raises:
     """Start on the copies among about n nodes."""
     close_copies(s)
-    if s[].rep_bytes == 0:
-        s[].rep_bytes = max(s[].cap, 1) * 8
-        s[].rep_words = U64s(unsafe_from_address=reserve(s[].rep_bytes))
-        s[].reps = Reps(s[].rep_words.unsafe_bitcast[UInt32]())
     var k = 10
     while (1 << k) <= n:
         k += 1
     s[].cp_tab = U64s(unsafe_from_address=reserve(24 << k))
     s[].cp_log2 = k
-    s[].cp_done = 0
+    s[].cp_done = FIRST_NODE
 
 
 def close_copies(s: SPtr):
@@ -73,11 +69,12 @@ def close_copies(s: SPtr):
 struct CopyTable(TrivialRegisterPassable):
     """The open-addressed table of the first nodes, over Store.cp_tab. A place
     holds both parts of a node, which say all about it but its numbering, and
-    its entry of Store.rep_words. A part is an operand's entry and the variables that
-    the operand reads, counted among the ones that the node reads."""
+    the first node with these parts. A part is an operand's first node and the
+    variables that the operand reads, counted among the ones that the node reads.
+    A node is in the high half of its word."""
 
     var places: Pointer[UInt8, MutUntrackedOrigin]
-    """24 bytes for each place: the parts and the entry, 0 in a free one."""
+    """24 bytes for each place: the parts and the node, 0 in a free one."""
     var mask: UInt64
     """The bits of 8 times the number of a place."""
     var room: Int
@@ -91,8 +88,7 @@ struct CopyTable(TrivialRegisterPassable):
 
     @always_inline
     def first(self, e: UInt64, pa: UInt64, pb: UInt64) -> UInt64:
-        """The entry of Store.rep_words for the first node with these parts. It is e,
-        the entry for a node other than 0, if there is none yet."""
+        """The first node with these parts, which is e if there is none yet."""
         var h: UInt64
         comptime if CompilationTarget._has_feature["sse4.2"]():
             # crc32 starts from 32 bits: the first operand's node will do, as
@@ -116,85 +112,75 @@ struct CopyTable(TrivialRegisterPassable):
     def first_binder(self, e: UInt64, is_pi: Bool, pa: UInt64, pb: UInt64) -> UInt64:
         """`first` for a lambda or Pi e with type part pa and body part pb. Its
         own variable is the body's first."""
-        return self.first(e, pa | _BINDER | UInt64(Int(is_pi)) << 63, pb)
+        return self.first(e, pa | _BINDER | UInt64(Int(is_pi)) * _PI, pb)
 
     @always_inline
-    def fill(self, reps: U64s, masks: U64s, words: U64s, i: Int):
-        """Set entry i of Store.rep_words from Store.masks and Store.nodes."""
+    def fill(self, i: Int):
+        """Set the entry of node i in Store.reps."""
+        comptime masks = Masks()
+        comptime reps = Reps()
         var m = masks[unsafe_offset=i]
         var r = UInt64(i) << 32
         # The loader has merged equal closed nodes, the mask of a node that
         # reads past variable 62 is not exact, and a rank has 31 bits, one of
-        # them for the variable of a binder. The table cannot hold node 0.
-        if Int64(m) > 0 and pop_count(m) <= 30 and i > 0:
-            var w0 = words[unsafe_offset=2 * i]
-            var w1 = words[unsafe_offset=2 * i + 1]
+        # them for the variable of a binder.
+        if Int64(m) > 0 and pop_count(m) <= 30:
+            var words = node_ptr().unsafe_offset(i).unsafe_bitcast[UInt64]()
+            var w0 = words[unsafe_offset=0]
+            var w1 = words[unsafe_offset=1]
             var a = Int(w0 >> 32)
             var b = Int(UInt32(w1))
-            var kd = UInt32(w0) & 0xF
+            var kd = UInt32(w0) & KIND_BITS
             if kd == E_APP:
-                r = self.first(r, reps[unsafe_offset=a] | ranks(masks[unsafe_offset=a], m), reps[unsafe_offset=b] | ranks(masks[unsafe_offset=b], m))
+                r = self.first(r, _part(a, m), _part(b, m))
             elif kd == E_LAM or kd == E_PI:
-                r = self.first_binder(r, kd == E_PI, reps[unsafe_offset=a] | ranks(masks[unsafe_offset=a], m), reps[unsafe_offset=b] | ranks(masks[unsafe_offset=b], (m << 1) | 1))
+                r = self.first_binder(r, kd == E_PI, _part(a, m), _part(b, (m << 1) | 1))
             elif kd == E_PROJ:
-                r = self.first(r, reps[unsafe_offset=a] | ranks(masks[unsafe_offset=a], m) | _PROJ, w1)
+                r = self.first(r, _part(a, m) | _PROJ, w1)
             elif kd == E_BVAR:
                 r = self.first(r, _BINDER | _PROJ, 0xFFFF_FFFF_FFFF_FFFF)
-        reps[unsafe_offset=i] = r
+        reps[unsafe_offset=i] = UInt32(r >> 32)
+
+
+@always_inline
+def _part(e: Int, m: UInt64) -> UInt64:
+    """The part for the operand e of a node, whose mask in the terms of e is
+    m."""
+    return UInt64(Reps()[unsafe_offset=e]) << 32 | ranks(Masks()[unsafe_offset=e], m)
 
 
 @no_inline
-def add_copies(s: SPtr, n: Int) raises:
-    """Fill s.rep_words for the nodes from cp_done up to n, which must be finished
-    and have their masks."""
-    if n >= (1 << 31) - 1:
+def add_copies(s: SPtr, end: Int) raises:
+    """Fill s.reps for the nodes from cp_done up to `end`, which must be
+    finished and have their masks."""
+    if node_number(end) > MAX_NODES:
         raise Error("too many expressions")
-    if n >= (1 << s[].cp_log2):
-        grow_copies(s, n)
+    if node_number(end) >= (1 << s[].cp_log2):
+        grow_copies(s, end)
         return
     var tab = CopyTable(s)
-    for i in range(s[].cp_done, n):
-        tab.fill(s[].rep_words, s[].masks, node_ptr().unsafe_bitcast[UInt64](), i)
-    s[].cp_done = n
+    for i in range(s[].cp_done, end, NODE_STEP):
+        tab.fill(i)
+    s[].cp_done = end
 
 
 @no_inline
-def grow_copies(s: SPtr, n: Int) raises:
-    """Do again what was done, with a table for twice as many nodes as n."""
-    open_copies(s, 2 * n)
-    add_copies(s, n)
+def grow_copies(s: SPtr, end: Int) raises:
+    """Do again what was done, with a table for twice as many nodes as there
+    are up to `end`."""
+    open_copies(s, 2 * (node_number(end)))
+    add_copies(s, end)
 
 
 def find_copies(s: SPtr) raises:
     """Fill s.reps for the nodes there are, or finish that when the loader
     has begun it. To be called once."""
-    var n = s[].count
+    var end = s[].count
     if s[].cp_log2 == 0:
-        open_copies(s, n)
-    add_copies(s, n)
+        open_copies(s, s[].num_exprs())
+    add_copies(s, end)
     close_copies(s)
-    _pack_reps(s, n)
-    s[].num_reps = max(n, 1)
-
-
-@no_inline
-def _pack_reps(s: SPtr, n: Int):
-    """Turn rep_words into reps. Entry i moves from byte 8 * i + 4 to byte
-    4 * i, so going up never writes over one that is still to come."""
-    var w = s[].reps.words
-    var i = 0
-    while i + 32 <= n:
-        comptime for j in range(4):
-            var x = s[].rep_words.unsafe_offset(i + 8 * j).unsafe_load[width=8]()
-            w.unsafe_offset(i + 8 * j).unsafe_store((x >> 32).cast[DType.uint32]())
-        i += 32
-    while i < n:
-        w[unsafe_offset=i] = w[unsafe_offset=2 * i + 1]
-        i += 1
-    # the other half is not needed any more
-    var end = (n * 4 + _HUGE - 1) & ~(_HUGE - 1)
-    if end < s[].rep_bytes:
-        release_pages(Int(w) + end, s[].rep_bytes - end)
+    s[].num_reps = end
 
 
 # ----------------------------------------------------------------------
@@ -207,7 +193,7 @@ def verify_copies(s: SPtr) raises -> Int:
     before it, so a node may rely on what was found for them."""
     var bad = 0
     var map = List[UInt32](length=65, fill=NONE)
-    for i in range(s[].count):
+    for i in range(FIRST_NODE, s[].count, NODE_STEP):
         if not _mask_ok(s, i):
             bad += 1
         var r = Int(s[].reps[unsafe_offset=i])
@@ -226,7 +212,7 @@ def _mask_ok(s: SPtr, i: Int) -> Bool:
     if (m & MASK_WIDE) != 0:
         return True
     var nd = node_ptr()[unsafe_offset=i]
-    var kd = nd.info & 0xF
+    var kd = nd.info & KIND_BITS
     if (nd.info >> _LBR_SHIFT) == 0:
         return m == 0
     if kd == E_BVAR:
@@ -271,8 +257,8 @@ def _copy_ok(s: SPtr, i: Int, r: Int, mut map: List[UInt32]) -> Bool:
         w += 1
     var x = node_ptr()[unsafe_offset=i]
     var y = node_ptr()[unsafe_offset=r]
-    var kd = x.info & 0xF
-    if kd != (y.info & 0xF):
+    var kd = x.info & KIND_BITS
+    if kd != (y.info & KIND_BITS):
         return False
     if kd == E_BVAR:
         return True
