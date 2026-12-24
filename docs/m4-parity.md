@@ -256,10 +256,13 @@ is made twice. The rest led to new tests and to a wider verify mode:
 
 - **Every cache of the fast engine is recomputed.** The verify modes did not
   reach 15 of them, among them the pruned environments (`trimtab`,
-  `lvtab`), the zeta reduction memo (`zetatab`), the memo of rule
-  substitutions (`sbtab`) and the types of constructor fields. A hit there
-  is now computed again and compared (`_fv_again` in `lojok/fast.mojo`).
-  All of it is compiled only into the verifying copy of the engine.
+  `lvtab`), the zeta reduction memo (`zetatab`) and the types of constructor
+  fields. A hit there is now computed again and compared (`_fv_again` in
+  `lojok/fast.mojo`). All of it is compiled only into the verifying copy of
+  the engine. Derived rules are not part of this:
+  `LOJOK_FAST_VERIFY_RULES=1` compares each use with plain unfolding, and
+  `scripts/check_fixtures.sh` does so in a build that derives a rule at the
+  first unfolding (`-D LOJOK_HOT=1`).
 - **`LOJOK_X_HASH=N`** keeps N bits of every record hash in a `--verify-*`
   run, so that unequal records meet all the time and a comparison that is
   missing shows. With `LOJOK_X_SESSION=6` nearly every declaration also
@@ -319,3 +322,13 @@ projections of constructors on the way in, so it cannot tell
 `2 ^ ((fun x => x) 33554432)` from `2 ^ 33554432` and accepts them as the same
 term. Lean sees two different terms, computes them and refuses. The statement
 is true in this case too.
+
+Operations on numbers below 2^64 are computed on the way in too
+(`_nat_call`), so `2 ^ (33554431 + 1)` on bare literals would become the same
+term as `2 ^ 33554432`. Here lojok does follow Lean: when it makes a power,
+shift, product, sum or successor on closed numbers, it estimates the size
+(`_op_bytes`), and leaves the declaration to the reference engine if the
+number may be over the limit. The estimate never is too low for terms built
+from literals with Lean's operations. The `raw` cases of `tests/limits` show
+it. 1,950 random statements, run with `LEAN_NAT_MAX_SIZE=1024`, get the
+verdict of leanchecker v4.38.0-rc1.

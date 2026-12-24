@@ -78,6 +78,48 @@ def sums(rng, rounds):
             yield "-", x + y, y, x
 
 
+def bits(rng, rounds):
+    """Bitwise operations, shifts and comparisons."""
+    for _ in range(rounds * 1500):
+        n = rng.choice(SMALL)
+        a, b = number(rng, n), number(rng, rng.choice((n, n, rng.choice(SMALL))))
+        ones = (1 << rng.randint(0, 64 * 18)) - 1
+        for x, y in ((a, b), (a, ones), (ones, b), (a, 0), (0, b), (a, a), (a, a + 1), (a + 1, a), (0, 0)):
+            yield "&", x, y, x & y
+            yield "|", x, y, x | y
+            yield "x", x, y, x ^ y
+            yield "=", x, y, int(x == y)
+            yield "l", x, y, int(x <= y)
+        k = rng.choice((0, 1, 63, 64, 65, 127, 128, 129, rng.randint(0, 1300), a.bit_length(), max(a.bit_length() - 1, 0)))
+        for x in (a, 0, 1, ones):
+            yield "<", x, k, x << k
+            yield ">", x, k, x >> k
+            yield ">", x << k, k, x
+        yield ">", a, B + 1, 0
+
+
+def small(rng, rounds):
+    """What fits one or two registers, around the ends of their range."""
+    ops = {
+        "+": lambda x, y: x + y, "-": lambda x, y: max(x - y, 0), "*": lambda x, y: x * y,
+        "/": lambda x, y: x // y if y else 0, "%": lambda x, y: x % y if y else x, "g": math.gcd,
+        "&": lambda x, y: x & y, "|": lambda x, y: x | y, "x": lambda x, y: x ^ y,
+        "=": lambda x, y: int(x == y), "l": lambda x, y: int(x <= y),
+    }
+    ends = sorted({0} | {max((1 << k) + d, 0) for k in (0, 1, 31, 32, 33, 63, 64, 65, 96, 127, 128) for d in (-1, 0, 1)})
+    values = ends + [rng.randrange(1 << rng.randint(1, 128)) for _ in range(rounds * 20)]
+    for x, y in itertools.product(values, repeat=2):
+        for op, f in ops.items():
+            yield op, x, y, f(x, y)
+    for x in values:
+        for k in range(0, 131):
+            yield "<", x, k, x << k
+            yield ">", x, k, x >> k
+    for x in range(0, 40):
+        for k in range(0, 70):
+            yield "^", x, k, x**k
+
+
 def cases(rng, rounds):
     def pair(sizes):
         return number(rng, rng.choice(sizes)), number(rng, rng.choice(sizes))
@@ -88,6 +130,7 @@ def cases(rng, rounds):
             yield "*", a, b, a * b
             yield "*", b, a, a * b
             yield "^", a, 2, a * a
+            yield "*", a, a, a * a
             for x, y in divisions(rng, a, b):
                 yield "/", x, y, x // y
                 yield "%", x, y, x % y
@@ -134,7 +177,8 @@ def main():
     subprocess.run([ROOT / "scripts" / "build.sh", checker, "tests/nat/check.mojo"], check=True)
     with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
         for op, a, b, r in itertools.chain(
-            cases(random.Random(args.seed), args.rounds), sums(random.Random(args.seed), args.rounds)
+            cases(random.Random(args.seed), args.rounds), sums(random.Random(args.seed), args.rounds),
+            bits(random.Random(args.seed), args.rounds), small(random.Random(args.seed), args.rounds),
         ):
             f.write(f"{op} {a:x} {b:x} {r:x}\n")
         f.flush()

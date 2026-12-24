@@ -212,3 +212,26 @@ run_cmd do
     let val (c : Name) := Expr.app (.const c []) (tower 3 z')
     claim (.mkSimple s!"redex_closed_{kind}") ok N'
       (meet t (pi (mkApp2 (.const ``any []) t (.bvar 0))) (val ``one) (val c)) (thm := false)
+
+axiom FamNat (n : Nat) : Type
+axiom Fact : Prop
+axiom fact : Fact
+axiom factOf (n : N) : Fact
+
+-- T x is FamNat (2 ^ x), and x becomes a sum that has to be computed as soon
+-- as it is an exponent. For that the recursor needs the type of a proof about
+-- two functions, one of which has a redex. So types are inferred and compared
+-- while x is being replaced.
+run_cmd do
+  let nat := Expr.const ``Nat []
+  let factFn := Expr.forallE `y N' (.const ``Fact []) .default
+  let lhs := Expr.lam `y N' (.app (.lam `u N' (.app (.const ``factOf []) (.bvar 0)) .default) (.bvar 0)) .default
+  let rhs := Expr.lam `y N' (.const ``fact []) .default
+  let eq := mkApp3 (.const ``Eq [0]) factFn lhs rhs
+  need (.axiomDecl { name := `sameFacts, levelParams := [], type := eq, isUnsafe := false })
+  let motive := Expr.lam `b factFn (.lam `h (mkApp3 (.const ``Eq [0]) factFn (lhs.liftLooseBVars 0 1) (.bvar 0)) nat .default) .default
+  let sum (n : Nat) := mkApp2 (.const ``Nat.add [])
+    (mkAppN (.const ``Eq.rec [1, 0]) #[factFn, lhs, motive, mkRawNatLit n, rhs, .const `sameFacts []]) (mkRawNatLit 1)
+  let T := Expr.app (.const ``FamNat []) (mkApp2 (.const ``Nat.pow []) (mkRawNatLit 2) (.bvar 0))
+  for (kind, n, ok) in [("same", 5, true), ("differs", 6, false)] do
+    claim (.mkSimple s!"redex_nested_{kind}") ok N' (meet nat T (sum 5) (sum n)) (thm := false)
