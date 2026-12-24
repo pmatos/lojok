@@ -123,6 +123,7 @@ scripts/gen_level_tests.py tests/levels       # universe levels that differ for 
 scripts/gen_reader_tests.py tests/reader     # damaged lines; --all DIR writes some thousands to compare with leanchecker
 scripts/gen_v436_tests.py tests/v436         # copies of tests/blocks and tests/compare in format 3.1
 LOJOK_X_HASH=6 LOJOK_X_SESSION=6 build/lojok --verify-shallow 1 FILE # record hashes of 6 bits, a new session for each declaration
+MOJO_FLAGS="-D LOJOK_SMALL=13" scripts/build.sh build/lojok-small # tiny lossy caches, for --verify-shallow 1
 scripts/diff_oracle.py PATH...      # verdicts vs leanchecker for the file's format (cached)
 scripts/gen_challenge.py [PROBLEM...]    # Lean Kernel Challenge examples -> tests/generated/challenge
 scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecker v4.37.0

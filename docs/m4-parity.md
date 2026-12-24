@@ -265,13 +265,22 @@ is made twice. The rest led to new tests and to a wider verify mode:
   missing shows. With `LOJOK_X_SESSION=6` nearly every declaration also
   starts a session. `scripts/check_fixtures.sh` runs the cache tests this
   way, and CI runs that script.
+- **`-D LOJOK_SMALL=13`** builds lojok with lossy caches 8,192 times
+  smaller, whose entries meet far more often. With `--verify-shallow 1` a
+  file of 60 MB then finds, in 2 seconds, nine faults in keys that nothing
+  found before, for example a first copy (`q` in `evp`) that is not
+  compared. The caches also keep less, so this comes on top of the runs
+  with their normal size.
 - **`tests/keys`** has a file for each part of the keys of these caches,
   **`tests/blocks`** inductive blocks and quotients, **`tests/compare`**
   pairs of terms that a comparison or type inference must tell apart,
   **`tests/levels`** universe levels that differ for few values of the
   parameters, **`tests/reader`** lines the reader must refuse, and
   **`tests/v436`** copies of the first two in format 3.1. `leanchecker`
-  gives the expected verdict on all of them.
+  gives the expected verdict on all of them. Where a declaration uses a
+recursor that the file does not write out, the fast engine leaves it to the
+reference engine. The files named `_written` have the recursor, so that the
+fast engine is tested as well.
 
 `scripts/gen_reader_tests.py --all` damages the lines of a file in about
 3,000 ways. Lojok accepted none that `leanchecker` refuses. It rejected one

@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # The verdicts of all tracked fixtures, then those of the files that are about
-# caches once more with every cache hit recomputed. That run cuts record hashes
-# to a few bits, so that unequal records meet all the time, and starts a new
-# session at every declaration.
+# caches with every cache hit recomputed. The last runs make faults show that
+# need two entries to meet: one cuts record hashes to a few bits and starts a
+# new session at every declaration, the other uses a build with tiny caches.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 jobs=${JOBS:-2}
-python3 scripts/run_tests.py --jobs "$jobs" \
-  tests/blocks tests/compare tests/copies tests/inductive tests/keys tests/levels tests/loader \
-  tests/parallel tests/prelude tests/reader tests/v436 tests/v438
-LOJOK_X_HASH=6 LOJOK_X_SESSION=6 python3 scripts/run_tests.py --jobs "$jobs" --args "--verify-shallow 1" \
-  tests/blocks tests/compare tests/inductive tests/keys
+caches="tests/blocks tests/compare tests/inductive tests/keys tests/levels"
+# shellcheck disable=SC2086
+python3 scripts/run_tests.py --jobs "$jobs" $caches \
+  tests/copies tests/loader tests/parallel tests/prelude tests/reader tests/v436 tests/v438
+# shellcheck disable=SC2086
+LOJOK_X_HASH=6 LOJOK_X_SESSION=6 python3 scripts/run_tests.py --jobs "$jobs" --args "--verify-shallow 1" $caches
+MOJO_FLAGS="-D LOJOK_SMALL=13" scripts/build.sh build/lojok-small
+# shellcheck disable=SC2086
+python3 scripts/run_tests.py --checker build/lojok-small --jobs "$jobs" --args "--verify-shallow 1" $caches

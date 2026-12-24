@@ -15,7 +15,7 @@ that made it.
 from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
 from std.memory import bitcast, pack_bits, unsafe_memset_zero
 from std.os import getenv
-from std.sys import CompilationTarget, llvm_intrinsic, size_of
+from std.sys import CompilationTarget, get_defined_int, llvm_intrinsic, size_of
 from std.sys._assembly import inlined_assembly
 from std.time import perf_counter_ns
 
@@ -47,6 +47,9 @@ def _down(m: UInt64) -> UInt64:
 
 comptime COUNTS = False
 """Count evaluations and unfoldings for LOJOK_FAST_PROF. Rebuild to change."""
+comptime SMALL = get_defined_int["LOJOK_SMALL", 0]()
+"""A test build with -D LOJOK_SMALL=N makes the lossy caches 2^N times smaller,
+so that their entries meet; 13 is the most."""
 
 comptime V_SORT: UInt8 = 0
 comptime V_PI: UInt8 = 1
@@ -969,7 +972,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     # below it and the evaluation stack and the environments above, each at a
     # fixed distance from the field that names it, and all but the last array
     # start less than 2 GB away: x86 reaches them without loading an address.
-    comptime XS = 2 if Self.ONE else 0
+    comptime XS = (2 if Self.ONE else 0) - SMALL
     comptime EV_K2 = DType.uint64 if Self.V else DType.uint32
     comptime L_EVTAB = 22 + Self.XS + (1 if Self.ONE else 0)
     comptime O_EVTAB = 0 - _room((24 if Self.V else 16) << Self.L_EVTAB)
@@ -1005,7 +1008,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     comptime O_PROJTAB = Self.O_INFP - _room(16 << Self.L_PROJTAB)
     comptime L_ENDTAB = 16 + Self.XS
     comptime O_ENDTAB = Self.O_PROJTAB - _room(24 << Self.L_ENDTAB)
-    comptime LOW = -Self.O_ENDTAB
+    comptime LOW = (-Self.O_ENDTAB + 4095) & ~4095
     comptime O_PACKS = 1 << 16
     comptime O_STACK = Self.O_PACKS + _room(16 * PACKS)
     comptime O_ESIZE = Self.O_STACK + _room(4 * MAX_STACK)

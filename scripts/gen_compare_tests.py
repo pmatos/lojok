@@ -6,8 +6,9 @@ from export_file import File, block, copied
 STRUCTURE = dict(hasEta=True, hasProjections=True)
 
 
-def start():
+def start(recursors=False):
     f = File()
+    f.recursors = recursors
     f.type = f.sort(f.lit(1))
     f.axiom("A", f.type)
     f.A = f.const("A")
@@ -144,9 +145,9 @@ for i, j in ((0, 1), (7, 8), (8, 9), (15, 16), (0, 255), (254, 255), (255, 256),
 
 
 # Recursors on something that is not a constructor
-def family(sort, field=None):
+def family(sort, field=None, recursors=False):
     """E x y with E.refl x : E x x, in the given sort."""
-    f = start()
+    f = start(recursors)
     s = f.type if sort == "type" else f.sort(0)
     E = f.const("E")
     doms = [f.A] + ([field(f)] if field else [])
@@ -168,12 +169,22 @@ for name, sort, field, y, ok, why in (
     ("k_type", "type", None, "a", False, "E is not a proposition"),
     ("k_field", "prop", lambda f: f.p, "a", False, "E.refl has a field, so E only eliminates into Prop"),
 ):
-    f = family(sort, field)
-    f.define("a2", f.A, f.a)
-    y = f.const(y)
-    f.axiom("e", f.app(f.E, f.a, y))
-    implies(f, f.rec(f.a, y, f.const("e")), f.b)
-    save(f, name, ok, why)
+    for written in (False, True):
+        f = family(sort, field, written)
+        f.define("a2", f.A, f.a)
+        x = f.const(y)
+        f.axiom("e", f.app(f.E, f.a, x))
+        implies(f, f.rec(f.a, x, f.const("e")), f.b)
+        save(f, name + "_written" * written, ok, why)
+
+# Whether a major premise is a proof is remembered for each recursor.
+f = family("prop", recursors=True)
+block(f, [("N", f.type, [("N.z", f.const("N"), 0)])])
+f.axiom("e", f.app(f.E, f.a, f.a))
+f.axiom("r", f.pi(f.A, f.A, f.A))
+rec = f.app(f.const("N.rec", f.lit(1)), f.lam(f.const("N"), f.A), f.a, f.const("N.z"))
+implies(f, f.app(f.const("r"), rec, f.rec(f.a, f.a, f.const("e"))), f.app(f.const("r"), f.a, f.b))
+save(f, "k_and_type", True)
 
 
 def one(f, name, ctors, sort=None, params=0, **flags):
@@ -183,13 +194,14 @@ def one(f, name, ctors, sort=None, params=0, **flags):
 def stuck(name, ok, why, build):
     """build(f) declares T and gives the minor premises, the major premise s :
     T is an axiom, and the recursor has to give the right side."""
-    f = start()
-    minors, right = build(f)
-    T = f.const("T")
-    f.axiom("s", T)
-    s = f.const("s")
-    implies(f, f.app(f.const("T.rec", f.lit(1)), f.lam(T, f.A), *minors, s), right(s))
-    save(f, name, ok, why)
+    for written in (False, True):
+        f = start(written)
+        minors, right = build(f)
+        T = f.const("T")
+        f.axiom("s", T)
+        s = f.const("s")
+        implies(f, f.app(f.const("T.rec", f.lit(1)), f.lam(T, f.A), *minors, s), right(s))
+        save(f, name + "_written" * written, ok, why)
 
 
 def structure(f, **flags):
@@ -224,7 +236,7 @@ stuck("eta_rec_recursive", False, "a recursive type has no eta", recursive)
 stuck("eta_rec_two", False, "a type with two constructors has no eta", two)
 stuck("eta_rec_prop", True, "", proposition)
 
-f = start()
+f = start(True)
 V = f.const("T")
 block(f, [("T", f.pi(f.A, f.type), [("T.mk", f.pi(f.A, f.app(V, f.var(0))), 1)])], indices={"T": 1})
 f.axiom("s", f.app(V, f.a))

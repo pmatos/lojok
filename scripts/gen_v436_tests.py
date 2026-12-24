@@ -29,7 +29,7 @@ def main(out):
                 t["isReflexive"] = False
         path = out / source.name
         path.write_text("".join(json.dumps(l, separators=(",", ":")) + "\n" for l in lines))
-        outcome = OTHER.get(source.stem) or source.with_suffix(".yaml").read_text().split()[1]
+        outcome = OTHER.get(source.stem.replace("_written", "")) or source.with_suffix(".yaml").read_text().split()[1]
         path.with_suffix(".yaml").write_text("outcome: %s\n" % outcome)
 
 

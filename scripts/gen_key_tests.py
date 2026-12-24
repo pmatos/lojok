@@ -313,6 +313,57 @@ for deep in (False, True):
         f.save("redex_binder%s%s" % ("_env" if deep else "", "_wrong" if bad else ""), not bad)
 
 
+def binders(f, A, x, n):
+    """n variables of which the last term reads the one outside them"""
+    z = f.var(n)
+    for _ in range(n):
+        z = f.let(A, x, z)
+    return z
+
+
+# The type of a redex, where a's value takes the place of x in values and in
+# environments. The numbers of the two overlap in one of the theorems, as in
+# rule_numbers below.
+def redex_numbers(theorems):
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, prop = f.const("A"), f.sort(0)
+    f.axiom("a", A)
+    f.axiom("c", f.pi(A, A, A))
+    f.axiom("F", f.pi(f.pi(A, A), A, A))
+    f.axiom("P", f.pi(A, prop))
+    f.axiom("p", prop)
+    f.axiom("hp", f.const("p"))
+    P, p, a, c, F = (f.const(x) for x in ("P", "p", "a", "c", "F"))
+    f.axiom("mk", f.pi(A, f.app(P, f.var(0))))
+    f.axiom("skip", f.pi(A, p, p))
+    f.axiom("use", f.pi(A, f.app(P, f.var(0)), p, p))
+    f.axiom("b", A)
+    f.axiom("g", f.pi(A, A))
+    xs = [a, f.const("b")]
+    for _ in range(theorems):
+        xs.append(f.app(f.const("g"), xs[-1]))
+
+    def body(x, below):
+        r = x
+        for _ in range(6):
+            r = f.app(F, f.lam(A, f.app(c, below, f.var(0))), f.app(c, r, f.app(F, f.lam(A, f.app(c, f.var(0), below)), r)))
+        return r
+
+    redex = f.app(f.lam(A, f.app(f.const("mk"), body(f.var(0), f.var(1)))), a)
+    t = f.app(f.const("use"), body(a, a), redex, f.const("hp"))
+    many = binders(f, A, a, 12)
+    for j in range(theorems):
+        v = t
+        for x in xs[1 : j + 1]:
+            v = f.app(f.const("skip"), f.let(A, x, many), v)
+        f.define("t%d" % j, p, v)
+    f.save("redex_numbers", True)
+
+
+redex_numbers(40)
+
+
 # A rule derived for a definition that is unfolded often. When it fires, the
 # values and the environments of its right side share a memo by their numbers.
 # The first theorems bind ever more variables before that, so that in one of
@@ -349,11 +400,7 @@ def firing(name, theorems, bad=False):
         xs.append(f.app(f.const("g"), xs[-1]))
 
     def bound(n):
-        """n variables of which the last term reads the one outside them"""
-        z = f.var(n)
-        for _ in range(n):
-            z = f.let(A, xs[0], z)
-        return z
+        return binders(f, A, xs[0], n)
 
     t = f.const("hp")
     for i, x in enumerate(xs):
