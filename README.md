@@ -1,77 +1,124 @@
 # lojok
 
-lojok is a Lean 4 kernel written in Mojo. It checks declarations in
-`lean4export` NDJSON and targets the verdicts of `leanchecker`: v4.38.0-rc1
-for export format 3.2, and v4.36.0 for format 3.1.
-It uses an evaluating checker for common declarations and a substitution
-checker for the full range of rules it implements.
+lojok is a second kernel for Lean 4, written in Mojo. Lean exports your theorem
+with everything it depends on, and lojok checks all of it again, so that you
+need not rely on Lean's own kernel alone. It checks all of mathlib in the
+[Lean Kernel Arena](https://arena.lean-lang.org).
 
-## Build and run
+## What you need
 
-On Linux x86-64, install [uv](https://docs.astral.sh/uv/) and a C toolchain,
-which Mojo uses to link.
-`scripts/build.sh` installs the locked Mojo and MAX nightly toolchain with uv.
-Run it from the lojok checkout and keep the binary's path for the steps below.
+- **Linux on x86-64**, with glibc 2.35 or newer and the libstdc++ of GCC 12 or
+  newer. Ubuntu 22.04 and 24.04, Debian 12 and Fedora 43 are tested. RHEL 9 and
+  its relatives are too old. There is no macOS or Windows version; WSL 2 should
+  work, but is not tested.
+- **git, a C toolchain and [uv](https://docs.astral.sh/uv/)** to build it. On
+  Ubuntu or Debian, `sudo apt install git build-essential` covers the first two.
+- **Lean 4.35.0 to 4.38.0-rc2**, installed with
+  [elan](https://github.com/leanprover/elan). Your project picks the version.
+- **Memory**: the mathlib theorem below takes 1.7 GB, all of mathlib 8.7 GB.
+- **Disk**: about 550 MB for the Mojo toolchain, inside the checkout.
+
+## Build it
 
 ```sh
+git clone https://github.com/pmatos/lojok
+cd lojok
 scripts/build.sh
-LOJOK="$PWD/build/lojok"
+build/lojok tests/loader/json_escaped_key.ndjson
 ```
 
-If you already have an NDJSON export, pass its path to lojok. You can try
-this with a fixture from the checkout.
+The build takes a minute or two and fetches the pinned Mojo toolchain the first
+time. The last command checks a small file from the tests and prints `accepted`.
+
+Mojo's compiler reports usage to Modular, its maker. `export
+MODULAR_TELEMETRY_ENABLED=false` before the build turns that off. lojok itself
+never uses the network.
+
+## Check your proof
+
+Go to the root of your Lean project and name the module and the theorem. Use
+the theorem's full name, with its namespace, and the path of your lojok
+checkout:
 
 ```sh
-MODULAR_THREAD_BUSY_WAIT_US=0 build/lojok -j 1 tests/loader/json_escaped_key.ndjson
+cd ~/my-project
+~/lojok/scripts/check_proof.py MyProject.Proof MyNamespace.theoremName
 ```
 
-Exit codes are `0` for accept, `1` for reject, `2` for decline, and `3`
-for a checker error.
+A theorem of mathlib, run from a mathlib checkout with its cache, gives
 
-## Verify a Lean proof
+```text
+$ ~/lojok/scripts/check_proof.py Mathlib.Data.Nat.Prime.Infinite Nat.exists_infinite_primes
+Lean 4.38.0-rc2, 3653 declarations, axioms: Classical.choice, Quot.sound, propext
+accepted
+```
 
-Start with a Lean theorem and its proof. Lean compiles the source to an
-`.olean` module, and the bundled `leanexport` tool writes the theorem and
-its dependencies to NDJSON for lojok to check. Use the same Lean version,
-v4.36.0 or v4.38.0-rc1, for both steps. The example uses v4.38.0-rc1.
+The script builds the module, exports the theorem and runs lojok on the export.
 
-With [Elan](https://github.com/leanprover/elan) installed, save this example
-as `Proof.lean` in a scratch directory.
+**No project?** A single file works too. Save this as `Proof.lean`
 
 ```lean
 theorem swapAnd (p q : Prop) : p ∧ q → q ∧ p :=
   fun h => ⟨h.2, h.1⟩
-
-#print axioms swapAnd
 ```
 
-From that directory, in the same shell where you set `LOJOK`, run
+and run `~/lojok/scripts/check_proof.py Proof.lean swapAnd`. If elan says that
+no default toolchain is configured, run `elan default stable` first.
+
+## What the answer means
+
+| lojok prints | Exit code | Meaning |
+|---|---|---|
+| `accepted` | 0 | Every declaration in the export type-checks. |
+| `rejected: ...` | 1 | A declaration is wrong, or the file is malformed. |
+| `declined: ...` | 2 | lojok can't tell, for example for an export format newer than 3.2. |
+| `error: ...` | 3 | Something else went wrong, such as a missing file. |
+
+`accepted` is about the proof, not about what it proves. Three things are left
+to you:
+
+- **The statement.** Check that it says what you mean.
+- **The axioms.** The script lists them. `propext`, `Classical.choice` and
+  `Quot.sound` are the usual ones of Lean. If it lists `sorryAx`, the proof is
+  incomplete, and the script says so and exits with 1.
+- **The source file.** lojok checks what Lean compiled, not the text you wrote.
+  [Lean's guide to validating proofs](https://lean-lang.org/doc/reference/latest/ValidatingProofs/)
+  explains what else can go wrong.
+
+If lojok rejects a proof that Lean accepts, or the other way round, please
+[open an issue](https://github.com/pmatos/lojok/issues) with the export; the
+script writes it to a file with `--keep export.ndjson`.
+
+## Lean versions
+
+Exports of Lean 4.38 (format 3.2) are checked by the rules of its kernel,
+v4.38.0-rc1, which rc2 did not change. Exports of Lean 4.35 to 4.37 (format 3.1)
+are checked by the rules of v4.36.0. The kernel of 4.37 differs from that in a
+few corner cases, listed in
+[docs/lean-kernel-challenge.md](docs/lean-kernel-challenge.md).
+
+Lean before 4.35 does not come with `leanexport`. Build
+[lean4export](https://github.com/leanprover/lean4export) for your version and
+give its output to lojok. lojok is not tested with those versions.
+
+## Run it by hand
+
+lojok reads the NDJSON that `leanexport` and `lean4export` write. In a project:
 
 ```sh
-elan toolchain install leanprover/lean4:v4.38.0-rc1 &&
-elan run leanprover/lean4:v4.38.0-rc1 lean -o Proof.olean Proof.lean &&
-LEAN_PATH="$PWD" elan run leanprover/lean4:v4.38.0-rc1 leanexport Proof -- swapAnd > proof.ndjson &&
-MODULAR_THREAD_BUSY_WAIT_US=0 "$LOJOK" -j 1 proof.ndjson
+lake build +MyProject.Proof
+lake env leanexport MyProject.Proof -- MyNamespace.theoremName > proof.ndjson
+~/lojok/build/lojok proof.ndjson
 ```
 
-Lean reports that `swapAnd` uses no axioms, and lojok prints `accepted`.
+If `leanexport` prints `PANIC ... not found in environment`, the name is wrong.
+It still writes a file, with nothing to check in it, and lojok accepts that
+file. The script above catches this.
 
-For a proof in an existing Lake project pinned to one of these versions, run
-from the project's root. Replace `MyProject.Proof` with the module containing
-your theorem and `MyNamespace.theoremName` with its fully qualified name.
-
-```sh
-lake build +MyProject.Proof &&
-lake env leanexport MyProject.Proof -- MyNamespace.theoremName > proof.ndjson &&
-MODULAR_THREAD_BUSY_WAIT_US=0 "$LOJOK" -j 1 proof.ndjson
-```
-
-An `accepted` verdict means the exported proof type-checks under the
-axioms it uses. Check that the Lean statement says what you intend to
-prove, and use `#print axioms` to review those assumptions. If the output
-lists `sorryAx`, the proof or one of its dependencies is incomplete.
-[Lean's proof-validation guide](https://lean-lang.org/doc/reference/latest/ValidatingProofs/)
-explains how to interpret the axiom list.
+Without `-- name`, `leanexport` writes the whole module and all that it
+imports. `-j 8` checks such a large export with 8 threads.
+`MODULAR_THREAD_BUSY_WAIT_US=0` saves some processor time at the start, which
+only matters for measurements.
 
 ## Development
 
@@ -86,6 +133,9 @@ Use Conventional Commit messages and PR titles. Changes to `main` go
 through squash-merged pull requests with green checks. [AGENTS.md](AGENTS.md)
 records the development rules, including the verifier checks for soundness
 changes.
+
+`scripts/package.sh VERSION` packs a prebuilt lojok that needs no Mojo
+toolchain. It takes LLVM 23 and an x86-64 processor with AVX2.
 
 ## Lean Kernel Arena
 
