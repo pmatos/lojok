@@ -14,6 +14,7 @@ that made it.
 
 from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
 from std.memory import bitcast, pack_bits, unsafe_memset_zero
+from std.collections import Set
 from std.os import getenv
 from std.sys import CompilationTarget, get_defined_int, llvm_intrinsic, size_of
 from std.sys._assembly import inlined_assembly
@@ -155,6 +156,21 @@ comptime OWN_PAGES_NODES = 1 << 22
 comptime MAX_STACK = 1 << 26
 # byte shuffles in FastChecker.packs
 comptime PACKS = 5 * 16
+# zeta remembers for good which values lack a local (VRec.lacks) once a
+# search for that local took more steps than this
+comptime ZETA_LONG = 4096
+# in zetatab: the value or environment does not contain the local
+comptime LACKS = NONE - 1
+# Terms that read variables 63 or more binders away are trimmed to exactly
+# what they read only once a declaration took this many steps: it costs more
+# than it saves where little is evaluated twice.
+comptime WIDE_STEPS = 1 << 16
+# slots of an environment that are trimmed at once
+comptime WIDE_BLOCK = 31
+# from how many loose variables on a term is never trimmed so
+comptime WIDE_VARS = 4096
+# words of wide_bits after which the next declaration starts it anew
+comptime WIDE_WORDS = 1 << 22
 comptime MAX_RECS = 1 << 29
 comptime MAX_ENVS = 1 << 28
 # environments from which etab does not grow any more
@@ -895,6 +911,8 @@ struct VRec(TrivialRegisterPassable):
     var k: UInt8
     var open: UInt8
     """Whether it contains a local: 0 not known yet, else 1 no, 2 yes."""
+    var lacks: UInt16
+    """Bit i set when it is known not to contain the local z_xs[i]."""
     var a: UInt32
     var b: UInt32
     var c: UInt32
@@ -1081,6 +1099,15 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var utab: Tab[]
 
     var l_type: List[UInt32]
+    var l_env: List[UInt32]
+    """The first environment made after each local."""
+    var z_xs: List[UInt32]
+    """The locals that zeta took long to look for, at most 16. Values
+    remember which of these they lack (VRec.lacks)."""
+    var z_bit: UInt16
+    """The bit in VRec.lacks of the local that zeta replaces, or 0."""
+    var z_met: Bool
+    """Whether zeta met the local since this was last cleared."""
 
     var evtab: Cache[Self.O_EVTAB, Self.L_EVTAB, LOW2, WIDE = Self.V]
     var inftab: Cache[Self.O_INFTAB, Self.L_INFTAB, LOW2, WIDE = True]
@@ -1141,6 +1168,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var probe_hit: Bool
     var n_probe_out: Int
     var x_budget: Int
+    var x_wide: Int
+    """WIDE_STEPS, or 0 in the verify modes, or LOJOK_X_WIDE."""
     var x_cheap: Int
     var loaded: Int
     var masks: Pointer[UInt64, MutUntrackedOrigin]
@@ -1148,6 +1177,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     """Store.reps: the first node that a loaded node is a copy of."""
     var sup_lo: List[UInt64]
     var sup_lo_s: List[UInt64]
+    var widetab: Tab[]
+    """Where in wide_bits the variables start that a loaded node with a wide
+    mask reads."""
+    var wide_bits: List[UInt64]
+    """Bit i % 64 of a node's word i // 64 is set when it reads variable i."""
     var sup_s: Tab[]
     var trimtab: Cache[Self.O_TRIMTAB, Self.L_TRIMTAB, LOW2]
     var evp: VCache[Self.O_EVP, Self.L_EVP]
@@ -1345,6 +1379,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.u_ll = List[UInt32]()
         self.utab = Tab[](6)
         self.l_type = List[UInt32]()
+        self.l_env = List[UInt32]()
+        self.z_xs = List[UInt32]()
+        self.z_bit = 0
+        self.z_met = False
         self.evtab = {}
         self.inftab = {}
         self.lvtab = {}
@@ -1385,6 +1423,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.reps = tc[].s[].reps
         self.sup_lo = List[UInt64]()
         self.sup_lo_s = List[UInt64]()
+        self.widetab = Tab[](10)
+        self.wide_bits = List[UInt64]()
         self.in_probe = False
         self.probe_end = 0
         self.step_cap = DECL_STEPS
@@ -1393,6 +1433,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.poll_at = NO_POLL
         self.probe_hit = False
         self.n_probe_out = 0
+        self.x_wide = env_int("LOJOK_X_WIDE", 0 if Self.V else WIDE_STEPS)
         self.x_budget = PROBE_BUDGET
         self.x_cheap = CHEAP_PROBE_BUDGET
         var xb = String(getenv("LOJOK_X_BUDGET"))
@@ -1456,7 +1497,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if self.own_pages and self.n_session_resets == 0:
             self.keep_pages()
         self.vals.clear()
-        self.vals.append(VRec(0xFF, 0, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE))
+        self.vals.append(VRec(0xFF, 0, 0, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE))
         self.vtab.reset()
         self.sps.clear()
         self.sp_items.clear()
@@ -1480,6 +1521,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.u_n.append(0)
         self.u_ll.append(0)
         self.l_type.clear()
+        self.l_env.clear()
+        self.z_xs.clear()
         var caches = Int(Pointer(to=self)) - Self.LOW
         if self.own_pages:
             if self.n_session_resets > 0:
@@ -1545,6 +1588,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if self.sup_s.count() * 4 > self.sup_s.mask:
             self.sup_s.reset()
             self.sup_lo_s.clear()
+        if len(self.wide_bits) > WIDE_WORDS:
+            self.widetab.reset()
+            self.wide_bits.clear()
         self.derivations = 0
         self.fv_on = self.tc[].verify
         self.fv_depth = 0
@@ -1863,7 +1909,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var id = len(self.vals)
         if id >= self.vlimit:
             raise self.fault("value limit")
-        self.vals.append(VRec(k, 0, a, b, c, d, NONE, NONE, NONE, NONE))
+        self.vals.append(VRec(k, 0, 0, a, b, c, d, NONE, NONE, NONE, NONE))
         return UInt32(id)
 
     @always_inline
@@ -2187,6 +2233,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def local(mut self, ty: UInt32) raises Fault -> UInt32:
         var id = UInt32(len(self.l_type))
         self.l_type.append(ty)
+        self.l_env.append(UInt32(len(self.envs)))
         return self.mk(V_LOCAL, id, 0, 0, 0)
 
     @always_inline
@@ -2541,9 +2588,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return m
 
     def agree(self, o: UInt32, env: UInt32, m: UInt64) -> Bool:
-        """Whether o and env hold the same value in every slot of m."""
-        if (m >> 63) != 0:
-            return False
+        """Whether o and env hold the same value in every slot of m, which
+        is exact."""
         var a = o
         var b = env
         var mm = m
@@ -2566,6 +2612,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var me = self.masks[unsafe_offset=Int(e)]
         var mo = self.masks[unsafe_offset=Int(oe)]
         if me == mo:
+            if (me >> 63) != 0:
+                # a node with a wide mask is a copy of itself only
+                return oe == e and self._agree_wide(o, env, e)
             return self.agree(o, env, me)
         return self._same_values(o, mo, env, me)
 
@@ -2604,7 +2653,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if m == 0:
             return 0
         if (m >> 63) != 0:
-            return env
+            return self._trim_wide(env, e)
         var n = 64 - Int(count_leading_zeros(m))
         var size = Int(self._e_size(env))
         if n > size:
@@ -2651,6 +2700,165 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             r = self.push(r, out[unsafe_offset=k])
         self.top = base
         self.trimtab.put(m, env, r)
+        return r
+
+    # A mask says of variable 63 and those above only that there are some, and
+    # below a binder it may name too many of the others. Terms under many
+    # binders are common in long symbolic proofs, and trimming them needs the
+    # exact variables.
+
+    @no_inline
+    def _far_reads(mut self, e: UInt32) raises Fault -> Int:
+        """Where in wide_bits the variables that e reads start. e has a wide
+        mask and elbr(e) of them at most."""
+        var i = self.widetab.find(UInt64(e), 0)
+        var at = self.widetab.val(i)
+        if at != NONE:
+            return Int(at)
+        self.tick()
+        var words = (Int(self.elbr(e)) + 63) // 64
+        var l = List[UInt64](length=words, fill=0)
+        var k = self.ek(e)
+        if k == E_BVAR:
+            var v = Int(self.ea(e))
+            l[v // 64] = UInt64(1) << UInt64(v % 64)
+        elif k == E_APP:
+            self._wide_add(l, self.ea(e), False)
+            self._wide_add(l, self.eb(e), False)
+        elif k == E_LAM or k == E_PI:
+            self._wide_add(l, self.ea(e), False)
+            self._wide_add(l, self.eb(e), True)
+        elif k == E_LET:
+            self._wide_add(l, self.ea(e), False)
+            self._wide_add(l, self.eb(e), False)
+            self._wide_add(l, self.ec(e), True)
+        elif k == E_PROJ:
+            self._wide_add(l, self.ea(e), False)
+        else:
+            raise self.fault("unexpected expression kind")
+        at = UInt32(len(self.wide_bits))
+        self.wide_bits.extend(l^)
+        self.widetab.put(UInt64(e), 0, at)
+        comptime if Self.V:
+            if self.fv_on:
+                self._fv_wide(e, Int(at))
+        return Int(at)
+
+    def _wide_add(mut self, mut l: List[UInt64], e: UInt32, under: Bool) raises Fault:
+        """Add to l the variables that e reads, seen from outside a binder
+        when e is under one."""
+        var m = self.masks[unsafe_offset=Int(e)]
+        if (m >> 63) == 0:
+            l[0] |= m >> 1 if under else m
+            return
+        var at = self._far_reads(e)
+        var words = (Int(self.elbr(e)) + 63) // 64
+        for j in range(words):
+            var w = self.wide_bits.unsafe_get(at + j)
+            if under:
+                w >>= 1
+                if j + 1 < words:
+                    w |= self.wide_bits.unsafe_get(at + j + 1) << 63
+            # under a binder the last word may be empty and past the end
+            if w != 0:
+                l[j] |= w
+
+    @no_inline
+    def _agree_wide(mut self, o: UInt32, env: UInt32, e: UInt32) raises Fault -> Bool:
+        """agree for the variables of a term with a wide mask."""
+        if self.steps() < self.x_wide or Int(self.elbr(e)) >= WIDE_VARS:
+            return False
+        var at = self._far_reads(e)
+        var a = o
+        var b = env
+        for i in range(0, Int(self.elbr(e)), 4):
+            if a == b:
+                return True
+            ref ra = self.envs.unsafe_get(Int(a))
+            ref rb = self.envs.unsafe_get(Int(b))
+            var m = (self.wide_bits.unsafe_get(at + i // 64) >> UInt64(i % 64)) & 15
+            if (~_equal4(ra.near, rb.near) & m) != 0:
+                return False
+            a = ra.far()
+            b = rb.far()
+        return True
+
+    @no_inline
+    def _trim_wide(mut self, env: UInt32, e: UInt32) raises Fault -> UInt32:
+        """trim for a term with a wide mask."""
+        var n = Int(self.elbr(e))
+        if self.steps() < self.x_wide or n >= WIDE_VARS:
+            return env
+        var k2 = env | (3 << 30)
+        var hit = self.trimtab.get(UInt64(e), k2)
+        comptime if Self.V:
+            hit = self._fv_use(F_TRIM, hit, env, e)
+        if hit != NONE:
+            return hit
+        if n > Int(self._e_size(env)):
+            raise self.fault("loose bound variable")
+        var at = self._far_reads(e)
+        # Blocks of WIDE_BLOCK slots, counted from the outermost slot that is
+        # kept, so that a binder more or less inside changes one block only.
+        # The innermost block has the rest.
+        var m = (n + WIDE_BLOCK - 1) // WIDE_BLOCK
+        var first = n - WIDE_BLOCK * (m - 1)
+        var ens = self._reserve(m + 1)
+        var x = env
+        for j in range(m + 1):
+            self.stack.unsafe_set(ens + j, x)
+            if j < m:
+                x = self._drop(x, UInt64(first if j == 0 else WIDE_BLOCK))
+        var words = (n + 63) // 64
+        var r = UInt32(0)
+        for j in reversed(range(m)):
+            var w = first if j == 0 else WIDE_BLOCK
+            var i = 0 if j == 0 else first + WIDE_BLOCK * (j - 1)
+            var read = self.wide_bits.unsafe_get(at + i // 64) >> UInt64(i % 64)
+            if i % 64 != 0 and i // 64 + 1 < words:
+                read |= self.wide_bits.unsafe_get(at + i // 64 + 1) << UInt64(64 - i % 64)
+            r = self._trim_block(
+                self.stack.unsafe_get(ens + j), w, read & ((UInt64(1) << UInt64(w)) - 1), self.stack.unsafe_get(ens + j + 1), r
+            )
+        self.top = ens
+        self.trimtab.put(UInt64(e), k2, r)
+        return r
+
+    def _trim_block(mut self, env: UInt32, w: Int, reads: UInt64, tail: UInt32, r0: UInt32) raises Fault -> UInt32:
+        """r0 with the first w slots of env before it, those not in reads
+        replaced by the dummy. tail is env without them."""
+        # the bit above the slots tells apart blocks of different length
+        var k1 = ((reads | (UInt64(1) << UInt64(w))) << 32) | UInt64(r0)
+        var k2 = env | (1 << 28)
+        var hit = self.trimtab.get(k1, k2)
+        if hit != NONE:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_block(env, w, reads, r0, hit)
+            return hit
+        var base = self._reserve(w + 3) # filled four at a time
+        var out = self.stack.ptr().unsafe_offset(base)
+        var x = env
+        # the slots from k on are the ones that env has
+        var k = 0
+        for i in range(0, w, 4):
+            ref rec = self.envs.unsafe_get(Int(x))
+            var bits = SIMD[DType.uint32, 4](UInt32((reads >> UInt64(i)) & 15)) & SIMD[DType.uint32, 4](1, 2, 4, 8)
+            out.unsafe_offset(i).unsafe_store(bits.ne(0).select(rec.near, SIMD[DType.uint32, 4](self.dummy)))
+            for j in range(i, min(i + 4, w)):
+                if out[unsafe_offset=j] != rec.near[j - i]:
+                    k = j + 1
+            x = rec.far()
+        var r = r0
+        if r0 == tail:
+            r = self._drop(env, UInt64(k))
+        else:
+            k = w
+        while k > 0:
+            k -= 1
+            r = self.push(r, out[unsafe_offset=k])
+        self.top = base
+        self.trimtab.put(k1, k2, r)
         return r
 
     # ------------------------------------------------------------------
@@ -4336,72 +4544,134 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             self.infp.put_keep(self.reps[unsafe_offset=Int(e)], e, kp, en, r)
         return r
 
-    def zeta(mut self, xid: UInt32, v: UInt32, t: UInt32) raises Fault -> UInt32:
-        """t with the local xid replaced by the value v."""
+    def replace_local(mut self, x: UInt32, v: UInt32, t: UInt32) raises Fault -> UInt32:
+        """t with the local x replaced by the value v."""
+        self.z_bit = 0
+        for i in range(len(self.z_xs)):
+            if self.z_xs[i] == x:
+                self.z_bit = UInt16(1) << UInt16(i)
+        self.z_met = False
+        var before = self.steps()
+        var r = self.zeta(x, v, t)
+        if self.z_bit == 0 and self.steps() - before > ZETA_LONG and len(self.z_xs) < 16:
+            self.z_xs.append(x)
+        return r
+
+    # The three functions below leave z_met set when they met x. What they
+    # return is their argument itself when they did not.
+
+    def zeta(mut self, x: UInt32, v: UInt32, t: UInt32) raises Fault -> UInt32:
+        """t with the local x replaced by the value v. A value is made after
+        everything in it, so one older than x can't contain x."""
+        if t < x or (self.vals.unsafe_get(Int(t)).lacks & self.z_bit) != 0:
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_lacks(x, t)
+            return t
         if not self._vopen(t):
             return t
-        var kx = (UInt64(xid) << 32) | UInt64(v)
+        var kx = (UInt64(x) << 32) | UInt64(v)
         var hit = self.zetatab.get(kx, t)
         comptime if Self.V:
-            hit = self._fv_use(F_ZETA, hit, xid, v, t)
+            hit = self._fv_use(F_ZETA, hit, x, v, t)
         if hit != NONE:
+            if hit == LACKS:
+                comptime if Self.V:
+                    if self.fv_on:
+                        self._fv_lacks(x, t)
+                return t
+            self.z_met = True
             return hit
         self.tick()
+        var outer = self.z_met
+        self.z_met = False
         var k = self.kind(t)
         var r = t
         if k == V_PI:
-            r = self.mk_pi(self.zeta(xid, v, self._va(t)), self.zeta_clo(xid, v, self._vb(t)))
+            var dom = self.zeta(x, v, self._va(t))
+            var c = self.zeta_clo(x, v, self._vb(t))
+            if self.z_met:
+                r = self.mk_pi(dom, c)
         elif k == V_LAM:
-            r = self.mk_lam(self.zeta_lazy(xid, v, self._va(t)), self.zeta_clo(xid, v, self._vb(t)))
+            var dom = self.zeta_lazy(x, v, self._va(t))
+            var c = self.zeta_clo(x, v, self._vb(t))
+            if self.z_met:
+                r = self.mk_lam(dom, c)
         elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
-            var head: UInt32
-            if k == V_LOCAL:
-                head = v if self._va(t) == xid else self.mk(V_LOCAL, self._va(t), 0, 0, 0)
-            elif k == V_CONST:
-                head = self.mk(V_CONST, self._va(t), self._vb(t), 0, 0)
-            else:
-                head = self.proj(self._va(t), self._vb(t), self.zeta(xid, v, self._vc(t)))
+            var of: UInt32 = 0
+            if k == V_PROJ:
+                of = self.zeta(x, v, self._vc(t))
+            elif k == V_LOCAL and self._va(t) == self._va(x):
+                self.z_met = True
             var n = self.nargs(t)
-            if n == 0:
-                r = head
-            else:
-                var l = self.take()
-                for j in range(n):
-                    l.append(self.zeta(xid, v, self.arg(t, j)))
-                r = self.apply(head, l, 0, n)
-                self.give(l^)
-        self.zetatab.put(kx, t, r)
+            var l = self.take()
+            for j in range(n):
+                l.append(self.zeta(x, v, self.arg(t, j)))
+            if self.z_met:
+                # What is built here may be computed at once, and that may
+                # infer types. ONLY mode replaces no local, but if it did,
+                # this walk would still go on for x.
+                var bit = self.z_bit
+                if k == V_PROJ:
+                    r = self.proj(self._va(t), self._vb(t), of)
+                elif k == V_CONST:
+                    r = self.mk(V_CONST, self._va(t), self._vb(t), 0, 0)
+                elif self._va(t) == self._va(x):
+                    r = v
+                else:
+                    r = self.mk(V_LOCAL, self._va(t), 0, 0, 0)
+                if n != 0:
+                    r = self.apply(r, l, 0, n)
+                self.z_bit = bit
+                self.z_met = True
+            self.give(l^)
+        if self.z_met:
+            self.zetatab.put(kx, t, r)
+        else:
+            self.zetatab.put(kx, t, LACKS)
+            self.vals.unsafe_get(Int(t)).lacks |= self.z_bit
+            self.z_met = outer
         return r
 
-    def zeta_env(mut self, xid: UInt32, v: UInt32, env: UInt32) raises Fault -> UInt32:
-        if env == 0 or not self._e_open(env):
+    def zeta_env(mut self, x: UInt32, v: UInt32, env: UInt32) raises Fault -> UInt32:
+        if env < self.l_env.unsafe_get(Int(self._va(x))) or not self._e_open(env):
             return env
-        var kx = (UInt64(xid) << 32) | UInt64(v)
+        var kx = (UInt64(x) << 32) | UInt64(v)
         var k2 = env | (1 << 31)
         var hit = self.zetatab.get(kx, k2)
         comptime if Self.V:
-            hit = self._fv_use(F_ZETA_ENV, hit, xid, v, env)
+            hit = self._fv_use(F_ZETA_ENV, hit, x, v, env)
         if hit != NONE:
+            if hit == LACKS:
+                comptime if Self.V:
+                    if self.fv_on:
+                        self._fv_lacks(x, k2)
+                return env
+            self.z_met = True
             return hit
-        var tl = self.envs.unsafe_get(Int(env)).tail()
-        var hd = self.envs.unsafe_get(Int(env)).head()
-        var tl2 = self.zeta_env(xid, v, tl)
-        var hd2 = self.zeta(xid, v, hd)
-        var r = env if (tl2 == tl and hd2 == hd) else self.push(tl2, hd2)
+        var outer = self.z_met
+        self.z_met = False
+        var tl = self.zeta_env(x, v, self.envs.unsafe_get(Int(env)).tail())
+        var hd = self.zeta(x, v, self.envs.unsafe_get(Int(env)).head())
+        if not self.z_met:
+            self.zetatab.put(kx, k2, LACKS)
+            self.z_met = outer
+            return env
+        var r = self.push(tl, hd)
         self.zetatab.put(kx, k2, r)
         return r
 
-    def zeta_clo(mut self, xid: UInt32, v: UInt32, c: UInt32) raises Fault -> UInt32:
+    def zeta_clo(mut self, x: UInt32, v: UInt32, c: UInt32) raises Fault -> UInt32:
         var ci = Int(c)
         var env = self.clos.unsafe_get(ci).env
-        var env2 = self.zeta_env(xid, v, env)
+        var env2 = self.zeta_env(x, v, env)
         if env2 == env:
             return c
         return self.clo(env2, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body, ((self.clos.unsafe_get(ci).st & 1) != 0))
 
-    def zeta_lazy(mut self, xid: UInt32, v: UInt32, lz: UInt32) raises Fault -> UInt32:
+    def zeta_lazy(mut self, x: UInt32, v: UInt32, lz: UInt32) raises Fault -> UInt32:
         var env = self._z_env(lz)
-        var env2 = self.zeta_env(xid, v, env)
+        var env2 = self.zeta_env(x, v, env)
         if env2 == env:
             return lz
         return self.lazy(env2, self._z_sub(lz), self._z_e(lz))
@@ -4436,7 +4706,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.depth = d0
         if not uses:
             return t
-        return self.zeta(self._va(x), self.ev(env, sub, a), t)
+        return self.replace_local(x, self.ev(env, sub, a), t)
 
     @no_inline
     def _infer_app[M: UInt64](mut self, k1: UInt64, kp: UInt64, at: Int) raises Fault -> UInt32:
@@ -5818,6 +6088,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var sp = self.top
         var d0 = self.depth
         var e0 = self.eager
+        var bit = self.z_bit
+        var met = self.z_met
         self._set_probe(False, 0)
         self.fv_depth += 1
         var ok = False
@@ -5831,6 +6103,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.probe_hit = False
         self.depth = d0
         self.eager = e0
+        self.z_bit = bit
+        self.z_met = met
         return ok
 
     @no_inline
@@ -6054,6 +6328,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if not self.fv_on or not self._fv_pick():
             return hit
         var d0 = self.depth
+        var bit = self.z_bit
+        var met = self.z_met
         self.fv_depth += 1
         self.fv_redo = which < F_DIRECT
         var ok: Bool
@@ -6062,9 +6338,13 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         except err:
             self.fv_depth -= 1
             self.fv_redo = False
+            self.z_bit = bit
+            self.z_met = met
             raise err^
         self.fv_depth -= 1
         self.depth = d0
+        self.z_bit = bit
+        self.z_met = met
         if not ok or self.fv_redo:
             self.fv_redo = False
             self._fv_mismatch("entry of kind " + String(which) + " for", a, b)
@@ -6081,9 +6361,13 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if which == F_LEVELS:
             return self.inst_ll(a, b) == hit
         if which == F_ZETA:
-            return self._fv_same(self.zeta(a, b, c), hit if Int(hit) < len(self.vals) else NONE)
+            self.z_met = False
+            var t = self.zeta(a, b, c)
+            return self.z_met and self._fv_same(t, hit if Int(hit) < len(self.vals) else NONE)
         if which == F_ZETA_ENV:
-            return self._fv_same_env(self.zeta_env(a, b, c), hit)
+            self.z_met = False
+            var env = self.zeta_env(a, b, c)
+            return self.z_met and self._fv_same_env(env, hit)
         if which == F_CONST_TYPE:
             return self._fv_same(self.const_type(a, b), hit)
         if which == F_CONST_PROOF:
@@ -6143,6 +6427,110 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_depth -= 1
         if not self._fv_same(r, hit):
             self._fv_mismatch("field memo", r, hit)
+
+    @no_inline
+    def _fv_block(mut self, env: UInt32, w: Int, reads: UInt64, r0: UInt32, hit: UInt32):
+        """Look at every slot of what _trim_block remembered. A slot that is
+        not read may keep its value."""
+        if not self._fv_pick():
+            return
+        var x = env
+        var y = hit
+        var ok = Int(self._e_size(hit)) == w + Int(self._e_size(r0))
+        for i in range(w):
+            if not ok:
+                break
+            var got = self.envs.unsafe_get(Int(y)).head()
+            var has = self.envs.unsafe_get(Int(x)).head()
+            ok = got == has or (got == self.dummy and ((reads >> UInt64(i)) & 1) == 0)
+            x = self.envs.unsafe_get(Int(x)).tail()
+            y = self.envs.unsafe_get(Int(y)).tail()
+        if not ok or y != r0:
+            self._fv_mismatch("block of slots", env, hit)
+
+    @no_inline
+    def _fv_wide(mut self, e: UInt32, at: Int) raises Fault:
+        """Find the variables that e reads again, without masks."""
+        if not self._fv_pick():
+            return
+        var n = Int(self.elbr(e))
+        var l = List[UInt64](length=(n + 63) // 64, fill=0)
+        # terms, with the number of binders that they are under above them
+        var seen = Set[UInt64]()
+        var todo: List[UInt64] = [UInt64(e)]
+        while len(todo) > 0:
+            var i = todo.pop()
+            if i in seen:
+                continue
+            if len(seen) == FRESH_STEPS:
+                self.tc[].verified -= 1
+                self.tc[].abandoned += 1
+                return
+            seen.add(i)
+            var x = UInt32(i & 0xFFFF_FFFF)
+            var under = i >> 32
+            if UInt64(self.elbr(x)) <= under:
+                continue
+            var k = self.ek(x)
+            if k == E_BVAR:
+                var v = Int(UInt64(self.ea(x)) - under)
+                l[v // 64] |= UInt64(1) << UInt64(v % 64)
+                continue
+            todo.append((under << 32) | UInt64(self.ea(x)))
+            if k == E_LAM or k == E_PI:
+                todo.append(((under + 1) << 32) | UInt64(self.eb(x)))
+            elif k == E_APP or k == E_LET:
+                todo.append((under << 32) | UInt64(self.eb(x)))
+            if k == E_LET:
+                todo.append(((under + 1) << 32) | UInt64(self.ec(x)))
+        for j in range(len(l)):
+            if l[j] != self.wide_bits[at + j]:
+                self._fv_mismatch("variables", e, UInt32(j))
+                return
+
+    @no_inline
+    def _fv_lacks(mut self, x: UInt32, t: UInt32) raises Fault:
+        """Look for the local x in t, which is said to lack it."""
+        if not self._fv_pick():
+            return
+        var xid = self._va(x)
+        # a value, or an environment with bit 31 set
+        var seen = Set[UInt32]()
+        var todo: List[UInt32] = [t]
+        while len(todo) > 0:
+            var i = todo.pop()
+            if i in seen:
+                continue
+            if len(seen) == FRESH_STEPS:
+                self.tc[].verified -= 1
+                self.tc[].abandoned += 1
+                return
+            seen.add(i)
+            var env: UInt32 = 0
+            if (i >> 31) != 0:
+                ref rec = self.envs.unsafe_get(Int(i & ~(UInt32(1) << 31)))
+                todo.append(rec.head())
+                env = rec.tail()
+            else:
+                var k = self.kind(i)
+                if k == V_LOCAL and self._va(i) == xid:
+                    self._fv_mismatch("lacks a local", x, t)
+                    return
+                if k == V_PI:
+                    todo.append(self._va(i))
+                elif k == V_LAM:
+                    var dom = self._z_env(self._va(i))
+                    if dom != 0:
+                        todo.append(dom | (1 << 31))
+                elif k == V_PROJ:
+                    todo.append(self._vc(i))
+                if k == V_PI or k == V_LAM:
+                    env = self._c_env(self._vb(i))
+                elif k == V_LOCAL or k == V_CONST or k == V_PROJ:
+                    for j in range(self.nargs(i)):
+                        todo.append(self.arg(i, j))
+            if env != 0:
+                todo.append(env | (1 << 31))
 
     def _fv_restore(mut self, v: UInt32, m: UInt32, which: Int):
         ref rec = self.vals.unsafe_get(Int(v))
