@@ -159,6 +159,11 @@ recursors and their rules again. For constants that the export declares,
 lojok lets the fast engine do that after the block is published, as it did
 for the types of other recursors.
 
+When the export lacks a constructor or recursor of a nested block, its checks
+do not wait: the rules may name the missing constant, which only the check of
+the block itself knows. The first version did not do this. It crashed when
+such a block was the last of the file and declined some right files.
+
 How this is tested:
 
 - With any `--verify-*` flag every block is checked in both ways, and a

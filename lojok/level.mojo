@@ -498,6 +498,26 @@ def instantiate(s: SPtr, l: UInt32, ps: List[UInt32], ls: List[UInt32]) -> UInt3
     return mk_imax(s, a, b)
 
 
+@always_inline
+def _param_at(s: SPtr, l: UInt32, ps: List[UInt32], p_off: Int, n: Int, l_off: Int) -> UInt32:
+    """instantiate_at for a parameter."""
+    var nm = la(s, l)
+    for i in range(n):
+        if ps.unsafe_get(p_off + i) == nm:
+            return s[].ll_items.unsafe_get(l_off + i)
+    return l
+
+
+@always_inline
+def _part_at(s: SPtr, l: UInt32, ps: List[UInt32], p_off: Int, n: Int, l_off: Int) -> UInt32:
+    """instantiate_at without a call for a parameter or a closed level."""
+    if not has_param(s, l):
+        return l
+    if lkind(s, l) == L_PARAM:
+        return _param_at(s, l, ps, p_off, n, l_off)
+    return instantiate_at(s, l, ps, p_off, n, l_off)
+
+
 def instantiate_at(s: SPtr, l: UInt32, ps: List[UInt32], p_off: Int, n: Int, l_off: Int) -> UInt32:
     """instantiate with the names ps[p_off:p_off + n] and the levels
     s.ll_items[l_off:l_off + n], read in place."""
@@ -505,16 +525,12 @@ def instantiate_at(s: SPtr, l: UInt32, ps: List[UInt32], p_off: Int, n: Int, l_o
         return l
     var k = lkind(s, l)
     if k == L_PARAM:
-        var nm = la(s, l)
-        for i in range(n):
-            if ps.unsafe_get(p_off + i) == nm:
-                return s[].ll_items.unsafe_get(l_off + i)
-        return l
+        return _param_at(s, l, ps, p_off, n, l_off)
     if k == L_SUCC:
-        var a = instantiate_at(s, la(s, l), ps, p_off, n, l_off)
+        var a = _part_at(s, la(s, l), ps, p_off, n, l_off)
         return l if a == la(s, l) else mk_succ(s, a)
-    var a = instantiate_at(s, la(s, l), ps, p_off, n, l_off)
-    var b = instantiate_at(s, lb(s, l), ps, p_off, n, l_off)
+    var a = _part_at(s, la(s, l), ps, p_off, n, l_off)
+    var b = _part_at(s, lb(s, l), ps, p_off, n, l_off)
     if a == la(s, l) and b == lb(s, l):
         return l
     if k == L_MAX:
@@ -522,17 +538,32 @@ def instantiate_at(s: SPtr, l: UInt32, ps: List[UInt32], p_off: Int, n: Int, l_o
     return mk_imax(s, a, b)
 
 
-def has_undef_param(s: SPtr, l: UInt32, ps: List[UInt32]) -> Bool:
-    """Whether `l` mentions a parameter whose name is not in `ps`."""
+@always_inline
+def undef_param(s: SPtr, l: UInt32, ps: List[UInt32]) -> Bool:
+    """has_undef_param without a call for a parameter or a closed level."""
     if not has_param(s, l):
         return False
-    var k = lkind(s, l)
-    if k == L_PARAM:
+    if lkind(s, l) == L_PARAM:
         var n = la(s, l)
         for i in range(len(ps)):
-            if ps[i] == n:
+            if ps.unsafe_get(i) == n:
                 return False
         return True
-    if k == L_SUCC:
-        return has_undef_param(s, la(s, l), ps)
-    return has_undef_param(s, la(s, l), ps) or has_undef_param(s, lb(s, l), ps)
+    return has_undef_param(s, l, ps)
+
+
+def has_undef_param(s: SPtr, l0: UInt32, ps: List[UInt32]) -> Bool:
+    """Whether `l0` mentions a parameter whose name is not in `ps`."""
+    var l = l0
+    while has_param(s, l):
+        var k = lkind(s, l)
+        if k == L_PARAM:
+            var n = la(s, l)
+            for i in range(len(ps)):
+                if ps.unsafe_get(i) == n:
+                    return False
+            return True
+        if k != L_SUCC and has_undef_param(s, lb(s, l), ps):
+            return True
+        l = la(s, l)
+    return False

@@ -37,7 +37,7 @@ struct Memo(Movable):
 
     @always_inline
     def reset(mut self):
-        if self.room != len(self.slots) // 2:
+        if self.room != len(self.slots) >> 1:
             self._reset()
 
     @no_inline

@@ -1,6 +1,6 @@
 """Write small declaration files that repeat a term or a constant where one
 part of a cache key differs."""
-from export_file import File, copied
+from export_file import File, block, copied
 
 
 # Two constants with the same universe arguments, whose parameter lists differ
@@ -22,6 +22,48 @@ for n in range(1, 5):
                 f.define("second", one, f.const("B", *ones))
             f.save("params_%d_%d%s" % (n, i, "_wrong" if bad else ""), not bad)
 
+# Two constants with the same universe parameters in another order, applied to
+# the same levels. Each must put them for its own order.
+for n in range(2, 6):
+    names = ["u%d" % j for j in range(n)]
+    for i in range(n - 1):
+        other = names[:i] + [names[i + 1], names[i]] + names[i + 2:]
+        for bad in (False, True):
+            f = File()
+            f.axiom("A", f.sort(f.param(names[i])), names)
+            f.axiom("B", f.sort(f.param(names[i])), other)
+            levels = [f.lit(j + 1) for j in range(n)]
+            f.define("first", f.sort(levels[i]), f.const("A", *levels))
+            f.define("second", f.sort(levels[i if bad else i + 1]), f.const("B", *levels))
+            f.save("params_order_%d_%d%s" % (n, i, "_wrong" if bad else ""), not bad)
+
+# The same term in two declarations, which names all universe parameters of the
+# first one. The second one has them in another order, or one more, or lacks
+# one, or has another one in its place. The term is a constant with all of
+# them, or a type with a sort for each.
+for n in (1, 2, 4, 5):
+    names = ["u%d" % j for j in range(n)]
+    lists = {"reversed": names[::-1], "more": ["w"] + names, "last": names[1:] + ["w", names[0]]}
+    for i in range(n):
+        lists["lacks_%d_wrong" % i] = names[:i] + names[i + 1:]
+        lists["other_%d_wrong" % i] = names[:i] + ["w"] + names[i + 1:]
+    for sorts in (False, True):
+        for what, ps in lists.items():
+            f = File()
+            prop = f.sort(0)
+            f.n("w")
+            us = [f.param(u) for u in names]
+            f.axiom("q", prop)
+            q = f.const("q")
+            if sorts:
+                term = f.pi(*[f.sort(u) for u in us], q)
+            else:
+                f.axiom("P", f.pi(prop, prop, prop), names)
+                term = f.app(f.const("P", *us), q, q)
+            f.define("first", prop, f.pi(term, term), names)
+            f.define("second", prop, f.pi(term, term, q), ps)
+            f.save("params_%s_%d_%s" % ("sorts" if sorts else "const", n, what), not what.endswith("wrong"))
+
 # The same head of an application in two declarations, of which only the first
 # one has the universe parameter that it names.
 for args in (1, 2):
@@ -37,6 +79,72 @@ for args in (1, 2):
         f.define("first", prop, mk(*[q] * args), ["u"])
         f.define("second", prop, mk(*([q] * (args - 1) + [r])), ps)
         f.save("head_level_%d_%d_wrong" % (args, len(ps)), False)
+
+# A term that names a universe parameter: its value depends on the level that
+# the definition is used at, and it may be checked again only where that
+# parameter is declared. With n variables, or an argument with none.
+def level_terms(f, n):
+    """Terms over the last n variables, of type A or, for a function, A -> A."""
+    A, u = f.const("A"), f.param("u")
+    if n == 0:
+        C, a = f.const("C", u), f.const("a")
+        return {
+            "const": f.app(f.const("c"), C),
+            "app": f.app(f.const("c"), f.app(f.const("H", u), a)),
+            "second": f.app(f.const("d"), a, C),
+            "lam": f.lam(A, f.app(f.const("d"), f.var(0), C)),
+            "all": f.app(f.const("all"), f.pi(A, f.app(f.const("W"), C))),
+        }
+    xs = lambda up=0: [f.var(i + up) for i in range(n)]
+    C = f.const("C", u)
+    return {
+        "app": f.app(C, *xs()),
+        "nested": f.app(f.const("c"), f.app(C, *xs())),
+        "let": f.let(A, f.app(C, *xs()), f.app(f.const("d"), f.var(0), f.var(n))),
+        "beta": f.app(f.lam(A, f.app(C, *xs(1))), f.var(0)),
+        "head": f.app(f.app(f.const("H", u), *xs()), f.var(0)),
+        "lam": f.lam(A, f.app(C, *xs(1))),
+        "all": f.app(f.const("all"), f.pi(A, f.app(f.const("W"), f.app(C, *xs(1))))),
+    }
+
+
+def level_start(n):
+    f = File()
+    prop = f.sort(0)
+    f.axiom("A", f.sort(f.lit(1)))
+    A = f.const("A")
+    f.axiom("a", A)
+    f.axiom("c", f.pi(A, A))
+    f.axiom("d", f.pi(A, A, A))
+    f.axiom("C", f.pi(*[A] * n, A), ["u"])
+    f.axiom("H", f.pi(*[A] * n, A, A), ["u"])
+    f.axiom("W", f.pi(A, prop))
+    f.axiom("V", f.pi(f.pi(A, A), prop))
+    f.axiom("all", f.pi(prop, A))
+    return f
+
+
+for n in (0, 1, 5):
+    for what in level_terms(level_start(n), n):
+        for bad in (False, True):
+            f = level_start(n)
+            A = f.const("A")
+            t = level_terms(f, n)[what]
+            to, says = (f.pi(A, A), "V") if what == "lam" else (A, "W")
+            f.define("g", f.pi(*[A] * n, to), f.lam(*[A] * n, t), ["u"])
+            f.define("k", f.pi(*[A] * n, to), f.lam(*[A] * n, t), ["u"])
+            used = lambda name, k: f.app(f.const(says), f.app(f.const(name, f.lit(k)), *[f.const("a")] * n))
+            f.axiom("h", used("g", 1))
+            f.define("t", used("k", 2 if bad else 1), f.const("h"))
+            f.save("level_value_%s_%d%s" % (what, n, "_wrong" if bad else ""), not bad)
+        for i, ps in enumerate((("u",), ("v", "u"), (), ("v",))):
+            f = level_start(n)
+            A = f.const("A")
+            t = level_terms(f, n)[what]
+            to = f.pi(A, A) if what == "lam" else A
+            f.define("g", f.pi(*[A] * n, to), f.lam(*[A] * n, t), ["u"])
+            f.define("k", f.pi(*[A] * n, to), f.lam(*[A] * n, t), ps)
+            f.save("level_check_%s_%d_%d%s" % (what, n, i, "" if i < 2 else "_wrong"), i < 2)
 
 # A chain of three arrows of which one part lives in a higher universe.
 for i in range(-1, 4):
@@ -420,3 +528,71 @@ def firing(name, theorems, bad=False):
 firing("rule_numbers", 40)
 firing("rule", 1)
 firing("rule_wrong", 1, True)
+
+
+# The type of an open term with a universe parameter is remembered for the
+# term, the values of its variables and the levels put for the parameters: the
+# last two entries of a term. Here the term is the body of `fun x => ...` in W,
+# and `m z` unfolds to the same function. W and Z are compared at a level and
+# a value for z, in the order of `ways`. At level 0 the function is a proof
+# and at level 1 it is not, so an entry of the other level would be wrong. In
+# "older" that is the one before the last.
+for kind in ("app", "proj"):
+    for name, ways in (("last", ((0, "a"), (1, "a"))), ("older", ((0, "a"), (0, "b"), (1, "b"), (1, "a")))):
+        f = File()
+        f.recursors = True
+        u, w = f.param("u"), f.param("w")
+        f.axiom("A", f.sort(f.lit(1)))
+        A = f.const("A")
+        f.axiom("a", A)
+        f.axiom("b", A)
+        f.axiom("P", f.sort(u), ["u"])
+        P = f.const("P", u)
+        f.axiom("Q", f.pi(f.pi(A, P), f.sort(0)), ["u"])
+        if kind == "proj":
+            S = f.const("S", w)
+            sort = f.sort(f.put("il", {"max": [f.lit(1), w]}))
+            block(f, [("S", sort, [("S.mk", f.pi(f.const("P", w), S), 1)])], ps=("w",), hasEta=True, hasProjections=True)
+        f.axiom("s", f.pi(A, A, f.const("S", u) if kind == "proj" else P), ["u"])
+        body = f.app(f.const("s", u), f.var(1), f.var(0))
+        if kind == "proj":
+            body = f.proj("S", 0, body)
+        fun = f.lam(A, body)
+        f.define("m", f.pi(A, A, P), f.lam(A, fun), ["u"])
+        Q = f.const("Q", u)
+        f.define("W", f.pi(A, f.sort(0)), f.lam(A, f.app(Q, fun)), ["u"])
+        f.define("Z", f.pi(A, f.sort(0)), f.lam(A, f.app(Q, f.app(f.const("m", u), f.var(0)))), ["u"])
+        for i, (level, z) in enumerate(ways):
+            W, Z = (f.app(f.const(c, f.lit(level)), f.const(z)) for c in "WZ")
+            f.define("t%d" % i, f.pi(W, Z), f.lam(W, f.var(0)))
+        f.save("type_level_%s_%s" % (kind, name), True)
+
+# Argument lists of the same length that differ in the first or the last
+# argument alone. F unfolds to that argument. There are enough of them for some
+# to share a short hash (LOJOK_X_HASH).
+for n in (4, 5, 8, 9):
+    for place in ("first", "last"):
+        for bad in (False, True):
+            f = File()
+            f.axiom("A", f.sort(f.lit(1)))
+            A = f.const("A")
+            f.axiom("a", A)
+            f.axiom("p", f.sort(0))
+            p = f.const("p")
+            f.axiom("G", f.pi(A, f.sort(0)))
+            body = f.app(f.const("G"), f.var(n - 1 if place == "first" else 0))
+            f.define("F", f.pi(*[A] * n, f.sort(0)), f.lam(*[A] * n, body))
+            args = [f.const("a")] * (n - 1)
+            args.insert(0 if place == "first" else n - 1, f.var(0))
+            f.axiom("h", f.pi(A, f.app(f.const("F"), *args)))
+            f.axiom("use", f.pi(A, f.app(f.const("G"), f.var(0)), p, p))
+            f.axiom("hp", p)
+            t = f.const("hp")
+            for i in range(100):
+                f.axiom("c%d" % i, A)
+            for i in range(100):
+                x = f.const("c%d" % i)
+                y = f.const("c98") if bad and i == 99 else x
+                t = f.app(f.const("use"), x, f.app(f.const("h"), y), t)
+            f.define("t", p, t)
+            f.save("%s_argument_%d%s" % (place, n, "_wrong" if bad else ""), not bad)

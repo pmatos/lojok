@@ -11,7 +11,7 @@ from std.sys import CompilationTarget
 from std.sys._assembly import inlined_assembly
 from std.sys.intrinsics import prefetch
 
-from lojok.copies import U64s, _BINDER, _PI, _PROJ, _part
+from lojok.copies import U64s, _LAM, _PI, _PROJ, _part
 from lojok.io import release, reserve
 from lojok.level import SPtr
 from lojok.store import E_APP, E_BVAR, E_LAM, E_PI, E_PROJ, MAX_NODES, NODE_STEP, FIRST_NODE, KIND_BITS, node_number, node_ptr
@@ -82,7 +82,7 @@ def _parts(i: Int, m: UInt64, w0: UInt64) -> _Key:
         return _Key(pa, _part(b, m))
     # the node's own variable is the body's first
     return _Key(
-        pa | _BINDER | UInt64(Int(kd == E_PI)) * _PI,
+        pa | (_PI if kd == E_PI else _LAM),
         _part(b, (m << 1) | 1),
     )
 

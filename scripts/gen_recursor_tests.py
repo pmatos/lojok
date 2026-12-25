@@ -387,3 +387,61 @@ def small_mutual(f, change, what):
 case("small_mutual", small_mutual,
      large=("two propositions eliminate into every sort", None),
      level=("a motive goes to Type", in_minor(lambda f: f.sort(0), lambda f: f.type)))
+
+
+# ----------------------------------------------------------------------
+# generated constants that the export lacks
+
+
+def nested(f, field):
+    """Box and E, a type with a Box of itself and the given field."""
+    Box, E, u = f.const("Box"), f.const("E"), f.param("u")
+    v = f.var
+    block(f, [("Box", f.pi(f.type, f.type), [("Box.mk", f.pi(f.type, v(0), f.app(Box, v(1))), 1)])], params=1)
+    of = f.app(Box, E)
+    head = [f.pi(E, f.sort(u)), f.pi(of, f.sort(u)),
+            f.pi(field, of, f.app(v(2), v(0)), f.app(v(4), f.app(f.const("E.mk"), v(2), v(1)))),
+            f.pi(E, f.app(v(3), v(0)), f.app(v(3), f.app(f.const("Box.mk"), E, v(1))))]
+    rec, aux = f.const("E.rec", u), f.const("E.rec_1", u)
+    rule = lambda c, *fields_use: {"ctor": f.n(c), "nfields": len(fields_use) - 1, "rhs": f.lam(*head, *fields_use)}
+
+    def one(name, major, motive, *rules):
+        return {"all": [f.n("E")], "isUnsafe": False, "k": False, "levelParams": [f.n("u")], "name": f.n(name),
+                "numIndices": 0, "numMinors": 2, "numMotives": 2, "numParams": 0, "rules": list(rules),
+                "type": f.pi(*head, major, f.app(v(motive), v(0)))}
+
+    call = lambda r, depth, x: f.app(r, v(depth - 1), v(depth - 2), v(depth - 3), v(depth - 4), x)
+    f.recs = [one("E.rec", E, 4, rule("E.mk", field, of, f.app(v(3), v(1), v(0), call(aux, 6, v(0))))),
+              one("E.rec_1", of, 3, rule("Box.mk", E, f.app(v(1), v(0), call(rec, 5, v(0)))))]
+    f.recursors = False
+    return [("E", f.type, [("E.mk", f.pi(field, of, E), 2)])]
+
+
+def lost(name, ok, why, change, early=False):
+    """The block of nested with changed recursors, as the last of the file and
+    before another declaration. With early, the recursor that the export lacks
+    is one of an earlier type, and a field of the block names it."""
+    for last in (True, False):
+        f = start()
+        field = f.A
+        if early:
+            T = f.const("T")
+            block(f, [("T", f.type, [("T.c", T, 0)])], change=lambda recs: recs.clear())
+            field = f.app(f.const("T.rec", f.lit(2)), f.lam(T, f.type), f.A, f.const("T.c"))
+        types = nested(f, field)
+        change(f, f.recs)
+        block(f, types, nested=1, isRec=True, change=lambda recs: recs.extend(f.recs))
+        if not last:
+            f.axiom("z", f.A)
+        f.save(name + ("" if last else "_then"), ok, why)
+
+
+def renamed(f, recs):
+    recs[0]["name"] = f.n("E.other")
+
+
+lost("nested", True, "", lambda f, recs: None)
+lost("nested_lost", True, "the export lacks E.rec, which a rule of E.rec_1 names", lambda f, recs: recs.pop(0))
+lost("nested_lost_aux", True, "the export lacks E.rec_1, which a rule of E.rec names", lambda f, recs: recs.pop(1))
+lost("nested_renamed", False, "E.rec has another name, and a rule of E.rec_1 names it", renamed)
+lost("nested_early", True, "the export lacks T.rec, which the rules name", lambda f, recs: None, early=True)

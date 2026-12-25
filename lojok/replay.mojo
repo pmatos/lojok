@@ -120,9 +120,9 @@ struct _Replay:
         if self.hdone[Int(n)]:
             return self.h[Int(n)]
         ref nm = self.s[].nm[]
-        var p = self.hash(nm.n_parent[Int(n)])
+        var p = self.hash(nm.recs[Int(n)].parent)
         var r: UInt64
-        if nm.n_kind[Int(n)] == N_NUM:
+        if nm.recs[Int(n)].kind == N_NUM:
             # hash on Nat: the value below 2^64, else 17
             var v = nm.num(Int(n))
             if v >= BIG_NUM:
@@ -136,7 +136,7 @@ struct _Replay:
                         v = UInt64(x)
             r = _mix(p, v)
         else:
-            r = _mix(p, _murmur(nm.n_bytes, Int(nm.n_off[Int(n)]), Int(nm.n_len[Int(n)]), 11))
+            r = _mix(p, _murmur(nm.n_bytes, Int(nm.recs[Int(n)].off), Int(nm.recs[Int(n)].len), 11))
         self.h[Int(n)] = r
         self.hdone[Int(n)] = True
         return r
@@ -153,8 +153,8 @@ struct _Replay:
                 return -1
             if b == 0:
                 return 1
-            var ka = nm.n_kind[Int(a)] == N_NUM
-            var kb = nm.n_kind[Int(b)] == N_NUM
+            var ka = nm.recs[Int(a)].kind == N_NUM
+            var kb = nm.recs[Int(b)].kind == N_NUM
             if ka and kb:
                 var x = nm.num(Int(a))
                 var y = nm.num(Int(b))
@@ -171,10 +171,10 @@ struct _Replay:
             elif kb:
                 return 1
             else:
-                var oa = Int(nm.n_off[Int(a)])
-                var ob = Int(nm.n_off[Int(b)])
-                var la = Int(nm.n_len[Int(a)])
-                var lb = Int(nm.n_len[Int(b)])
+                var oa = Int(nm.recs[Int(a)].off)
+                var ob = Int(nm.recs[Int(b)].off)
+                var la = Int(nm.recs[Int(a)].len)
+                var lb = Int(nm.recs[Int(b)].len)
                 for i in range(min(la, lb)):
                     var x = nm.n_bytes[oa + i]
                     var y = nm.n_bytes[ob + i]
@@ -182,8 +182,8 @@ struct _Replay:
                         return -1 if x < y else 1
                 if la != lb:
                     return -1 if la < lb else 1
-            a = nm.n_parent[Int(a)]
-            b = nm.n_parent[Int(b)]
+            a = nm.recs[Int(a)].parent
+            b = nm.recs[Int(b)].parent
 
     def less(mut self, a: UInt32, b: UInt32) -> Bool:
         var ha = self.hash(a)

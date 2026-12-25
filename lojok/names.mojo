@@ -12,18 +12,18 @@ def mk_name_str(s: SPtr, parent: UInt32, part: String) raises -> UInt32:
 
 
 def name_parent(s: SPtr, n: UInt32) -> UInt32:
-    return s[].nm[].n_parent[Int(n)]
+    return s[].nm[].recs[Int(n)].parent
 
 
 def _last_str(s: SPtr, n: UInt32) -> String:
-    var o = Int(s[].nm[].n_off[Int(n)])
-    var span = Span(s[].nm[].n_bytes)[o : o + Int(s[].nm[].n_len[Int(n)])]
+    var o = Int(s[].nm[].recs[Int(n)].off)
+    var span = Span(s[].nm[].n_bytes)[o : o + Int(s[].nm[].recs[Int(n)].len)]
     return String(unsafe_from_utf8=span)
 
 
 def name_append_after(s: SPtr, n: UInt32, i: Int) raises -> UInt32:
     """name::append_after(unsigned): `a.b` becomes `a.b_i`."""
-    if s[].nm[].n_kind[Int(n)] != N_STR:
+    if s[].nm[].recs[Int(n)].kind != N_STR:
         raise Error("internal: append_after on a non-string name")
     return mk_name_str(s, name_parent(s, n), _last_str(s, n) + "_" + String(i))
 
@@ -33,7 +33,7 @@ def name_concat(s: SPtr, a: UInt32, b: UInt32) raises -> UInt32:
     if b == 0:
         return a
     var p = name_concat(s, a, name_parent(s, b))
-    if s[].nm[].n_kind[Int(b)] == N_NUM:
+    if s[].nm[].recs[Int(b)].kind == N_NUM:
         return s[].name_num(p, s[].nm[].num(Int(b)))
     return mk_name_str(s, p, _last_str(s, b))
 
@@ -47,7 +47,7 @@ def name_replace_prefix(s: SPtr, n: UInt32, prefix: UInt32, new_prefix: UInt32) 
     var p = name_replace_prefix(s, parent, prefix, new_prefix)
     if p == parent:
         return n
-    if s[].nm[].n_kind[Int(n)] == N_NUM:
+    if s[].nm[].recs[Int(n)].kind == N_NUM:
         return s[].name_num(p, s[].nm[].num(Int(n)))
     return mk_name_str(s, p, _last_str(s, n))
 

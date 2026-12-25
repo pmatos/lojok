@@ -76,6 +76,18 @@ def sums(rng, rounds):
             yield "+", x, y, x + y
             yield "-", x, y, max(x - y, 0)
             yield "-", x + y, y, x
+    # A carry or borrow that stops at each limb in turn, with limbs above it
+    # that are only copied.
+    for n in range(1, 45):
+        for k in range(n + 1):
+            b = number(rng, rng.randint(1, min(3, n)))
+            low = 1 << 64 * k
+            high = number(rng, n - k) if k < n else 0
+            for x, y in ((high * low + low - 1, b), (high * low + low - 1, 1), (high * low + max(low - b, 0), b)):
+                yield "+", x, y, x + y
+                yield "-", x + y, y, x
+            yield "-", high * low, 1, max(high * low - 1, 0)
+            yield "-", high * low, b, max(high * low - b, 0)
 
 
 def bits(rng, rounds):
