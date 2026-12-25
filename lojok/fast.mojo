@@ -34,6 +34,7 @@ from lojok.nat import (
     OP_LOR, OP_XOR, OP_SHL, OP_SHR, OP_SUCC, OP_BYTES, op_word, op_wide,
     lit_limbs, mk_nat_lit, nat_size_bytes, nat_small, nat_add, nat_sub, nat_mul, nat_pow, nat_gcd,
     nat_mod, nat_div, nat_cmp, nat_land, nat_lor, nat_xor, nat_shl, nat_shr,
+    copy_limbs, same_limbs,
 )
 from lojok.store import (
     is_binder, is_head, Node, Masks, Reps, KIND_BITS, LPARAM_INFO, SHARED_INFO, _LBR_SHIFT, MASK_WIDE, node_number, node_ptr, NODES_AT, KEYS_AT, KEYS_BYTES,
@@ -4162,10 +4163,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             var id = Int(self.nl_slots[slot])
             if self.nl_hash[id] == h and Int(self.nl_len[id]) == n:
                 var old = self.nl_items.p.unsafe_offset(Int(self.nl_off[id]))
-                var diff = UInt64(0)
-                for i in range(n):
-                    diff |= old[unsafe_offset=i] ^ src[unsafe_offset=i]
-                if diff == 0:
+                if same_limbs(old, src, n):
                     return self.mk(V_NAT, UInt32(id), 1, 1, 0)
             slot = (slot + 1) & self.nl_mask
         var o = len(self.nl_items)
@@ -4175,8 +4173,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.nl_off.append(UInt32(o))
         self.nl_len.append(UInt32(n))
         self.nl_hash.append(h)
-        for i in range(n):
-            self.nl_items.append(src[unsafe_offset=i])
+        copy_limbs(self.nl_items.p.unsafe_offset(o), src, n)
+        self.nl_items.n += n
         self.nl_slots[slot] = id
         return self.mk(V_NAT, id, 1, 1, 0)
 

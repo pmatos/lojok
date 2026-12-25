@@ -386,6 +386,15 @@ list a number from the shorter one and the name. Mathlib went from 79.30 to
   failed comparisons kept for a session (m2 0.1% more), closures of one body
   compared by the values it reads (p100k 0.06% less).
 
+### Very large numbers on 2026-12-25
+
+A profile of all of mathlib showed a cost that none of the slices has: about
+1% went to a few thousand numbers with over a thousand limbs each. Every limb
+was copied on its own into the checker's store (9 instructions), and a carry or
+borrow through a long run of ones or zeros took 10 per limb. Copies, equality
+and such runs now go through 8 or 16 limbs at a time. Mathlib went from 76.35 to
+75.91 G by DynamoRIO; the slices stay as they were.
+
 ### Compiled rules on 2026-12-24
 
 Proofs by computation (`omega`, `grind`, `decide`) take about 6% of the

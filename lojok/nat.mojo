@@ -76,6 +76,35 @@ def nat_cmp(a: List[UInt64], b: List[UInt64]) -> Int:
 
 
 @always_inline
+def copy_limbs(to: Pointer[UInt64, MutUntrackedOrigin], p: Pointer[UInt64, _], n: Int):
+    """Copy n limbs from p to other memory."""
+    var i = 0
+    while i + 16 <= n:
+        comptime for j in range(4):
+            to.unsafe_offset(i + 4 * j).unsafe_store(p.unsafe_offset(i + 4 * j).unsafe_load[width=4]())
+        i += 16
+    while i < n:
+        to[unsafe_offset=i] = p[unsafe_offset=i]
+        i += 1
+
+
+@always_inline
+def same_limbs(p: Pointer[UInt64, _], q: Pointer[UInt64, _], n: Int) -> Bool:
+    var i = 0
+    while i + 8 <= n:
+        var x = p.unsafe_offset(i).unsafe_load[width=4]() ^ q.unsafe_offset(i).unsafe_load[width=4]()
+        var y = p.unsafe_offset(i + 4).unsafe_load[width=4]() ^ q.unsafe_offset(i + 4).unsafe_load[width=4]()
+        if (x | y).reduce_or() != 0:
+            return False
+        i += 8
+    while i < n:
+        if p[unsafe_offset=i] != q[unsafe_offset=i]:
+            return False
+        i += 1
+    return True
+
+
+@always_inline
 def _add_carry(c: UInt8, x: UInt64, y: UInt64) -> Tuple[UInt8, UInt64]:
     """The carry and the low word of x + y + c, for c = 0 or 1."""
     comptime if CompilationTarget.is_x86():
@@ -132,12 +161,22 @@ def _add_or_sub[sub: Bool](a: List[UInt64], b: List[UInt64], mut out: List[UInt6
     while i < m:
         c = _limb[sub](c, p[unsafe_offset=i], q[unsafe_offset=i], r[unsafe_offset=i])
         i += 1
-    while i < n and c != 0:
-        c = _limb[sub](c, p[unsafe_offset=i], 0, r[unsafe_offset=i])
-        i += 1
-    while i < n:
-        r[unsafe_offset=i] = p[unsafe_offset=i]
-        i += 1
+    if c != 0:
+        # a carry goes through limbs of ones, a borrow through zeros
+        comptime PASS = UInt64(0) if sub else ~UInt64(0)
+        while i + 8 <= n:
+            var x = p.unsafe_offset(i).unsafe_load[width=4]() ^ PASS
+            var y = p.unsafe_offset(i + 4).unsafe_load[width=4]() ^ PASS
+            if (x | y).reduce_or() != 0:
+                break
+            var to = SIMD[DType.uint64, 4](~PASS)
+            r.unsafe_offset(i).unsafe_store(to)
+            r.unsafe_offset(i + 4).unsafe_store(to)
+            i += 8
+        while i < n and c != 0:
+            c = _limb[sub](c, p[unsafe_offset=i], 0, r[unsafe_offset=i])
+            i += 1
+    copy_limbs(Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=Int(r.unsafe_offset(i))), p.unsafe_offset(i), n - i)
     return c != 0
 
 
