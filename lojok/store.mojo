@@ -22,7 +22,7 @@ from std.atomic import Atomic, Ordering
 from std.sys.intrinsics import prefetch
 
 from std.bit import byte_swap
-from std.sys import size_of, exit
+from std.sys import CompilationTarget, size_of, exit
 from std.memory import ArcPointer, bitcast
 
 from lojok.io import BytePtr, reserve, reserve_at, release, release_pages, drop_pages
@@ -76,9 +76,16 @@ comptime F_NONDEP: UInt32 = 4
 flags it describes the node itself and does not propagate to parents."""
 comptime F_INHERITED: UInt32 = F_LPARAM | F_FVAR
 
-# a node's info: the kind in a byte of its own, which one instruction can test
-# in memory, 4 flags, and one more than the greatest loose bound variable
-comptime KIND_BITS: UInt32 = 0xFF
+comptime NEAR = 16 if CompilationTarget.has_avx512f() else 4
+"""How many values an environment of the fast engine holds itself."""
+
+# a node's info: the kind in a byte that one instruction can test in memory,
+# 4 flags, and one more than the greatest loose bound variable
+comptime KIND_BITS: UInt32 = 0x7F
+comptime NEAR_INFO: UInt32 = 0x80 if CompilationTarget.has_avx512f() else 0
+"""In the byte of the kind, marks the bound variables below NEAR and nothing
+else. So one test finds a variable whose value takes one load, which nearly all
+are with AVX-512."""
 comptime _FLAG_SHIFT = 8
 comptime _LBR_SHIFT = 12
 comptime _FLAG_BITS: UInt32 = 0xF
@@ -93,9 +100,9 @@ comptime SHARED_INFO: UInt32 = 8 << _FLAG_SHIFT
 applications whose uses still count."""
 comptime MAX_LBR = (1 << 20) - 1
 comptime MASK_WIDE: UInt64 = 1 << 63
-comptime MASK_FAR: UInt64 = 0xF8 << 56
+comptime MASK_FAR: UInt64 = 0xFFF8 << 48
 """The mask of a variable from 63 up. It has more bits than MASK_WIDE so that a
-mask of up to four bits is always exact."""
+mask of up to 12 bits is always exact."""
 
 
 @always_inline
@@ -186,6 +193,11 @@ struct NodePart[T: TrivialRegisterPassable, AT: Int](TrivialRegisterPassable):
         return Pointer[UInt8, MutUntrackedOrigin](
             unsafe_from_address=NODES_AT - 8 * FIRST_NODE + Self.AT
         ).unsafe_offset(8 * id).unsafe_bitcast[Self.T]()
+
+    @always_inline
+    def beyond[by: Int](self, id: Int) -> Pointer[Self.T, MutUntrackedOrigin]:
+        """The same as unsafe_offset(id + by), with `by` in the address."""
+        return NodePart[Self.T, Self.AT + 8 * by]().unsafe_offset(id)
 
     @always_inline
     def __getitem__(self, *, unsafe_offset: Int) -> ref[MutUntrackedOrigin] Self.T:
@@ -1106,7 +1118,8 @@ struct Store(Movable):
             raise NodeError(NodeError.CORRUPT)
         if lbr > UInt32(MAX_LBR):
             raise NodeError(NodeError.BVARS)
-        node_ptr()[unsafe_offset=e] = Node(self._info(k, flags, lbr), n.a, n.b, n.c)
+        var near = NEAR_INFO if k == E_BVAR and Int(n.a) < NEAR else UInt32(0)
+        node_ptr()[unsafe_offset=e] = Node(self._info(k, flags, lbr) | near, n.a, n.b, n.c)
         comptime if not from_file:
             self.hashes[unsafe_offset=e] = 0
         if self.loading:

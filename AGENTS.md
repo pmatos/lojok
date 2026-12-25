@@ -112,8 +112,8 @@ build/lojok --only NAME FILE        # check one declaration (and the quotient)
 LOJOK_KEEP_GOING=1 build/lojok FILE # report every failing declaration, not just the first
 LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quotient
 LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
-scripts/pgo.sh build [OUT]          # profile-guided build with pgo/lojok.profdata (arena-build.sh does this)
-scripts/pgo-train.sh                # retrain pgo/lojok.profdata with nixpkgs' LLVM 23 (D7), in Docker
+scripts/pgo.sh build [OUT]          # profile-guided build for this processor, AVX-512 or x86-64-v3 (arena-build.sh does this)
+scripts/pgo-train.sh                # retrain the profiles in pgo/ with nixpkgs' LLVM 23 (D7), in Docker
 build/lojok --prelude-digests FILE  # digests of the file's native operations
 scripts/test_nat.py                 # big-number arithmetic vs Python's integers
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
@@ -122,6 +122,7 @@ scripts/gen_limit_tests.py          # rewrite tests/limits
 scripts/gen_order_tests.py tests/order  # rewrite tests/order
 scripts/check_fixtures.sh           # what CI runs: tracked fixtures, and the cache tests with every hit recomputed
 scripts/gen_key_tests.py tests/keys  # rewrite tests/keys
+scripts/gen_reuse_tests.py tests/reuse  # rewrite tests/reuse
 scripts/gen_number_tests.py         # rewrite tests/numbers, proofs by computation on 64 and 128 bit numbers
 scripts/gen_block_tests.py tests/blocks      # inductive blocks and quotients
 scripts/gen_recursor_tests.py tests/recursors # types of rare forms with their recursors, one place wrong

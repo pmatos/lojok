@@ -63,6 +63,81 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Vectors, first records and fewer steps together on 2026-12-25
+
+The sections on records found through their parent, tests that never fire,
+sixteen words at a time, fewer values in registers, and copies of small
+functions went in together. By DynamoRIO, with the profiles in `pgo/`:
+
+| File | before (29e81d8) | with AVX-512 | | for x86-64-v3 | |
+|---|---:|---:|---:|---:|---:|
+| Mathlib | 65.52 G | 55.21 G | −15.7% | 61.29 G | −6.5% |
+| p100k, its first 100,000 declarations | 6.91 G | 5.89 G | −14.7% | 6.49 G | −6.1% |
+| m2, a slice of mathlib | 3.19 G | 2.72 G | −14.8% | 3.02 G | −5.4% |
+
+Peak memory on mathlib goes from 9.8 GB to 11.1 GB with AVX-512 and to 10.4 GB
+without.
+
+Two things are in none of the sections. The top of the argument stack is kept
+as an address (`sp`), so that `_eval_app` and `_infer_app` need one register
+for their arguments instead of two: 0.3% on m2. And the names in
+`scripts/call_conventions.py` were chosen again: 0.6% with AVX-512, and 0.3%
+worse without it, for which there is no list of its own.
+
+**Tried without a gain:** short programs for terms that are evaluated often, a
+list of steps in place of the term. They saved 2.0% of mathlib before the last
+of these changes and 0.3% after it, with 0.5% to 0.9% more on the slices. An
+evaluation takes 138 instructions now, about as many as following a program.
+What stayed are their tests: `tests/reuse` evaluates one term at 256 values and
+then uses it at other values and universe levels.
+
+### Records found through their parent on 2026-12-25
+
+Every environment, argument list and closure is unique: its hash is looked up
+in a table before it is made. Most are never looked up again. On p100k that
+holds for 77% of 7.5 M environments, 58% of 3.8 M argument lists and 95% of
+1.6 M closures. Finding out that they are new costs under 3% of the
+instructions.
+
+Leaving them out of the tables, so that equal ones get different ids, costs
+more than it saves, because what the caches know under one id is then lost
+under the other. The environments of function types made that way cost 1.5%
+more on p100k, those of applied lambdas 0.1% more, and closures made p100k 3.3
+times and m2 6 times as expensive, although only one in twenty is found again.
+
+So records stay unique, but the first one made from a parent is found through
+the parent, as values already were through their argument list or closure:
+
+- `ERec.first` is the first environment that adds a value to this one,
+  `VRec.env` the only one with nothing but this value, and `ERec.clo` the first
+  closure with this environment.
+- A look at the parent settles 70% of the environment lookups on p100k without
+  a hash, and about 70% of the new ones never enter `etab`. Starting `etab` and
+  `ctab` at half their size cost 0.1% on mathlib, so they start as before.
+- **What is found through its parent is not in the table, and a parent that has
+  a first record leads to the table for every other one.** Both together keep
+  records unique. Environments that extend the empty one never use its `first`,
+  which is a filler that no value leads to.
+
+Counts by DynamoRIO, each with a profile trained on m2:
+
+| File | before | now | |
+|---|---:|---:|---:|
+| Mathlib | 65.51 G | 64.32 G | −1.8% |
+| p100k | 6.90 G | 6.79 G | −1.6% |
+| m2 | 3.19 G | 3.16 G | −0.9% |
+
+The records are larger, 48 bytes instead of 44 for a value and 36 for an
+environment, so mathlib's peak memory goes from 10.0 to 10.5 GB. The same for
+argument lists, through their last item, saved nothing more on p100k.
+
+Mistakes were planted in the new lookups, one at a time. Two passed all
+fixtures: taking another closure of the same environment, and taking the closure
+of a function's type for that of a function type. `tests/keys/closure_*` (18
+files) catches both. A third one did in a later round: taking the first
+function type made with a closure without a look at its domain, which accepts a
+proof of `A → p` as one of `B → p`. `domain_first_*` catches it.
+
 ### Comparisons, levels and bookkeeping on 2026-12-24
 
 The same reading of machine code as in the next section, for the parts that compare and
@@ -103,6 +178,273 @@ them now, and catches four more. The other six can't change a verdict: masks
 for another number of arguments only compare more than needed, whether an
 application may be a proof doesn't depend on how many arguments it has, one
 only trims less, and in `_accept_plain` a refusal is always decided again.
+
+### Tests that never fire on 2026-12-25
+
+Reading the hottest blocks misses what is spread thinly over all of them. So a
+scan of the compiled checker added up every compare-and-branch that goes the
+same way each time on mathlib. They are over 8% of all instructions, most of
+them needed. These were not. By DynamoRIO, with a retrained profile:
+
+| File | before (29e81d8) | now | |
+|---|---:|---:|---:|
+| Mathlib | 65.52 G | 64.85 G | −1.0% |
+| m2, a slice of mathlib | 3.19 G | 3.15 G | −1.1% |
+
+- `evp` and `infp` take closed applications too, which have the environment 0.
+  Hardly any gets that far, and two tests for them are gone from every
+  evaluation.
+- `_eval_app` doesn't count a step. A step is counted where a lambda gets an
+  argument (`apply_at`) instead, a tenth as often. Between two steps the
+  evaluation only walks through a term.
+- Lists of five to eight arguments have their own copy of `_intern_groups`,
+  without loops.
+- `_mk_on` and `_push_after` don't look at the first slot again, and new
+  spines and closures are stored in fewer pieces.
+
+Tried without a gain: keeping what `_eval_app` needs at the end in its part of
+the argument stack, so that LLVM doesn't load it again after each nested call
+(1% more). The base addresses of `etab`, `vtab` and `sp_slots` as constants
+would save about 0.4%, but tables that grow to gigabytes don't fit below 2^31
+next to the caches.
+
+Eight mistakes were planted in the keys and lookups of the night. Two passed
+all fixtures: a universe parameter that the declaration lacks, inside a `max`,
+`imax` or successor, and the last argument of a function whose type has to be
+unfolded first. `undeclared_*` and `unfolded_argument*` in `tests/keys` catch
+them.
+
+### Addresses that need no load on 2026-12-25
+
+After the joined version, by DynamoRIO with retrained profiles, the slices in
+the order of names:
+
+| File | before | with AVX-512 | | before | for x86-64-v3 | |
+|---|---:|---:|---:|---:|---:|---:|
+| Mathlib | 55.21 G | 53.98 G | −2.2% | 61.29 G | 60.33 G | −1.6% |
+| p100k, its first 100,000 declarations | 5.890 G | 5.746 G | −2.5% | 6.488 G | 6.362 G | −1.9% |
+| m2, a slice of mathlib | 2.718 G | 2.656 G | −2.3% | 3.016 G | 2.958 G | −1.9% |
+
+Peak memory on mathlib stays at 11.1 GB. The savings below are those on m2
+with AVX-512.
+
+- **The growing tables of the only checker lie at fixed places** (`Slots`):
+  the tables that find values, closures, environments and spines. All indices
+  of such a table have one more bit, which the mask puts there, so its memory
+  starts at 8 << that bit. A lookup needs neither a load nor an instruction for
+  the address. This needs hashes below 2^32, which crc32 gives. Growing copies
+  the table out, gives its pages back and fills it again in place. (−0.5%)
+- **The items of a spine follow its record** (`SpRec`), instead of lying in an
+  array of their own. So nothing loads where they start, and one end moves
+  instead of two. The ids of spines are no longer a multiple of anything, and
+  the limits of a session count words, not items: there is room for 2^29.
+  (−0.45%)
+- **A mark for variables below 16** (`NEAR_INFO`), in a free bit of the kind's
+  byte. One test finds a variable whose value is one load away, where the kind
+  and the index were tested before. All others take the way of the other terms.
+  Without AVX-512 only four values are that near, and the mark lost 1.8%, so
+  that build keeps the two tests. A kind read as a byte has the mark too:
+  compare it with `_is_bvar`. (−0.25%)
+- **The body of a binder reads its variable if bit 0 of its mask is set.** Bit
+  63, which stands for all variables from 63 up, stays set and moves down one
+  bit for each binder, so no second test is needed for it.
+- **The end of the argument stack fits an instruction**, with 61 << 20 words
+  instead of 64 << 20.
+- **`LOW1` and `LOW2` keep the low half of the key in the crc**: crc32 ignores
+  the high half of its start, so nothing has to clear it. (−0.3%)
+- The reader makes an application's record in six instructions; see
+  `docs/m1-loader.md`. (−1.2%)
+- The names in `scripts/call_conventions.py` were chosen again, for AVX-512.
+  (−0.2%)
+
+Not worth it: the table of constants' names at a fixed place, whose address
+needs 64 bits, so that an instruction takes the place of the load; the mark for
+near variables in the flags, which left 19 bits for the greatest variable,
+where Lean takes 20.
+
+14 mistakes were planted in the new code. The tests catch 8, with or without
+the verify modes. The others can't change a verdict: tables that grow wrongly
+only lose entries, an application whose arguments are counted wrongly is
+evaluated one argument at a time, and an application that seems closed because
+the top bit of its count of loose variables got lost is still refused, when the
+type of the variable itself is asked for.
+
+DynamoRIO itself breaks about one run in 20 on a busy machine, with a fault or
+an endless loop in the allocator's thread caches (`TcmallocSlab`). The version
+before does the same, and 240 runs without DynamoRIO were right.
+
+### Sixteen words at a time on 2026-12-25
+
+The caches that find a term by what its variables stand for were built around
+groups of four words, the width of an SSE register. With AVX-512 they work on
+16 at once, which it loads, compares and hashes in one instruction each. By
+DynamoRIO, with a retrained profile, on top of 29e81d8 alone:
+
+| File | before | with AVX-512 | |
+|---|---:|---:|---:|
+| Mathlib | 65.52 G | 61.11 G | −6.7% |
+| p100k, its first 100,000 declarations | 6.91 G | 6.49 G | −6.0% |
+| m2, a slice of mathlib | 3.19 G | 2.99 G | −6.2% |
+
+Compiling the old code for AVX-512 saves 0.7 to 0.9%. The rest is the layout:
+
+- **An environment holds its last 16 values** (`ERec`) instead of four. So the
+  values that a term reads are one load and one `vpcompressd` with the term's
+  mask, for 94% of the applications evaluated on m2. Two environments are
+  compared by one masked comparison (`agree`).
+- **One cache for values and types** (`wtab`, `WCache`) in place of `evp` and
+  `infp`. An entry is one cache line: up to 12 values of variables, the first
+  copy of the term, the result, and the substitution or the key of the mode.
+  A lookup hashes, loads and compares all of it at once, without a loop or a
+  test for each part. `evp` did this for up to four variables. Terms of more,
+  and all types, were found by the term alone, so that uses with different
+  values pushed each other out.
+- **Rounds of AES make the hash**: three, which fold 64 bytes to 16, take six
+  instructions. A good hash matters here: with one round less, everything
+  together took 5 to 8% more, because so many entries got the same place.
+- **A mask of up to 12 bits is always exact.** The mask of a variable from 63
+  up has 13 bits now (`MASK_FAR`) instead of five.
+- **`evtab` is half as large and `wtab` twice**, which saves 0.4% on mathlib.
+
+**A processor without AVX-512 keeps groups of four** (`NEAR`). It has the one
+cache too, with entries of 32 bytes for up to four variables. The layout for
+16 took 0.5 to 1% more there than what was before, because everything takes two
+steps then. `scripts/pgo.sh` builds for the processor it runs on, and each
+build has its profile in `pgo/`. The checker has no test for the processor
+while it runs.
+
+An environment has 96 bytes with AVX-512, and 48 without, instead of 36. So
+that a session doesn't grow with it, it ends at 24 << 20 environments. Counts
+for all of mathlib, with the changes in the sections around this one:
+
+| Environments of a session | peak memory | |
+|---|---:|---:|
+| 32 << 20 | 11.9 GB | 58.88 G |
+| **24 << 20** | 11.1 GB | 59.02 G |
+| 16 << 20 | 9.8 GB | 59.53 G |
+
+There is room for 47 << 20 in all, so that a declaration can make 22 million
+even at the end of a session. One that needs more ends in a fault, and the
+reference engine decides.
+
+35 mistakes were planted in the new code, one at a time: each word of an entry
+left out of the comparison, the marks, the places of values from further out,
+the mask of far variables, and the loops that compare two environments. Five
+passed the files that `tests/keys` had by then: a substitution
+that is not compared for terms of more than 12 variables, a set of parameters
+of which only the low bits are, values from two groups of 16 in the same
+place, the same with groups of four, and a mask of 5 bits for the far
+variables. `level_*_13`, `level_check_many`, `reads_*_spread_*`,
+`reads_*_groups_*` and `reads_*_far` catch them now. One
+can't change anything, the mark of terms of more than 12 variables: a term
+and its copies read the same number of them.
+
+Tried without a gain:
+
+- Environments cut down to what a term reads, found by their 16 values
+  (`trim`, `remap`): 0.5% worse on m2. About 70% are new, so the lookup
+  comes on top.
+- Argument lists of up to 16 hashed and compared at once: 0.5% worse. Nearly
+  all have up to four, for which two steps of crc32 are cheaper than AES.
+- The environment 16 steps out in each record, instead of four steps of four:
+  1% worse.
+- Reading the file by 64 bytes. An estimate only: `_term_lines` parses an
+  application in about 18 instructions, and one load for each line would
+  save two or three of them. The other 45 for a line make its node and look
+  for a copy, which depends on the lines before it.
+
+### Fewer values in registers on 2026-12-25
+
+The hottest functions, read once more in machine code after sixteen words at a
+time. By DynamoRIO, with retrained profiles; "before" is that version with
+everything else of the night:
+
+| File | before, AVX-512 | now | | before, v3 | now | |
+|---|---:|---:|---:|---:|---:|---:|
+| Mathlib | 58.88 G | 55.46 G | −5.8% | 63.74 G | 61.31 G | −3.8% |
+| p100k, its first 100,000 declarations | 6.28 G | 5.95 G | −5.3% | 6.73 G | 6.51 G | −3.3% |
+| m2, a slice of mathlib | 2.90 G | 2.74 G | −5.4% | 3.13 G | 3.02 G | −3.3% |
+
+- **`scripts/spare_registers.py`** (about 1.7%) changes the optimised IR twice.
+  A value that one cheap instruction makes, such as the environment's id from
+  a context, is made where it is used if those places run less often. LLVM
+  makes it once at the start and keeps a register for it, and barriers in the
+  source don't stop that. And an id that is an index in another block stays 64
+  bits wide, so that `llc` doesn't clear its upper half again there.
+- **Tables take the low bits of a hash** (`Tab`, `Tab1`, `Ids`, spines): a mask
+  instead of a shift by a count from memory. `LOJOK_X_HASH` keeps the low bits
+  accordingly.
+- **The entry of `wtab`** has its parts in an order that lets the first copy go
+  from memory straight to its place, and the environment's record is reached
+  from a context with one shift (`_ctx_place`). One test of the mask shows for
+  most terms that there are few variables, all near (`_find_by_values`).
+- **`_eval_app`** reads an argument that is a near variable straight from the
+  record and compares kinds in memory (`_is_kind`). The argument list is the
+  last thing on the stack, so zeros go behind it instead of a mask over it.
+- **A new value is one vector store and two words** (`_new_val`). What is the
+  same for all of them is a constant.
+- **Keys:** pairs of ids have a hash of two instructions (`_pair_hash`), and
+  `inftab`'s key has the environment in the upper half, as the context does
+  (`_type_key`). The key for the arguments of a checked application is its own.
+- `_reads0` looks at the lowest bit first, which settles nearly every case, and
+  only where a type is not known already.
+
+Tried without a gain: a cheaper hash for `wtab`, the result in the first word
+of its entry, a spine's length left out of the comparison, and widening every
+phi (1.2% worse).
+
+`scripts/pgo.sh` compares the IR before and after each script that rewrites it
+(`scripts/check_rewrite.py`, 5 seconds each, next to `llc`) and stops if a
+value could differ. LLVM's verifier runs after them too, but it only finds
+values of the wrong type or not made yet. The comparison takes no name from the
+scripts: every load, store, call and branch must have the same operands as
+before, each spelled out as its operations on earlier steps. Of 19 mistakes
+planted in the scripts, 16 change the code: it finds 15, and `llc` refuses the
+other, a copy that is used where it was not made. After 6,500 random changes of
+a name, a number or a line in the rewritten code, what it lets pass has the
+same value, is not used, or has two lines in another order.
+
+14 mistakes were planted in the checker's new code, one at a time. The verdicts
+of the fixtures show six: zeros one word too late behind the arguments, half of
+the name and levels left out, the environment left out of `inftab`'s key, a new
+value that counts as closed, and a value read one place behind the near ones.
+The runs with every hit recomputed show three more: a wrong substitution or
+first copy in `wtab`, and a parent that is not compared in `etab`. Two make the
+fast engine refuse, so the reference engine decides and no verdict changes: a
+new value with a type, and a wrong place for an environment. On m2 the
+`fast_fallbacks` of `--stats` go from 0 to over 12,000 then. The other three
+change nothing. `_infer_app` only uses `kc` where types are checked (two of
+them), and bit 0 of a mask is set already when the variable is read from more
+than 62 binders further in, because bit 63 stays and moves down (`_down`).
+
+### Copies of small functions and wide ids on 2026-12-25
+
+Three changes to how the hot functions call each other. By DynamoRIO, with a
+retrained profile:
+
+| File | before | now | |
+|---|---:|---:|---:|
+| Mathlib | 64.85 G | 63.90 G | −1.5% |
+| p100k, its first 100,000 declarations | 6.81 G | 6.70 G | −1.5% |
+| m2, a slice of mathlib | 3.15 G | 3.10 G | −1.6% |
+
+- **Copies in the hottest callers.** `push` and `mk` call a function when the
+  first slot doesn't have the record. With `HOT` they have the common case of
+  that function in place, which `_eval_app`, `_eval_binder` and `_infer_app`
+  use. Everywhere else a copy gains nothing. `_arg_type`, and in the reader
+  `fill`, `last_app`, `last_apps` and `_name_line`, are always in place now.
+  Worth 0.8% on m2. A copy of `_eval_app` or `_infer_app` in itself costs more.
+- **`scripts/widen_ids.py`** passes 32-bit ids between functions as 64-bit
+  numbers below 2^32. A function had to clear the upper half of each id that
+  it got before it could use it as an index. 0.4%. The same for results costs
+  0.7%.
+- The names in `scripts/call_conventions.py` were chosen again: `_eval_miss`
+  and `_infer_pi` are new. 0.2%.
+
+To find out which call is worth a copy, mark it `alwaysinline` in the
+optimised IR and run `always-inline` and the usual clean-up passes there. That
+takes half a minute for each call, without a new profile, and it predicted the
+result to about 0.1%.
 
 ### All changes of the night to 2026-12-25 together
 
@@ -1090,7 +1432,8 @@ Tried and rejected, with the change on m2:
   building the domain: 0.15 to 1.3 G worse. The domain is mostly in the
   cache already, or needed later.
 - Storing the first environment made from another in its record, and
-  instantiating Pi types without `insttab`: both slightly worse.
+  instantiating Pi types without `insttab`: both slightly worse. (The first
+  one pays since 2026-12-25, see "Records found through their parent".)
 - Training the profile on init and m2: 0.4% worse on m2 than on init and
   std.
 
@@ -1437,10 +1780,15 @@ operand. The profile only fits IR from the same source and Mojo nightly;
 `scripts/pgo.sh build` reports how many functions changed since it was
 trained.
 
-Since the sixth round `scripts/pgo.sh` builds for x86-64-v3 on every machine
-that can run it. Mojo's library picks vector widths by processor, and on one
-with AVX-512 over 50 functions no longer matched the profile. The script also
-passes the optimised IR through `scripts/sink_addresses.py` and
+Mojo's library picks vector widths by processor, and a profile only fits code
+with the same ones. So `scripts/pgo.sh` has two targets, each with its
+profile: `avx512` (`pgo/avx512.profdata.gz`) for processors with the AVX-512
+features of AMD's Zen 4 or Intel's Ice Lake, and `v3` (`pgo/lojok.profdata`)
+for any with AVX2. It takes the first one that the machine can run, unless
+`TARGET` names one. The binary for `avx512` does not run on lesser
+processors, so `scripts/package.sh` packs the other. The script also
+passes the optimised IR through `scripts/widen_ids.py`,
+`scripts/sink_addresses.py`, `scripts/spare_registers.py` and
 `scripts/call_conventions.py` before `llc`. Set
 `MOJO_FLAGS="--debug-level line-tables"` to profile the result, but not to
 count it: line tables change the code of about 50 functions.
@@ -1599,7 +1947,7 @@ sooner, or miss a "true" and leave it to unfolding or to the fallback.
   through. When the other side reaches one of those heads with equal
   arguments, both sides are equal, because the earlier form reduces to the
   current side.
-- **Projected caches** (`evp`, `infp`). A result computed under one
+- **Projected caches** (`wtab`). A result computed under one
   environment is reused under another that agrees on every slot the
   expression reads, or, for a copy of the expression, holds the same
   values in the slots the copy reads. Evaluation and inference read no

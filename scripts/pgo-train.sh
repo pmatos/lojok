@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Retrain pgo/lojok.profdata with the LLVM that reads the profile when the
+# Retrain the profiles in pgo/ with the LLVM that reads them when the
 # arena builds lojok: nixpkgs' LLVM 23 at the revision in arena-build.sh.
 # Runs the working tree, uncommitted changes included, in Ubuntu 22.04 with
 # the arena's nix shell.
 #   scripts/pgo-train.sh [ARENA_REV] [FILE...]
 # The default training input is tests/generated/init.ndjson.
-# Needs docker. Retrain after changing the source or the Mojo nightly.
+# Needs docker, and for pgo/avx512.profdata.gz a processor with its features (see
+# pgo.sh); without them that one stays as it is. Retrain after changing the
+# source or the Mojo nightly.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 arena_rev="${1:-54aba96}"
@@ -26,8 +28,13 @@ cat > "$work/inner.sh" <<EOF
 set -euo pipefail
 cp -r /w/src /work && cd /work
 bash scripts/arena-build.sh > /w/out/build.log 2>&1
-PATH=\$LLVM/bin:/work/.tools:\$PATH CLANG="\$CL/bin/clang" scripts/pgo.sh train ${args[*]}
-cp pgo/lojok.profdata /w/out/lojok.profdata
+export PATH=\$LLVM/bin:/work/.tools:\$PATH CLANG="\$CL/bin/clang"
+TARGET=v3 scripts/pgo.sh train ${args[*]}
+cp pgo/lojok.profdata /w/out/
+if [[ "\$(scripts/pgo.sh target)" == avx512 ]]; then
+  TARGET=avx512 scripts/pgo.sh train ${args[*]}
+  cp pgo/avx512.profdata.gz /w/out/
+fi
 EOF
 docker run --rm -v "$work:/w" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash -euc '
   export DEBIAN_FRONTEND=noninteractive
@@ -41,5 +48,8 @@ docker run --rm -v "$work:/w" -v lojok-cleanroom-nix:/nix ubuntu:22.04 bash -euc
   nix develop "github:leanprover/lean-kernel-arena/'"$arena_rev"'" -c bash /w/inner.sh
 '
 mkdir -p "$root/pgo"
-cp "$work/out/lojok.profdata" "$root/pgo/lojok.profdata"
-echo "wrote pgo/lojok.profdata"
+for f in "$work"/out/*.profdata*; do
+  cp "$f" "$root/pgo/"
+  echo "wrote pgo/$(basename "$f")"
+done
+[[ -f "$work/out/avx512.profdata.gz" ]] || echo "pgo/avx512.profdata.gz is now stale: this processor lacks what it needs" >&2

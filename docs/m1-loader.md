@@ -99,6 +99,12 @@ instructions, an increase of 0.04%.
 - App lines are read two at a time from an even id on, with one test and one
   conversion for both. No id in the middle of a pair ends in 0, so the text
   of the expected id needs no carry there.
+- With AVX-512 one shuffle takes the digits of both lines from their 64 bytes
+  (`app_pick`), and `_make_app` makes the 32 bytes of an application's record
+  from those of its operands in six instructions. It is assembly, because LLVM
+  splits it up or loads what an instruction could read itself. `_unknown` and
+  `_after` keep LLVM from working out a second copy of what the loop counts,
+  for which it has no registers.
 - The conversion takes 8 digits. A ninth is always 1 and comes in as a number
   that is added (`Layout.add`), which only the variant `LONG` of the loop does.
   So the tables for files with shorter ids must not accept 9 digits: the loop

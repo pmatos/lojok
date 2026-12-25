@@ -77,6 +77,17 @@ def _marked[mark: UInt64](part: UInt64) -> UInt64:
         return part | mark
 
 
+@always_inline
+def new_node[by: Int](base: Int) -> UInt32:
+    """base + by. LLVM would work it out in front of all its uses, where it
+    takes a register from what runs more often."""
+    comptime if by == 0 or not CompilationTarget.is_x86():
+        return UInt32(base + by)
+    else:
+        comptime assert by == 4
+        return inlined_assembly["leal 4(${1:q}), $0", UInt32, constraints="=r,r", has_side_effect=False](base)
+
+
 struct CopyTable(TrivialRegisterPassable):
     """The open-addressed table of the first nodes, over Store.cp_tab. A place
     holds both parts of a node, which say all about it but its numbering, and
@@ -95,8 +106,9 @@ struct CopyTable(TrivialRegisterPassable):
         self.mask = (UInt64(4) << UInt64(s[].cp_log2)) - 4
 
     @always_inline
-    def first(self, e: UInt32, pa: UInt64, pb: UInt64) -> UInt32:
-        """The first node with these parts, which is e if there is none yet."""
+    def first[by: Int = 0](self, base: Int, pa: UInt64, pb: UInt64) -> UInt32:
+        """The first node with these parts, which is base + by if there is none
+        yet."""
         var h: UInt64
         comptime if CompilationTarget._has_feature["sse4.2"]():
             # crc32 starts from 32 bits: the first operand's node will do, as
@@ -109,18 +121,27 @@ struct CopyTable(TrivialRegisterPassable):
         # The first place on its own: a loop from there would keep a copy of h.
         if self._holds(h, pa, pb):
             return self._node(h)[]
-        if self._node(h)[] != 0:
-            while True:
-                h = (h + 4) & self.mask
-                if self._holds(h, pa, pb):
-                    return self._node(h)[]
-                if self._node(h)[] == 0:
-                    break
+        # Each case puts the node by itself: behind both, the address of the
+        # parts would take a register.
+        if self._node(h)[] == 0:
+            var e = new_node[by](base)
+            self._put(h, e, pa, pb)
+            return e
+        while True:
+            h = (h + 4) & self.mask
+            if self._holds(h, pa, pb):
+                return self._node(h)[]
+            if self._node(h)[] == 0:
+                var e = new_node[by](base)
+                self._put(h, e, pa, pb)
+                return e
+
+    @always_inline
+    def _put(self, h: UInt64, e: UInt32, pa: UInt64, pb: UInt64):
         var t = self.parts.unsafe_offset(4 * h).unsafe_bitcast[UInt64]()
         t[unsafe_offset=0] = pa
         t[unsafe_offset=1] = pb
         self._node(h)[] = e
-        return e
 
     @always_inline
     def _holds(self, h: UInt64, pa: UInt64, pb: UInt64) -> Bool:
@@ -134,7 +155,7 @@ struct CopyTable(TrivialRegisterPassable):
         return self.parts.unsafe_offset(Int(h)).unsafe_offset(-PARTS_AT).unsafe_bitcast[UInt32]()
 
     @always_inline
-    def first_binder(self, e: UInt32, is_pi: Bool, pa: UInt64, pb: UInt64) -> UInt32:
+    def first_binder(self, e: Int, is_pi: Bool, pa: UInt64, pb: UInt64) -> UInt32:
         """`first` for a lambda or Pi e with type part pa and body part pb. Its
         own variable is the body's first."""
         return self.first(e, _marked[_PI](pa) if is_pi else _marked[_LAM](pa), pb)
@@ -157,13 +178,13 @@ struct CopyTable(TrivialRegisterPassable):
             var b = Int(UInt32(w1))
             var kd = UInt32(w0) & KIND_BITS
             if kd == E_APP:
-                r = self.first(r, _part(a, m), _part(b, m))
+                r = self.first(i, _part(a, m), _part(b, m))
             elif kd == E_LAM or kd == E_PI:
-                r = self.first_binder(r, kd == E_PI, _part(a, m), _part(b, (m << 1) | 1))
+                r = self.first_binder(i, kd == E_PI, _part(a, m), _part(b, (m << 1) | 1))
             elif kd == E_PROJ:
-                r = self.first(r, _part(a, m) | _PROJ, w1)
+                r = self.first(i, _part(a, m) | _PROJ, w1)
             elif kd == E_BVAR:
-                r = self.first(r, _PROJ, 0xFFFF_FFFF_FFFF_FFFF)
+                r = self.first(i, _PROJ, 0xFFFF_FFFF_FFFF_FFFF)
         reps[unsafe_offset=i] = r
 
 

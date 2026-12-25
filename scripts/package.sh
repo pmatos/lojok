@@ -2,7 +2,7 @@
 # Pack a prebuilt lojok that runs without the Mojo toolchain:
 #   scripts/package.sh [VERSION]   (default: the commit's short hash)
 # Writes dist/lojok-VERSION-linux-x86_64.tar.gz and its .sha256. The build is
-# the arena's: for any x86-64-v3 processor and guided by pgo/lojok.profdata,
+# pgo.sh's for any x86-64-v3 processor, guided by pgo/lojok.profdata,
 # so it needs the opt, llc and llvm-profdata of LLVM 23 on the PATH.
 #
 # Besides lojok, the archive holds the four libraries of Modular's runtime
@@ -25,7 +25,7 @@ trap 'rm -rf "$work"' EXIT
 top="$work/$name"
 mkdir -p "$top/bin" "$top/lib" "$top/licenses/modular"
 
-scripts/pgo.sh build "$top/bin/lojok" 2> "$work/build.log" || { cat "$work/build.log" >&2; fail "the build failed"; }
+TARGET=v3 scripts/pgo.sh build "$top/bin/lojok" 2> "$work/build.log" || { cat "$work/build.log" >&2; fail "the build failed"; }
 grep '^pgo:' "$work/build.log" >&2 || true
 cp scripts/check_proof.py "$top/bin/"
 

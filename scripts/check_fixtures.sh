@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 jobs=${JOBS:-2}
-caches="tests/blocks tests/compare tests/deep tests/inductive tests/keys tests/levels tests/numbers tests/opaque tests/recursors"
+caches="tests/blocks tests/compare tests/deep tests/inductive tests/keys tests/levels tests/numbers tests/opaque tests/recursors tests/reuse"
 # shellcheck disable=SC2086
 python3 scripts/run_tests.py --jobs "$jobs" $caches \
   tests/copies tests/limits tests/loader tests/order tests/parallel tests/prelude tests/reader tests/v436 tests/v438
