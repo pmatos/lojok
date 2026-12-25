@@ -1,6 +1,6 @@
 """Write small declaration files that repeat a term or a constant where one
 part of a cache key differs."""
-from export_file import File, copied
+from export_file import File, block, copied
 
 
 # Two constants with the same universe arguments, whose parameter lists differ
@@ -420,3 +420,71 @@ def firing(name, theorems, bad=False):
 firing("rule_numbers", 40)
 firing("rule", 1)
 firing("rule_wrong", 1, True)
+
+
+# The type of an open term with a universe parameter is remembered for the
+# term, the values of its variables and the levels put for the parameters: the
+# last two entries of a term. Here the term is the body of `fun x => ...` in W,
+# and `m z` unfolds to the same function. W and Z are compared at a level and
+# a value for z, in the order of `ways`. At level 0 the function is a proof
+# and at level 1 it is not, so an entry of the other level would be wrong. In
+# "older" that is the one before the last.
+for kind in ("app", "proj"):
+    for name, ways in (("last", ((0, "a"), (1, "a"))), ("older", ((0, "a"), (0, "b"), (1, "b"), (1, "a")))):
+        f = File()
+        f.recursors = True
+        u, w = f.param("u"), f.param("w")
+        f.axiom("A", f.sort(f.lit(1)))
+        A = f.const("A")
+        f.axiom("a", A)
+        f.axiom("b", A)
+        f.axiom("P", f.sort(u), ["u"])
+        P = f.const("P", u)
+        f.axiom("Q", f.pi(f.pi(A, P), f.sort(0)), ["u"])
+        if kind == "proj":
+            S = f.const("S", w)
+            sort = f.sort(f.put("il", {"max": [f.lit(1), w]}))
+            block(f, [("S", sort, [("S.mk", f.pi(f.const("P", w), S), 1)])], ps=("w",), hasEta=True, hasProjections=True)
+        f.axiom("s", f.pi(A, A, f.const("S", u) if kind == "proj" else P), ["u"])
+        body = f.app(f.const("s", u), f.var(1), f.var(0))
+        if kind == "proj":
+            body = f.proj("S", 0, body)
+        fun = f.lam(A, body)
+        f.define("m", f.pi(A, A, P), f.lam(A, fun), ["u"])
+        Q = f.const("Q", u)
+        f.define("W", f.pi(A, f.sort(0)), f.lam(A, f.app(Q, fun)), ["u"])
+        f.define("Z", f.pi(A, f.sort(0)), f.lam(A, f.app(Q, f.app(f.const("m", u), f.var(0)))), ["u"])
+        for i, (level, z) in enumerate(ways):
+            W, Z = (f.app(f.const(c, f.lit(level)), f.const(z)) for c in "WZ")
+            f.define("t%d" % i, f.pi(W, Z), f.lam(W, f.var(0)))
+        f.save("type_level_%s_%s" % (kind, name), True)
+
+# Argument lists of the same length that differ in the first or the last
+# argument alone. F unfolds to that argument. There are enough of them for some
+# to share a short hash (LOJOK_X_HASH).
+for n in (4, 5, 8, 9):
+    for place in ("first", "last"):
+        for bad in (False, True):
+            f = File()
+            f.axiom("A", f.sort(f.lit(1)))
+            A = f.const("A")
+            f.axiom("a", A)
+            f.axiom("p", f.sort(0))
+            p = f.const("p")
+            f.axiom("G", f.pi(A, f.sort(0)))
+            body = f.app(f.const("G"), f.var(n - 1 if place == "first" else 0))
+            f.define("F", f.pi(*[A] * n, f.sort(0)), f.lam(*[A] * n, body))
+            args = [f.const("a")] * (n - 1)
+            args.insert(0 if place == "first" else n - 1, f.var(0))
+            f.axiom("h", f.pi(A, f.app(f.const("F"), *args)))
+            f.axiom("use", f.pi(A, f.app(f.const("G"), f.var(0)), p, p))
+            f.axiom("hp", p)
+            t = f.const("hp")
+            for i in range(100):
+                f.axiom("c%d" % i, A)
+            for i in range(100):
+                x = f.const("c%d" % i)
+                y = f.const("c98") if bad and i == 99 else x
+                t = f.app(f.const("use"), x, f.app(f.const("h"), y), t)
+            f.define("t", p, t)
+            f.save("%s_argument_%d%s" % (place, n, "_wrong" if bad else ""), not bad)

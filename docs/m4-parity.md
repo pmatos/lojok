@@ -268,6 +268,14 @@ is made twice. The rest led to new tests and to a wider verify mode:
   missing shows. With `LOJOK_X_SESSION=6` nearly every declaration also
   starts a session. `scripts/check_fixtures.sh` runs the cache tests this
   way, and CI runs that script.
+  Argument lists are covered too: a known list is compared once more, item
+  by item, with the one it is to stand for.
+- **Types of copied terms (`infp`)** are found by a node and an exact key
+  together. In the verifying copy the node alone chooses the slot, so that
+  entries that differ only in the second key meet. The files `type_level_*`
+  in `tests/keys` need the right one of two such entries, and
+  `first_argument_*` and `last_argument_*` need argument lists that differ
+  in one argument to stay apart.
 - **`-D LOJOK_SMALL=13`** builds lojok with lossy caches 8,192 times
   smaller, whose entries meet far more often. With `--verify-shallow 1` a
   file of 60 MB then finds, in 2 seconds, eight faults in keys that nothing

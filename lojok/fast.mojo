@@ -829,11 +829,14 @@ struct PSlot(TrivialRegisterPassable):
     var val: UInt32
 
 
-struct PCache[OFF: Int, LOG2: Int](Movable):
+struct PCache[OFF: Int, LOG2: Int, ALONE: Bool = False](Movable):
     """A lossy cache with two kinds of entries: from a node, for all its
     copies, to the last environment that one was computed under and the
     result, or from an exact key. With put_keep, the slot next to a node's
-    holds the entry before that one. No environment stored is 0."""
+    holds the entry before that one. No environment stored is 0.
+    With ALONE, for the verify build, the first key alone chooses the slot, so
+    that entries that differ in the second one meet, and a second key that is
+    not compared shows."""
 
     comptime SIZE = size_of[PSlot]() << Self.LOG2
     comptime PLACES = UInt64((8 << Self.LOG2) - 8)
@@ -845,6 +848,8 @@ struct PCache[OFF: Int, LOG2: Int](Movable):
     @always_inline
     def index(self, a: UInt64, b: UInt64) -> Int:
         """The slot of a node or an exact key: 8 times its number, for `at`."""
+        comptime if Self.ALONE:
+            return Int(_hash[LOW1](a, 0) & Self.PLACES)
         return Int(_hash[LOW1](a, b) & Self.PLACES)
 
     @always_inline
@@ -882,7 +887,9 @@ struct PCache[OFF: Int, LOG2: Int](Movable):
     @always_inline
     def put_keep_at(mut self, i: Int, q: UInt32, e: UInt32, b: UInt64, env: UInt32, v: UInt32):
         var sl = self.at(i)
-        if UInt32(sl.k1 & 0xFFFF_FFFF) == q and sl.k2 == b:
+        # the verify build computes an entry again when it is used, and that
+        # must not drive out the older one
+        if UInt32(sl.k1 & 0xFFFF_FFFF) == q and sl.k2 == b and not (Self.ALONE and sl.env == env):
             self.at(i ^ 8) = sl
         self.at(i) = PSlot(UInt64(q) | (UInt64(e) << 32), b, env, v)
 
@@ -1371,7 +1378,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var n_fire_misses: Int
     var n_rule_checks: Int
     var x_pi_first: Bool
-    var infp: PCache[Self.O_INFP, Self.L_INFP]
+    var infp: PCache[Self.O_INFP, Self.L_INFP, Self.V]
     var v438: Bool
     """TypeChecker.v438."""
     var str_bytes: Bool
@@ -2308,6 +2315,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 i += 4
         var w2 = bitcast[DType.uint64, 2](last)
         h = _crc(_crc(h, w2[0]), w2[1])
+        comptime if Self.V:
+            h &= self.x_hash
         var slot = Int(h >> self.sp_shift)
         while True:
             if self._sp_hash(slot) == UInt32(h):
@@ -2321,6 +2330,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                         while i < full and all(old.unsafe_offset(i).unsafe_load[width=4]().eq(args.unsafe_offset(i).unsafe_load[width=4]())):
                             i += 4
                     if i == full and all(old.unsafe_offset(i).unsafe_load[width=4]().eq(last)):
+                        comptime if Self.V:
+                            self._fv_args(rec, args, n)
                         return UInt32(id)
             if self._sp_id(slot) == 0:
                 break
@@ -2345,6 +2356,17 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self._sp_id(slot) = UInt32(id)
         self._sp_hash(slot) = UInt32(h)
         return UInt32(id)
+
+    @no_inline
+    def _fv_args(mut self, rec: SpRec, args: Pointer[UInt32, MutUntrackedOrigin], n: Int):
+        """Compare a known argument list with the one it is to stand for, item
+        by item. With LOJOK_X_HASH many different ones meet."""
+        var same = Int(rec.n) == n
+        for i in range(n):
+            if same and self.sp_items.unsafe_get(Int(rec.off) + i) != args[unsafe_offset=i]:
+                same = False
+        if not same:
+            self._fv_mismatch("argument list", 0, 0)
 
     @always_inline
     def _sp_id(self, slot: Int) -> ref[MutUntrackedOrigin] UInt32:
