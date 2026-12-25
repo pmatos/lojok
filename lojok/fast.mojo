@@ -221,7 +221,11 @@ comptime FIRST_ENV = 15 << 27
 comptime HAS512 = CompilationTarget.has_avx512f()
 """Whether the processor this is compiled for has AVX-512 (see
 docs/m7-instructions.md)."""
+comptime GATHERS = not HAS512 and CompilationTarget._has_feature["avx2"]() and CompilationTarget._has_feature["bmi2"]()
 comptime Near = SIMD[DType.uint32, NEAR]
+comptime VALS = 16
+"""The values of an environment that its record holds."""
+comptime Vals = SIMD[DType.uint32, VALS]
 # byte shuffles in FastChecker.packs, which only processors without AVX-512
 # need
 comptime PACKS = 0 if HAS512 else 5 * 16
@@ -234,18 +238,16 @@ comptime LACKS = NONE - 1
 # what they read only once a declaration took this many steps: it costs more
 # than it saves where little is evaluated twice.
 comptime WIDE_STEPS = 1 << 16
-# slots of an environment that are trimmed at once
-comptime WIDE_BLOCK = 31
 # from how many loose variables on a term is never trimmed so
 comptime WIDE_VARS = 4096
 # words of wide_bits after which the next declaration starts it anew
 comptime WIDE_WORDS = 1 << 22
 comptime MAX_RECS = (1 << 27) - (1 << 20)
-comptime MAX_ENVS = (47 if HAS512 else 65) << 20
+comptime MAX_ENVS = 56 << 20
 # environments of a session, less than what fits (see FastChecker._grow_envs)
 comptime ENV_LIMIT = MAX_ENVS - (1 << 20)
 # environments that end a session; one declaration may take as many again
-comptime SESSION_ENVS = (24 if HAS512 else 32) << 20
+comptime SESSION_ENVS = 24 << 20
 comptime MAX_SUBS: UInt32 = 1 << 20
 
 # derived rules: a definition unfolded HOT times in a session gets a rule
@@ -268,7 +270,7 @@ comptime P_CONST: UInt32 = 0
 comptime P_NAT: UInt32 = 1
 comptime P_LOCAL: UInt32 = 2
 comptime P_PROJ: UInt32 = 3
-comptime P_PUSH: UInt32 = 4
+comptime P_ENV: UInt32 = 4
 comptime P_CLO: UInt32 = 5
 comptime P_PI: UInt32 = 6
 comptime P_LAM: UInt32 = 7
@@ -419,24 +421,56 @@ def _equal4(a: SIMD[DType.uint32, 4], b: SIMD[DType.uint32, 4]) -> UInt64:
 
 
 @always_inline
-def _differ(a: Near, b: Near, m: UInt64) -> Bool:
+def _differ(a: Vals, b: Vals, m: UInt64) -> Bool:
     """Whether a and b differ in one of the words in the low bits of m."""
-    comptime if HAS512:
-        return (UInt64(pack_bits[DType.uint16](a.ne(b).slice[16]())) & m) != 0
-    else:
-        return (~_equal4(a.slice[4](), b.slice[4]()) & m & 15) != 0
+    return (UInt64(pack_bits[DType.uint16](a.ne(b))) & m) != 0
 
 
 @always_inline
-def _shifted(v: Near, x: UInt32) -> Near:
+def _shifted(v: Vals, x: UInt32) -> Vals:
     """x and then the words of v but the last."""
     comptime if HAS512:
-        return inlined_assembly["valignd $$15, $2, $1, $0", Near, constraints="=v,v,v", has_side_effect=False](v, Near(x))
+        return inlined_assembly["valignd $$15, $2, $1, $0", Vals, constraints="=v,v,v", has_side_effect=False](v, Vals(x))
     else:
-        # the first word twice, which takes one instruction
-        var r = v.slice[4]().shuffle[0, 0, 1, 2]()
-        r[0] = x
-        return Near(0).insert[offset=0](r)
+        return v.shift_right[1]() | Vals(0).insert[offset=0](SIMD[DType.uint32, 4](x, 0, 0, 0))
+
+
+@always_inline
+def _where(m: UInt64, a: Vals, b: Vals) -> Vals:
+    """The words of a in the low bits of m, and the others of b."""
+    comptime if HAS512:
+        return inlined_assembly["vpblendmd $1, $2, ${0}{$3}", Vals, constraints="=v,v,v,^Yk", has_side_effect=False](a, b, UInt16(m & 0xFFFF))
+    else:
+        comptime BITS = Vals(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+        return (Vals(UInt32(m & 0xFFFF)) & BITS).ne(0).select(a, b)
+
+
+@always_inline
+def _spread_to(m: UInt64, w: Vals, b: Vals) -> Vals:
+    """The words of w, in order, in the low bits of m, and the others of b."""
+    comptime if HAS512:
+        return inlined_assembly["vpexpandd $1, ${0}{$2}", Vals, constraints="=v,v,^Yk,0", has_side_effect=False](w, UInt16(m & 0xFFFF), b)
+    else:
+        var r = b
+        var g = m & 0xFFFF
+        var i = 0
+        while g != 0:
+            r[Int(count_trailing_zeros(g))] = w[i]
+            i += 1
+            g &= g - 1
+        return r
+
+
+@always_inline
+def _pdep(a: UInt64, to: UInt64) -> UInt64:
+    """The low bits of a at the places of the bits of `to`."""
+    return inlined_assembly["pdepq $2, $1, $0", UInt64, constraints="=r,r,r", has_side_effect=False](a, to)
+
+
+@always_inline
+def _below(n: Int) -> UInt64:
+    """The lowest n bits, for n from 1 to 16."""
+    return UInt64(0xFFFF) >> UInt64(16 - n)
 
 
 comptime _AES_KEY = SIMD[DType.uint64, 8](
@@ -459,6 +493,25 @@ def _wide_hash(w: Near) -> UInt64:
         # without words 8 to 11
         var a = bitcast[DType.uint64, 2](w.slice[4]() ^ w.slice[4, offset=4]().shuffle[1, 2, 3, 0]() ^ w.slice[4, offset=12]())
         return _crc(_crc(0, a[0]), a[1])
+
+
+@always_inline
+def _vals_hash(w: Vals, rest: UInt32) -> UInt64:
+    """32 bits for the key of FastChecker.gtab."""
+    comptime if CompilationTarget._has_feature["vaes"]():
+        var x = bitcast[DType.uint64, 8](w)
+        x = llvm_intrinsic["llvm.x86.aesni.aesenc.512", SIMD[DType.uint64, 8]](x, _AES_KEY)
+        var y = llvm_intrinsic["llvm.x86.aesni.aesenc.256", SIMD[DType.uint64, 4]](x.slice[4](), x.slice[4, offset=4]())
+        var z = llvm_intrinsic["llvm.x86.aesni.aesenc", SIMD[DType.uint64, 2]](y.slice[2, offset=2](), y.slice[2]())
+        # the last round leaves out some words, so one more
+        z = llvm_intrinsic["llvm.x86.aesni.aesenc", SIMD[DType.uint64, 2]](z, z)
+        return UInt64(bitcast[DType.uint32, 4](z)[0] ^ (rest * 0x9E3779B1))
+    else:
+        var x = bitcast[DType.uint64, 8](w)
+        var h = _crc(UInt64(rest), x[0])
+        comptime for i in range(1, 8):
+            h = _crc(h, x[i])
+        return h & 0xFFFF_FFFF
 
 
 @always_inline
@@ -1349,40 +1402,35 @@ struct ZRec(TrivialRegisterPassable):
 
 @fieldwise_init
 struct ERec(TrivialRegisterPassable):
-    """An environment: its last NEAR values, the last one first, and the
-    environments one to four steps out. FastChecker reads and writes these
-    as vectors (_nears, _near, _out)."""
+    """An environment: its last VALS values, the last one first, then NONE, and
+    the environment of the values before them. FastChecker reads and writes
+    these as vectors (_nears).
 
-    var near: StaticTuple[UInt32, NEAR]
-    var out0: UInt32
-    var out1: UInt32
-    var out2: UInt32
-    var out3: UInt32
+    There are two kinds. An environment with ENV_KNOWN is found through its
+    values in gtab, so there is only one with these values, and closures have
+    no others. `rest` is always one of them. The others come from adding a value
+    to an environment (push) and live until something in them is trimmed."""
+
+    var near: StaticTuple[UInt32, VALS]
+    var rest: UInt32
     var size: UInt32
-    """The size, and VRec.open's state in the low two bits."""
+    """The size, and below it ENV_KNOWN and VRec.open's state."""
     var first: UInt32
     """The first environment made by adding a value to this one, or 0."""
     var clo: UInt32
-    """The first closure with this environment, or 0."""
-    var unused: UInt32
-    """Fills the record up to whole vectors, which is cheaper to write."""
+    """With ENV_KNOWN the first closure with this environment, or 0. Otherwise,
+    if the environment is in etab, the one that its first value was added to."""
 
     @always_inline
     def head(self) -> UInt32:
         return Pointer(to=self).unsafe_bitcast[UInt32]()[]
 
-    @always_inline
-    def tail(self) -> UInt32:
-        return self.out0
-
-    @always_inline
-    def far(self) -> UInt32:
-        return self.out3
-
 
 # the low bits of ERec.size; the size is above them
-comptime ENV_FLAGS: UInt32 = 3
-comptime ENV_ONE: UInt32 = 4
+comptime ENV_FLAGS: UInt32 = 7
+comptime ENV_KNOWN: UInt32 = 4
+comptime ENV_SHIFT = 3
+comptime ENV_ONE: UInt32 = 1 << ENV_SHIFT
 comptime ENV_CLOSED: UInt32 = 1
 comptime ENV_OPEN: UInt32 = 2
 # how deep _vopen_slow follows a value
@@ -1437,7 +1485,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     comptime O_INSTTAB = Self.O_RHSTAB - _room(16 << Self.L_INSTTAB)
     comptime L_CLTAB = 18 + Self.XS + (3 if Self.ONE else 0)
     comptime O_CLTAB = Self.O_INSTTAB - _room(16 << Self.L_CLTAB)
-    comptime L_TRIMTAB = 20 + Self.XS
+    comptime L_TRIMTAB = 16 + Self.XS
     comptime O_TRIMTAB = Self.O_CLTAB - _room(16 << Self.L_TRIMTAB)
     comptime L_WTAB = 20 + Self.XS + (1 if Self.ONE else 0)
     comptime O_WTAB = (Self.O_TRIMTAB - _room((64 if HAS512 else 32) << Self.L_WTAB)) & ~63
@@ -1470,6 +1518,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     comptime TAG1 = 35 if Self.TAG != 0 else 0
     comptime TAG2 = 36 if Self.TAG != 0 else 0
     comptime TAG3 = 37 if Self.TAG != 0 else 0
+    comptime TAG4 = 38 if Self.TAG != 0 else 0
 
     var tc: TPtr
     var s: SPtr
@@ -1496,6 +1545,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     # environments: id 0 is empty
     var envs: IdRecsBeside[ERec, Self.O_ENVS, FIRST_ENV]
     var etab: Ids[Self.TAG2]
+    """Environments by the one before a value was added, and the value."""
+    var gtab: Ids[Self.TAG4]
+    """Those with ENV_KNOWN by their values, but for those of one value."""
 
     # level substitutions: id 0 is the identity
     var u_poff: List[UInt32]
@@ -1707,6 +1759,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             Slots[Self.TAG1].claim()
             Slots[Self.TAG2].claim()
             Slots[Self.TAG3].claim()
+            Slots[Self.TAG4].claim()
 
     @staticmethod
     def place(tc: TPtr, workers: Int = 1) -> Pointer[Self, MutUntrackedOrigin]:
@@ -1725,7 +1778,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         comptime assert FIRST_SPINE + MAX_SPINE_WORDS + SpRec.LEAST + ENDS <= FIRST_ENV
         # no id looks like a register in the code of a rule
         comptime assert FIRST_ENV + MAX_ENVS * (size_of[ERec]() // 4) <= Int(P_REG)
-        # _remap, _trim_wide and _trim_block make keys of ids that are not used
+        # _remap and _trim_wide make keys of ids that are not used
         comptime assert size_of[ERec]() // 4 > 4
         var start = Self.AT - Self.BELOW
         comptime if not Self.ONE:
@@ -1819,9 +1872,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.n_rule_checks = 0
         self.s = tc[].s
         self.vals = {}
-        self.vtab = Ids[Self.TAG](tl - 3 - less)
+        self.vtab = Ids[Self.TAG](tl - 2 - less)
         self.sps = {}
-        var sl = tl - 1 - less
+        var sl = tl - less
         self.sp_slots = Slots[Self.TAG3](1 << sl)
         self.sp_full = 0
         self.sp_tail = {}
@@ -1830,7 +1883,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.lzs = IdRecs[ZRec](MAX_RECS)
         self.ztab = Ids[](tl - 6)
         self.envs = {}
-        self.etab = Ids[Self.TAG2](tl, eighths=6)
+        self.etab = Ids[Self.TAG2](max(10, tl - 2), eighths=6)
+        self.gtab = Ids[Self.TAG4](max(10, tl - 1), eighths=6)
         self.u_poff = List[UInt32]()
         self.u_n = List[UInt32]()
         self.u_ll = List[UInt32]()
@@ -1942,11 +1996,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.sorts = List[UInt32](capacity=16)
         self.landings = List[Int](length=LANDING * (MAX_LANDINGS + 1), fill=0)
         self.landing = Int(self.landings.unsafe_ptr())
-        var item_cap = env_int("LOJOK_X_ITEMS", 5 if Self.ONE else 2) << (self.x_session - 1)
+        var item_cap = env_int("LOJOK_X_ITEMS", 6 if Self.ONE else 2) << (self.x_session - 1)
         self.val_cap = (1 << self.x_session) - (1 << self.x_session) // env_int("LOJOK_X_VSLACK", 32)
         # sessions of more items than usual need more of the others too
         self.val_cap = max(self.val_cap, item_cap // 3)
-        self.env_cap = max(SESSION_ENVS, item_cap // 10 * (3 if HAS512 else 4))
+        self.env_cap = max(SESSION_ENVS, item_cap // 10 * 3)
         # nearly all spines are of the smallest size
         self.word_cap = min(item_cap // 4 * SpRec.LEAST, MAX_SPINE_WORDS // 2)
         self._set_sp_full()
@@ -1972,10 +2026,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.ztab.reset()
         self.envs.clear()
         self.etab.reset()
-        self.envs.unsafe_get(0) = ERec(StaticTuple[UInt32, NEAR](fill=NONE), 0, 0, 0, 0, 0, FIRST_ENV, FIRST_CLO, 0)
+        self.gtab.reset()
+        self.envs.unsafe_get(0) = ERec(StaticTuple[UInt32, VALS](fill=NONE), 0, ENV_KNOWN, FIRST_ENV, FIRST_CLO)
         # a filler that no value leads to: what extends the empty environment
         # is found through the value
-        self.envs.append(ERec(StaticTuple[UInt32, NEAR](fill=NONE), 0, 0, 0, 0, 0, 0, 0, 0))
+        self.envs.append(ERec(StaticTuple[UInt32, VALS](fill=NONE), 0, 0, 0, 0))
         self.clos.append(CRec(NONE, NONE, NONE, 0))
         self.u_poff.clear()
         self.u_n.clear()
@@ -2035,6 +2090,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.ctab.slots.keep_pages()
         self.ztab.slots.keep_pages()
         self.etab.slots.keep_pages()
+        self.gtab.slots.keep_pages()
 
     def begin(mut self, d: Decl) raises Self.F:
         """Start a declaration. Values and caches persist across the
@@ -2101,7 +2157,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         print("fast eval hits closed/open", self.st[0], self.st[1], "misses", self.st[2], self.st[3])
         print("fast infer hits closed/open", self.st[4], self.st[5], "misses", self.st[6], self.st[7])
         print("fast values", len(self.vals), "sessions", self.n_session_resets, "probes out", self.n_probe_out)
-        print("fast tables vtab", self.vtab.slots.size(), "ctab", self.ctab.slots.size(), "ztab", self.ztab.slots.size(), "etab", self.etab.slots.size(), "utab", self.utab.mask + 1, "sp_slots", self.sp_slots.size(), "hot", self.hot.mask + 1, "sup_s", self.sup_s.mask + 1)
+        print("fast tables vtab", self.vtab.slots.size(), "ctab", self.ctab.slots.size(), "ztab", self.ztab.slots.size(), "etab", self.etab.slots.size(), "room", self.etab.room, "gtab", self.gtab.slots.size(), "room", self.gtab.room, "envs", len(self.envs), "utab", self.utab.mask + 1, "sp_slots", self.sp_slots.size(), "hot", self.hot.mask + 1, "sup_s", self.sup_s.mask + 1)
         print("fast rules derived", self.n_derives, "failed", self.n_derive_fails, "fires", self.n_fires, "misses", self.n_fire_misses, "checked", self.n_rule_checks)
 
     def take(mut self) -> List[UInt32]:
@@ -2531,19 +2587,18 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return open
 
     def _eopen_slow(mut self, env: UInt32, depth: Int) raises Self.F -> Bool:
-        # out to the first environment whose state is known, then back
-        var base = self.sp
-        var x = env
-        while x != 0 and (self._esize(x) & ENV_FLAGS) == 0:
-            self._reserve(1)[] = x
-            x = self.envs.unsafe_get(Int(x)).tail()
-        var open = x != 0 and (self._esize(x) & ENV_OPEN) != 0
-        while self.sp > base:
-            self.sp -= 4
-            x = _at_address(self.sp)[]
-            if not open:
-                open = self._vopen_slow(self.envs.unsafe_get(Int(x)).head(), depth + 1)
-            self._esize(x) |= ENV_OPEN if open else ENV_CLOSED
+        if env == 0:
+            return False
+        if (self._esize(env) & (ENV_OPEN | ENV_CLOSED)) != 0:
+            return (self._esize(env) & ENV_OPEN) != 0
+        if depth > OPEN_DEPTH:
+            raise self.fault("value too deep")
+        var open = self._eopen_slow(self._rest(env), depth + 1)
+        var i = min(Int(self._e_size(env)), VALS)
+        while not open and i > 0:
+            i -= 1
+            open = self._vopen_slow(self._env_word(Int(env) + i), depth + 1)
+        self._esize(env) |= ENV_OPEN if open else ENV_CLOSED
         return open
 
     @always_inline
@@ -2588,7 +2643,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     @always_inline
     def _e_size(self, i: UInt32) -> UInt32:
-        return self._esize(i) >> 2
+        return self._esize(i) >> ENV_SHIFT
 
     @always_inline
     def kind(self, v: UInt32) -> UInt8:
@@ -2742,9 +2797,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return self._intern_args(args, n)
 
     def _set_sp_full(mut self):
-        """Set the last id that a new spine can have: 5/8 of the slots are full
-        by then at most, and the words of a small one fit."""
-        self.sp_full = FIRST_SPINE + min((self.sp_slots.size() - 1) * 5 // 8 * SpRec.LEAST, MAX_SPINE_WORDS)
+        """Set the last id that a new spine can have: 11/16 of the slots are full
+        by then at most, and the words of a small one fit. A session ends at
+        10/16 (word_cap), so that its last declaration rarely meets this."""
+        self.sp_full = FIRST_SPINE + min((self.sp_slots.size() - 1) * 11 // 16 * SpRec.LEAST, MAX_SPINE_WORDS)
 
     def _grow_spines(mut self) raises Self.F:
         if self.sps.end > FIRST_SPINE + MAX_SPINE_WORDS:
@@ -2910,6 +2966,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var sub = sub0 if (sub0 == 0 or self.elp(body)) else UInt32(0)
         var st = (sub << 1) | (UInt32(1) if typed else UInt32(0))
         var key = (UInt64(body) << 32) | UInt64(env)
+        comptime if Self.V:
+            if (self._esize(env) & ENV_KNOWN) == 0:
+                self._fv_mismatch("closure environment", env, body)
+                raise self.fault("closure environment")
         # the first closure with an environment is found through that and is
         # not in ctab
         var f = self.envs.unsafe_get(Int(env)).clo
@@ -3023,6 +3083,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if self.envs.end >= self.elimit:
             return self._no_env()
         var id = self._new_env(0, v)
+        self._esize(id) |= ENV_KNOWN
         self.vals.unsafe_get(Int(v)).env = id
         return id
 
@@ -3051,20 +3112,149 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     @always_inline
     def _new_env(mut self, env: UInt32, v: UInt32) -> UInt32:
         """The new environment with v in front of env. There must be room."""
+        # first, because this may make another one
+        var rest = UInt32(0)
+        if self._esize(env) >= UInt32(VALS) * ENV_ONE:
+            rest = self._push_rest(env)
+            comptime if not Self.LEAPS:
+                if rest == 0:
+                    return 0
+        return self._put_env(_shifted(self._nears(env), v), rest, (self._esize(env) & ~ENV_FLAGS) + ENV_ONE)
+
+    @always_inline
+    def _put_env(mut self, w: Vals, rest: UInt32, size: UInt32) -> UInt32:
+        """A new record. There must be room."""
         var end = self.envs.end
-        # the empty environment is its own tail
-        var near = _shifted(self._nears(env), v)
-        var out = self._out(env).shuffle[0, 0, 1, 2]()
-        out[0] = env
-        # nothing was added to it yet, and it has no closure
-        var rest = SIMD[DType.uint32, 4](0)
-        rest[0] = (self._esize(env) & ~ENV_FLAGS) + ENV_ONE
         var to = self.envs.ptr().unsafe_offset(end)
-        to.unsafe_store(near)
-        to.unsafe_offset(NEAR).unsafe_store(out)
-        to.unsafe_offset(NEAR + 4).unsafe_store(rest)
+        to.unsafe_store(w)
+        # nothing was added to it yet, and it has no closure
+        to.unsafe_offset(VALS).unsafe_store(SIMD[DType.uint32, 4](rest, size, 0, 0))
         self.envs.end = end + self.envs.WORDS
         return UInt32(end)
+
+    @no_inline
+    def _push_rest(mut self, env: UInt32) -> UInt32:
+        """The environment of all but the first VALS - 1 values of env, which
+        has VALS or more; 0 for a fault, as in _mk_on."""
+        var rest = self._rest(env)
+        var v = self._env_word(Int(env) + VALS - 1)
+        if rest == 0:
+            var x = self.vals.unsafe_get(Int(v)).env
+            return x if x != 0 else self._add_only(v)
+        var next = UInt32(0)
+        if self._esize(rest) >= UInt32(VALS) * ENV_ONE:
+            next = self._push_rest(rest)
+            comptime if not Self.LEAPS:
+                if next == 0:
+                    return 0
+        return self._env_by(_shifted(self._nears(rest), v), next, (self._esize(rest) & ~ENV_FLAGS) + ENV_ONE + ENV_KNOWN, 0)
+
+    # Environments by their values
+
+    @no_inline
+    def _env_by(mut self, w: Vals, rest: UInt32, size: UInt32, own: UInt32) -> UInt32:
+        """The environment with ENV_KNOWN for the values w and rest, two or more
+        in all. If there is none, it is own, which has these values, or for own
+        0 a new one. size is ERec.size. 0 for a fault, as in _mk_on. Its only
+        calls are in tail position, as in _push_on."""
+        var h = _vals_hash(w, rest)
+        comptime if Self.V:
+            h &= self.x_hash
+        var i = self.gtab.slot(h)
+        while True:
+            var x = self.gtab.id(i)
+            if self.gtab.hash(i) == UInt32(h) and not _differ(self._nears(x), w, 0xFFFF) and self._rest(x) == rest:
+                return x
+            if x == 0:
+                break
+            i = self.gtab.after(i)
+        var id = own
+        if own != 0:
+            self._esize(own) |= ENV_KNOWN
+            self.envs.unsafe_get(Int(own)).clo = 0
+        else:
+            if self.envs.end >= self.elimit:
+                return self._no_env()
+            id = self._put_env(w, rest, size)
+        self.gtab.slots.low(i) = UInt32(h)
+        self.gtab.slots.high(i) = id
+        self.gtab.room -= 1
+        if self.gtab.room < 0:
+            return self._grow_known(id)
+        return id
+
+    @no_inline
+    def _grow_known(mut self, id: UInt32) -> UInt32:
+        """_grow_envs for gtab."""
+        self.gtab._grow()
+        return id
+
+    @always_inline
+    def _known_by(mut self, w: Vals, rest: UInt32, size: UInt32, own: UInt32 = 0) raises Self.F -> UInt32:
+        var r = self._env_by(w, rest, size, own)
+        comptime if not Self.LEAPS:
+            if r == 0:
+                raise self._faulted()
+        return r
+
+    def _known_env(mut self, env: UInt32) raises Self.F -> UInt32:
+        """The environment with ENV_KNOWN and the values of env."""
+        if (self._esize(env) & ENV_KNOWN) != 0:
+            return env
+        return self._known_by(self._nears(env), self._rest(env), self._esize(env) & ~ENV_FLAGS | ENV_KNOWN, env)
+
+    @no_inline
+    def _env_stack(mut self, base: Pointer[UInt32, MutUntrackedOrigin], n: Int) raises Self.F -> UInt32:
+        """The environment with ENV_KNOWN for the n values from base on. What
+        follows them must be readable."""
+        var g = (n - 1) // VALS
+        var c = n - g * VALS
+        var r: UInt32
+        if c == 1:
+            r = self.push_only(base[unsafe_offset=n - 1])
+        else:
+            r = self._known_by(_where(_below(c), base.unsafe_offset(g * VALS).unsafe_load[width=VALS](), Vals(NONE)), 0, UInt32(c) * ENV_ONE + ENV_KNOWN, 0)
+        while g > 0:
+            g -= 1
+            c += VALS
+            r = self._known_by(base.unsafe_offset(g * VALS).unsafe_load[width=VALS](), r, UInt32(c) * ENV_ONE + ENV_KNOWN, 0)
+        return r
+
+    @no_inline
+    def _env_from(mut self, m: UInt64, w: Near) raises Self.F -> UInt32:
+        """The trimmed environment with the values w, in order, in the slots
+        m."""
+        if m == 1:
+            return self.push_only(w[0])
+        var n = 64 - Int(count_leading_zeros(m))
+        var all: Vals
+        comptime if HAS512:
+            all = w.slice[VALS]()
+        else:
+            all = Vals(0).insert[offset=0](w.slice[4]())
+        if n > VALS:
+            return self._env_from_far(m, all, n)
+        return self._known_by(_spread_to(m, all, _where(_below(n), Vals(self.dummy), Vals(NONE))), 0, UInt32(n) * ENV_ONE + ENV_KNOWN)
+
+    @no_inline
+    def _env_from_far(mut self, m: UInt64, all: Vals, n: Int) raises Self.F -> UInt32:
+        var base = self._blank(n)
+        var b = m
+        var i = 0
+        while b != 0:
+            base[unsafe_offset=Int(count_trailing_zeros(b))] = all[i]
+            i += 1
+            b &= b - 1
+        var r = self._env_stack(base, n)
+        self.sp = Int(base)
+        return r
+
+    def _blank(mut self, n: Int) raises Self.F -> Pointer[UInt32, MutUntrackedOrigin]:
+        """n dummies on the stack, for _env_stack. The caller sets sp back."""
+        var base = self._reserve(n + VALS)
+        for i in range(0, n, VALS):
+            base.unsafe_offset(i).unsafe_store(Vals(self.dummy))
+        return base
 
     @always_inline
     def _push_other(mut self, env: UInt32, v: UInt32) raises Self.F -> UInt32:
@@ -3076,7 +3266,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if self.etab.hash(i) == UInt32(h):
             var x = self.etab.id(i)
             ref rec = self.envs.unsafe_get(Int(x))
-            if rec.head() == v and self._sure(rec.tail() == env):
+            if rec.head() == v and rec.clo == env:
                 return x
         var r = self._push_on(Int(env), v, Int(self.etab.slots.at(i)), h)
         comptime if not Self.LEAPS:
@@ -3103,7 +3293,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             var x = self.etab.id(i)
             if self.etab.hash(i) == UInt32(h):
                 ref rec = self.envs.unsafe_get(Int(x))
-                if rec.head() == v and self._sure(rec.tail() == UInt32(env)):
+                if rec.head() == v and rec.clo == UInt32(env):
                     return x
             if x == 0:
                 break
@@ -3126,27 +3316,13 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return UInt32((place - Int(self.envs.ptr())) >> 2)
 
     @always_inline
-    def _nears(self, env: UInt32) -> Near:
+    def _nears(self, env: UInt32) -> Vals:
         """ERec.near."""
-        return self.envs.ptr().unsafe_offset(Int(env)).unsafe_load[width=NEAR]()
+        return self.envs.ptr().unsafe_offset(Int(env)).unsafe_load[width=VALS]()
 
     @always_inline
-    def _near(self, env: UInt32) -> SIMD[DType.uint32, 4]:
-        """The first four values of ERec.near."""
-        return self.envs.ptr().unsafe_offset(Int(env)).unsafe_load[width=4]()
-
-    @always_inline
-    def _after_near(self, env: UInt32) -> UInt32:
-        """The environment NEAR steps out."""
-        var x = env
-        comptime for _ in range(NEAR // 4):
-            x = self.envs.unsafe_get(Int(x)).far()
-        return x
-
-    @always_inline
-    def _out(self, env: UInt32) -> SIMD[DType.uint32, 4]:
-        """ERec.out0 to out3."""
-        return self.envs.ptr().unsafe_offset(Int(env) + NEAR).unsafe_load[width=4]()
+    def _rest(self, env: UInt32) -> UInt32:
+        return self._env_word(Int(env) + VALS)
 
     @always_inline
     def _push_new(mut self, env: Int, v: UInt32, slot: Pointer[UInt32, MutUntrackedOrigin], h: UInt64) -> UInt32:
@@ -3154,6 +3330,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if self.envs.end >= self.elimit:
             return self._no_env()
         var id = self._new_env(UInt32(env), v)
+        comptime if not Self.LEAPS:
+            if id == 0:
+                return 0
+        self.envs.unsafe_get(Int(id)).clo = UInt32(env)
         slot[unsafe_offset=0] = UInt32(h)
         slot[unsafe_offset=1] = id
         self.etab.room -= 1
@@ -3209,11 +3389,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             if HAS512 and Int(i) >= NEAR:
                 raise self.fault("far variable")
             return self.env_get(env, i)
-        return self._near(env, UInt64(i))
-
-    @always_inline
-    def _near(self, env: UInt32, i: UInt64) -> UInt32:
-        """Slot i of env, below NEAR."""
         return self._env_word(Int(env) + Int(i))
 
     @always_inline
@@ -3225,15 +3400,14 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     @always_inline
     def _env_at(self, env: UInt32, i: UInt32) -> UInt32:
         """env_get without the check. A slot past the end reads as NONE."""
-        # near is at the start of the record, and out right after it
-        var x = Int(env)
+        var x = env
         # counted below zero, so that the subtraction is the loop's test
-        var n = Int(i) - NEAR
+        var n = Int(i) - VALS
         while n >= 0:
-            x = Int(self._env_word(x + NEAR + 3))
-            n = _unknown(n) - 4
+            x = self._rest(x)
+            n = _unknown(n) - VALS
         # hidden again, or LLVM keeps the n before the last step for this
-        return self._env_word(x + NEAR + _unknown(n))
+        return self._env_word(Int(x) + VALS + _unknown(n))
 
     @always_inline
     def _pack(self, w: SIMD[DType.uint32, 4], c: Int, m: UInt64) -> SIMD[DType.uint32, 4]:
@@ -3268,33 +3442,58 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         order. Unused words are 0; how many there are follows from the
         node."""
         if m < UInt64(1 << NEAR):
-            return self._compress(self._nears(env), 0, m)
-        comptime if HAS512:
-            return self._reads_far(env, m)
-        else:
-            return self._reads_on(env, m)
-
-    @no_inline
-    def _reads_far(self, env: UInt32, m: UInt64) -> Near:
-        return self._reads_on(env, m)
+            return self._compress(_at_address(self._env_place(env)).unsafe_load[width=NEAR](), 0, m)
+        comptime if GATHERS:
+            if m < UInt64(1 << VALS):
+                return self._gather(self._env_place(env), m)
+        return self._reads_far(env, m)
 
     @always_inline
-    def _reads_on(self, env: UInt32, m0: UInt64) -> Near:
+    def _gather(self, place: Int, m: UInt64) -> Near:
+        """The words at place in the mask m of VALS bits, one to four of them."""
+        # a digit of 16 for each bit, all of it set or not
+        var digits = _pdep(m, 0x1111_1111_1111_1111) * 15
+        # which bits are set, first as digits, then as bytes and words
+        var which = inlined_assembly["pextq $2, $1, $0", UInt64, constraints="=r,r,r", has_side_effect=False](UInt64(0xFEDC_BA98_7654_3210), digits)
+        var at = bitcast[DType.uint8, 8](_pdep(which, 0x0F0F_0F0F)).slice[4]().cast[DType.uint32]()
+        var mask = Int(Pointer(to=self.sp_tail.unsafe_get(Int(pop_count(m)) - 1)))
+        var w = inlined_assembly["vmovdqu ($3), %xmm15\n\tvpgatherdd %xmm15, ($1,$2,4), $0", SIMD[DType.uint32, 4], constraints="=&x,r,x,r,0,~{xmm15}", has_side_effect=True](place, at, mask, SIMD[DType.uint32, 4](0))
+        return Near(0).insert[offset=0](w)
+
+    @no_inline
+    def _reads_far(self, env: UInt32, m0: UInt64) -> Near:
         """_reads for slots further out."""
-        comptime SOME = UInt64((1 << NEAR) - 1)
         var x = env
-        var r = self._compress(self._nears(x), 0, m0)
-        var c = pop_count(m0 & SOME)
-        var m = m0 >> UInt64(NEAR)
-        while True:
-            x = self._after_near(x)
-            # no values, which is rare, add nothing
-            r |= self._compress(self._nears(x), c, m)
-            var g = m & SOME
-            m >>= UInt64(NEAR)
-            if m == 0:
-                return r
-            c += pop_count(g)
+        var m = m0
+        var c = UInt64(0)
+        var r = Near(0)
+        while m != 0:
+            var g = m & 0xFFFF
+            if g != 0:
+                r |= self._reads_place_on(self._env_place(x), c, g)
+                c += pop_count(g)
+            m >>= UInt64(VALS)
+            x = self._rest(x)
+        return r
+
+    @always_inline
+    def _reads_place_on(self, place: Int, c0: UInt64, m0: UInt64) -> Near:
+        """The values at place in the mask m0, from word c0 on."""
+        comptime if NEAR == VALS:
+            return self._compress(_at_address(place).unsafe_load[width=NEAR](), c0, m0)
+        else:
+            var p = _at_address(place)
+            var c = c0
+            var m = m0
+            var r = Near(0)
+            while m != 0:
+                var g = m & UInt64((1 << NEAR) - 1)
+                if g != 0:
+                    r |= self._compress(p.unsafe_load[width=NEAR](), c, g)
+                    c += pop_count(g)
+                m >>= UInt64(NEAR)
+                p = p.unsafe_offset(NEAR)
+            return r
 
     @always_inline
     def _find_by_values[typed: Bool](mut self, env_at: Int, e: UInt32, k2: UInt64, mut at: Int, mut w: WKey) raises Self.F -> Bool:
@@ -3338,16 +3537,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return self.trim(env, r)
         if env == 0 or me == 0:
             return 0
-        if me > mr and (me >> 63) == 0:
-            # when r reads the same slots further in, they are the slots of an
-            # environment further out
-            # below zero this wraps to a shift that leaves too few bits for mr
-            var by = (count_trailing_zeros(me) - count_trailing_zeros(mr)) & 63
-            if (me >> by) == mr:
-                return self.trim(self._drop(env, by), r)
+        if (me | mr) < UInt64(1 << VALS):
+            return self._remap_near(env, me, mr)
         # both masks in one word, or for large ones the nodes; no environment
         # has an id one to four above another's, which tells apart what
-        # trimtab holds (see also _trim_wide and _trim_block)
+        # trimtab holds (see also _trim_wide)
         var k1 = (mr << 32) | me
         var k2 = env + 1
         if ((me | mr) >> 32) != 0:
@@ -3358,42 +3552,43 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             hit = self._fv_use(F_REMAP, hit, env, e, r)
         if hit != NONE:
             return hit
-        return self._remap_build(env, me, mr, k1, k2)
-
-    @always_inline
-    def _drop(self, env: UInt32, n: UInt64) -> UInt32:
-        """The environment n steps out from env."""
-        var x = env
-        for _ in range(Int(n >> 2)):
-            x = self.envs.unsafe_get(Int(x)).far()
-        if (n & 3) != 0:
-            x = self.envs.ptr()[unsafe_offset=Int(x) + NEAR - 1 + Int(n & 3)]
-        return x
+        return self._remap_far(env, me, mr, k1, k2)
 
     @no_inline
-    def _remap_build(mut self, env: UInt32, me: UInt64, mr: UInt64, k1: UInt64, k2: UInt32) raises Self.F -> UInt32:
-        """The values in the slots me of env, in order, in the slots mr."""
+    def _remap_near(mut self, env: UInt32, me: UInt64, mr: UInt64) raises Self.F -> UInt32:
+        """The values in the slots me of env, in order, in the slots mr, for
+        masks of VALS bits."""
         if 64 - Int(count_leading_zeros(me)) > Int(self._e_size(env)):
             raise self.fault("loose bound variable")
         var n = 64 - Int(count_leading_zeros(mr))
-        var base = self._reserve(n + 3) # filled four at a time
-        for i in range(0, n, 4):
-            base.unsafe_offset(i).unsafe_store(SIMD[DType.uint32, 4](self.dummy))
-        var x = env
+        if n == 1:
+            return self.push_only(self._env_word(Int(env) + Int(count_trailing_zeros(me))))
+        var out = _where(_below(n), Vals(self.dummy), Vals(NONE))
+        comptime if NEAR == VALS:
+            out = _spread_to(mr, self._compress(_at_address(self._env_place(env)).unsafe_load[width=NEAR](), 0, me).slice[VALS](), out)
+        else:
+            var a = me
+            var b = mr
+            while b != 0:
+                out[Int(count_trailing_zeros(b))] = self._env_word(Int(env) + Int(count_trailing_zeros(a)))
+                a &= a - 1
+                b &= b - 1
+        return self._known_by(out, 0, UInt32(n) * ENV_ONE + ENV_KNOWN)
+
+    @no_inline
+    def _remap_far(mut self, env: UInt32, me: UInt64, mr: UInt64, k1: UInt64, k2: UInt32) raises Self.F -> UInt32:
+        """_remap_near for any masks."""
+        if 64 - Int(count_leading_zeros(me)) > Int(self._e_size(env)):
+            raise self.fault("loose bound variable")
+        var n = 64 - Int(count_leading_zeros(mr))
+        var base = self._blank(n)
         var a = me
         var b = mr
         while b != 0:
-            while (a & 15) == 0:
-                a >>= 4
-                x = self.envs.unsafe_get(Int(x)).far()
-            base[unsafe_offset=Int(count_trailing_zeros(b))] = self._near(x, count_trailing_zeros(a))
+            base[unsafe_offset=Int(count_trailing_zeros(b))] = self._env_at(env, UInt32(count_trailing_zeros(a)))
             a &= a - 1
             b &= b - 1
-        var i = n - 1
-        var r = self.push_only(base[unsafe_offset=i])
-        while i > 0:
-            i -= 1
-            r = self.push(r, base[unsafe_offset=i])
+        var r = self._env_stack(base, n)
         self.sp = Int(base)
         self.trimtab.put(k1, k2, r)
         return r
@@ -3467,11 +3662,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 return True
             if _differ(self._nears(a), self._nears(b), mm):
                 return False
-            mm >>= UInt64(NEAR)
+            mm >>= UInt64(VALS)
             if mm == 0:
                 return True
-            a = self._after_near(a)
-            b = self._after_near(b)
+            a = self._rest(a)
+            b = self._rest(b)
         return True
 
     @always_inline
@@ -3490,24 +3685,14 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def _same_values(self, o: UInt32, mo0: UInt64, env: UInt32, me0: UInt64) -> Bool:
         """Whether the slots mo0 of o hold, in order, what the as many slots
         me0 of env do."""
-        # mostly the same slots, further in for one of the two
-        var by = count_trailing_zeros(mo0) & 63
-        var by_e = count_trailing_zeros(me0) & 63
-        if (mo0 >> by) == (me0 >> by_e):
-            return self.agree(self._drop(o, by), self._drop(env, by_e), me0 >> by_e)
-        var a = o
-        var b = env
+        comptime if NEAR == VALS:
+            if (mo0 | me0) < UInt64(1 << VALS):
+                var x = self._compress(_at_address(self._env_place(o)).unsafe_load[width=NEAR](), 0, mo0)
+                return not _differ(x.slice[VALS](), self._compress(_at_address(self._env_place(env)).unsafe_load[width=NEAR](), 0, me0).slice[VALS](), 0xFFFF)
         var mo = mo0
         var me = me0
         while me != 0:
-            while (mo & 15) == 0:
-                a = self.envs.unsafe_get(Int(a)).far()
-                mo >>= 4
-            while (me & 15) == 0:
-                b = self.envs.unsafe_get(Int(b)).far()
-                me >>= 4
-            # both slots are in the record at hand
-            if self._near(a, count_trailing_zeros(mo)) != self._near(b, count_trailing_zeros(me)):
+            if self._env_at(o, UInt32(count_trailing_zeros(mo))) != self._env_at(env, UInt32(count_trailing_zeros(me))):
                 return False
             mo &= mo - 1
             me &= me - 1
@@ -3524,52 +3709,40 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if (m >> 63) != 0:
             return self._trim_wide(env, e)
         var n = 64 - Int(count_leading_zeros(m))
-        var size = Int(self._e_size(env))
-        if n > size:
+        var size = self._esize(env)
+        if UInt32(n) > size >> ENV_SHIFT:
             raise self.fault("loose bound variable")
-        if n == size and m == ((UInt64(1) << UInt64(n)) - 1):
+        var whole = (m & (m + 1)) == 0 and UInt32(n) == size >> ENV_SHIFT
+        if whole and (size & ENV_KNOWN) != 0:
             return env
+        if n <= VALS:
+            return self._trim_near(env, m, n, env if whole else 0)
         var hit = self.trimtab.get(m, env)
         comptime if Self.V:
             hit = self._fv_use(F_TRIM, hit, env, e)
         if hit != NONE:
             return hit
-        return self._trim_build(env, m, n)
+        return self._trim_far(env, m, n)
 
     @no_inline
-    def _trim_build(mut self, env: UInt32, m: UInt64, n: Int) raises Self.F -> UInt32:
-        # with nothing dropped, the slots after the last one that changes are
-        # already the trimmed ones
-        var whole = n == Int(self._e_size(env))
-        var read = m
-        if whole:
-            # the slots past the end stay as they are
-            read |= ~UInt64(0) << UInt64(n)
-        var out = self._reserve(n + 3)
+    def _trim_near(mut self, env: UInt32, m: UInt64, n: Int, own: UInt32) raises Self.F -> UInt32:
+        """trim for a mask m of n bits, VALS or less. own is env if it is what
+        it would be trimmed to."""
+        if n == 1:
+            return self.push_only(self._env_word(Int(env)))
+        var w = _where(m, self._nears(env), _where(_below(n), Vals(self.dummy), Vals(NONE)))
+        return self._known_by(w, 0, UInt32(n) * ENV_ONE + ENV_KNOWN, own)
+
+    @no_inline
+    def _trim_far(mut self, env: UInt32, m: UInt64, n: Int) raises Self.F -> UInt32:
+        """trim for a mask m of n bits, more than VALS."""
+        var base = self._reserve(n + VALS)
         var x = env
-        var changed = UInt64(0)
-        for i in range(0, n, 4):
-            ref rec = self.envs.unsafe_get(Int(x))
-            var near = self._near(x)
-            var bits = SIMD[DType.uint32, 4](UInt32(read & 15)) & SIMD[DType.uint32, 4](1, 2, 4, 8)
-            var v = bits.ne(0).select(near, SIMD[DType.uint32, 4](self.dummy))
-            out.unsafe_offset(i).unsafe_store(v)
-            changed |= (~_equal4(v, near) & 15) << UInt64(i)
-            x = rec.far()
-            read >>= 4
-        var r = UInt32(0)
-        var k = n
-        if whole:
-            k = 64 - Int(count_leading_zeros(changed))
-            r = self._drop(env, UInt64(k))
-        if r == 0:
-            # n is at least 1, and with k 0 this is env itself
-            k -= 1
-            r = self.push_only(out[unsafe_offset=k])
-        while k > 0:
-            k -= 1
-            r = self.push(r, out[unsafe_offset=k])
-        self.sp = Int(out)
+        for i in range(0, n, VALS):
+            base.unsafe_offset(i).unsafe_store(_where(m >> UInt64(i), self._nears(x), Vals(self.dummy)))
+            x = self._rest(x)
+        var r = self._env_stack(base, n)
+        self.sp = Int(base)
         self.trimtab.put(m, env, r)
         return r
 
@@ -3642,16 +3815,13 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var at = self._far_reads(e)
         var a = o
         var b = env
-        for i in range(0, Int(self.elbr(e)), 4):
+        for i in range(0, Int(self.elbr(e)), VALS):
             if a == b:
                 return True
-            ref ra = self.envs.unsafe_get(Int(a))
-            ref rb = self.envs.unsafe_get(Int(b))
-            var m = (self.wide_bits.unsafe_get(at + i // 64) >> UInt64(i % 64)) & 15
-            if (~_equal4(self._near(a), self._near(b)) & m) != 0:
+            if _differ(self._nears(a), self._nears(b), (self.wide_bits.unsafe_get(at + i // 64) >> UInt64(i % 64)) & 0xFFFF):
                 return False
-            a = ra.far()
-            b = rb.far()
+            a = self._rest(a)
+            b = self._rest(b)
         return True
 
     @no_inline
@@ -3659,7 +3829,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         """trim for a term with a wide mask."""
         var n = Int(self.elbr(e))
         if self.steps() < self.x_wide or n >= WIDE_VARS:
-            return env
+            return self._known_env(env)
         var k1 = (UInt64(e) << 32) | UInt64(e)
         var k2 = env + 3
         var hit = self.trimtab.get(k1, k2)
@@ -3670,66 +3840,14 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if n > Int(self._e_size(env)):
             raise self.fault("loose bound variable")
         var at = self._far_reads(e)
-        # Blocks of WIDE_BLOCK slots, counted from the outermost slot that is
-        # kept, so that a binder more or less inside changes one block only.
-        # The innermost block has the rest.
-        var m = (n + WIDE_BLOCK - 1) // WIDE_BLOCK
-        var first = n - WIDE_BLOCK * (m - 1)
-        var ens = self._reserve(m + 1)
+        var base = self._reserve(n + VALS)
         var x = env
-        for j in range(m + 1):
-            ens[unsafe_offset=j] = x
-            if j < m:
-                x = self._drop(x, UInt64(first if j == 0 else WIDE_BLOCK))
-        var words = (n + 63) // 64
-        var r = UInt32(0)
-        for j in reversed(range(m)):
-            var w = first if j == 0 else WIDE_BLOCK
-            var i = 0 if j == 0 else first + WIDE_BLOCK * (j - 1)
+        for i in range(0, n, VALS):
             var read = self.wide_bits.unsafe_get(at + i // 64) >> UInt64(i % 64)
-            if i % 64 != 0 and i // 64 + 1 < words:
-                read |= self.wide_bits.unsafe_get(at + i // 64 + 1) << UInt64(64 - i % 64)
-            r = self._trim_block(
-                ens[unsafe_offset=j], w, read & ((UInt64(1) << UInt64(w)) - 1), ens[unsafe_offset=j + 1], r
-            )
-        self.sp = Int(ens)
-        self.trimtab.put(k1, k2, r)
-        return r
-
-    def _trim_block(mut self, env: UInt32, w: Int, reads: UInt64, tail: UInt32, r0: UInt32) raises Self.F -> UInt32:
-        """r0 with the first w slots of env before it, those not in reads
-        replaced by the dummy. tail is env without them."""
-        # the bit above the slots tells apart blocks of different length
-        var k1 = ((reads | (UInt64(1) << UInt64(w))) << 32) | UInt64(r0)
-        var k2 = env + 4
-        var hit = self.trimtab.get(k1, k2)
-        if hit != NONE:
-            comptime if Self.V:
-                if self.fv_on:
-                    self._fv_block(env, w, reads, r0, hit)
-            return hit
-        var out = self._reserve(w + 3) # filled four at a time
-        var x = env
-        # the slots from k on are the ones that env has
-        var k = 0
-        for i in range(0, w, 4):
-            ref rec = self.envs.unsafe_get(Int(x))
-            var bits = SIMD[DType.uint32, 4](UInt32((reads >> UInt64(i)) & 15)) & SIMD[DType.uint32, 4](1, 2, 4, 8)
-            var near = self._near(x)
-            out.unsafe_offset(i).unsafe_store(bits.ne(0).select(near, SIMD[DType.uint32, 4](self.dummy)))
-            for j in range(i, min(i + 4, w)):
-                if out[unsafe_offset=j] != near[j - i]:
-                    k = j + 1
-            x = rec.far()
-        var r = r0
-        if r0 == tail:
-            r = self._drop(env, UInt64(k))
-        else:
-            k = w
-        while k > 0:
-            k -= 1
-            r = self.push(r, out[unsafe_offset=k])
-        self.sp = Int(out)
+            base.unsafe_offset(i).unsafe_store(_where(read, self._nears(x), Vals(self.dummy)))
+            x = self._rest(x)
+        var r = self._env_stack(base, n)
+        self.sp = Int(base)
         self.trimtab.put(k1, k2, r)
         return r
 
@@ -4023,8 +4141,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                     if self.fv_on:
                         self._fv_copy(e, ctx, hit)
                 return hit
-            if pop_count(self.masks[unsafe_offset=Int(e)]) <= 2:
-                te = self._env_of(self.masks[unsafe_offset=Int(q)], w.w[0], w.w[1])
+            if Int(pop_count(self.masks[unsafe_offset=Int(e)])) <= W_READS:
+                te = self._env_from(self.masks[unsafe_offset=Int(q)], w.w)
             else:
                 te = self.remap(en, e, q)
         self.tick()
@@ -4040,27 +4158,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.evtab.put_at(at, ctx, self._node_key(e), r)
         if en != 0:
             self.wtab.put(pi, w, r)
-        return r
-
-    @always_inline
-    def _env_of(mut self, m: UInt64, v1: UInt32, v2: UInt32) raises Self.F -> UInt32:
-        """The trimmed environment for the mask m of one or two variables:
-        v1 in the lower slot and v2 in the other, if there is one."""
-        var i = 63 - Int(count_leading_zeros(m))
-        var low = Int(count_trailing_zeros(m))
-        var r = UInt32(0)
-        if i != low:
-            r = self.push_only[True](v2)
-            i -= 1
-            while i > low:
-                r = self.push(r, self.dummy)
-                i -= 1
-            r = self.push[True](r, v1)
-        else:
-            r = self.push_only[True](v1)
-        while i > 0:
-            r = self.push(r, self.dummy)
-            i -= 1
         return r
 
     @no_inline
@@ -4092,7 +4189,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             head = Int(nd.a)
             if _is_near(b):
                 var j = self.ea(b)
-                if HAS512 or j < UInt32(NEAR):
+                if HAS512 or j < UInt32(VALS):
                     lo[unsafe_offset=i] = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=place + (Int(j) << 2))[]
                 else:
                     lo[unsafe_offset=i] = self._env_at(UInt32(ctx >> 32), j)
@@ -4124,6 +4221,177 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.evtab.put_at(at, ctx, self._node_key(e), r)
         self.wtab.put(pi, w, r)
         return r
+
+    # Evaluation on the argument stack. The types of a function are evaluated in
+    # an environment that nothing else needs afterwards: the values of its
+    # arguments. They lie on the stack, the last one first, as in ERec.near, so
+    # an argument is added by one store and no record is made. `place` is the
+    # address of the last one. Such an environment has no id, so evtab can't
+    # know it; wtab finds terms by the values they read.
+
+    @always_inline
+    def _word_on(self, place: Int, i: UInt32) -> UInt32:
+        """Variable i."""
+        return Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=place + (Int(i) << 2))[]
+
+    @always_inline
+    def _reads_place(self, place: Int, m: UInt64) -> Near:
+        """_reads for the values at place."""
+        var p = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=place)
+        if m < UInt64(1 << NEAR):
+            return self._compress(p.unsafe_load[width=NEAR](), 0, m)
+        comptime if GATHERS:
+            if m < UInt64(1 << VALS):
+                return self._gather(place, m)
+        return self._reads_place_far(place, m)
+
+    @no_inline
+    def _reads_place_far(self, place: Int, m0: UInt64) -> Near:
+        var m = m0
+        var p = place
+        var c = UInt64(0)
+        var r = Near(0)
+        while m != 0:
+            var g = m & 0xFFFF
+            if g != 0:
+                r |= self._reads_place_on(p, c, g)
+                c += pop_count(g)
+            m >>= UInt64(VALS)
+            p += 4 * VALS
+        return r
+
+    @always_inline
+    def _wtab_has(self, at: Int, w: WKey) -> Bool:
+        """Whether wtab knows a term with few variables."""
+        comptime if Self.V:
+            if self.fv_noproj:
+                return False
+        return self.wtab.has[True](at, w)
+
+    @always_inline
+    def _ev_on(mut self, place: Int, sub: UInt32, e: UInt32) raises Self.F -> UInt32:
+        """eval of e with the variables at place."""
+        var info = node_ptr()[unsafe_offset=Int(e)].info
+        if _info_near(info):
+            return self._word_on(place, self.ea(e))
+        if (info >> _LBR_SHIFT) == 0:
+            return self._eval_at(UInt64(sub) if (info & LPARAM_INFO) != 0 else UInt64(0), e)
+        if _kind(info) == E_APP:
+            return self._app_on(e, place, sub)
+        return self._rest_on(e, place, sub)
+
+    @no_inline
+    def _rest_on(mut self, e: UInt32, place: Int, sub: UInt32) raises Self.F -> UInt32:
+        """_ev_on for a term with variables that is no application."""
+        var k = self.ek(e)
+        if _is_bvar(k):
+            return self._word_on(place, self.ea(e))
+        if k == E_PROJ:
+            var sv = self._ev_on(place, sub, self.ea(e))
+            return self.proj(self.eb(e), self.ec(e), sv)
+        var me = self.masks[unsafe_offset=Int(e)]
+        if not is_binder(k) or Int(pop_count(me)) > W_READS:
+            return self._wide_on(e, place, sub)
+        var q = self.reps[unsafe_offset=Int(e)]
+        var w = self.wtab.key[False, True](self._reads_place(place, me), q, UInt64(sub))
+        var at = self.wtab.index[True](w)
+        if self._wtab_has(at, w):
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_place(e, place, sub, self.wtab.result(at))
+            return self.wtab.result(at)
+        var te = self._env_from(self.masks[unsafe_offset=Int(q)], w.w)
+        self.tick()
+        var nd = node_ptr()[unsafe_offset=Int(q)]
+        var r: UInt32
+        if _kind(nd.info) == E_LAM:
+            r = self._lam(te, sub, nd.a, self.clo(te, sub, nd.b, False))
+        else:
+            var dom = self.ev(te, sub, nd.a)
+            r = self.mk_pi(dom, self.clo(te, sub, nd.b, False))
+        self.wtab.put(at, w, r)
+        return r
+
+    @no_inline
+    def _wide_on(mut self, e: UInt32, place: Int, sub: UInt32) raises Self.F -> UInt32:
+        """_ev_on in an environment made for it, for terms of many variables
+        and rare ones."""
+        return self._eval_at(self._ctx(self._env_stack(_at_address(place), Int(self.elbr(e))), sub), e)
+
+    @no_inline
+    def _app_on(mut self, e: UInt32, place: Int, sub: UInt32) raises Self.F -> UInt32:
+        """_eval_app with the variables at place."""
+        var me = self.masks[unsafe_offset=Int(e)]
+        var reads: Near
+        # one test shows for most terms that there are few variables, all near
+        if me < UInt64(1 << min(NEAR, W_READS)):
+            reads = self._compress(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=place).unsafe_load[width=NEAR](), 0, me)
+        elif Int(pop_count(me)) > W_READS:
+            return self._wide_on(e, place, sub)
+        else:
+            reads = self._reads_place(place, me)
+        var w = self.wtab.key[False, True](reads, self.reps[unsafe_offset=Int(e)], UInt64(sub))
+        var at = self.wtab.index[True](w)
+        if self._wtab_has(at, w):
+            comptime if Self.V:
+                if self.fv_on:
+                    self._fv_place(e, place, sub, self.wtab.result(at))
+            return self.wtab.result(at)
+        var n = Int(self.ec(e))
+        var lo = self._reserve(n)
+        var head = Int(e)
+        var i = n
+        while True:
+            i -= 1
+            ref nd = node_ptr()[unsafe_offset=head]
+            var b = nd.b
+            head = Int(nd.a)
+            lo[unsafe_offset=i] = self._ev_on(place, sub, b)
+            if i == 0:
+                break
+        var f = UInt32(head)
+        var r: UInt32
+        if _is_kind(f, E_CONST):
+            r = NONE
+            if n <= 2 and self.eb(f) == 0:
+                r = self._nat_call(self.ea(f), lo, n)
+            if r == NONE:
+                var sp = self._intern_args[True](lo, n)
+                var c: UInt64
+                if sub != 0 and self.elp(f):
+                    c = UInt64(self.ea(f)) | (UInt64(self._inst_node_ll(sub, self.eb(f))) << 32)
+                else:
+                    c = self.eab(f)
+                r = self._mk_capp[True](c, sp)
+        else:
+            r = self.apply_at(self._ev_on(place, sub, f), lo, n)
+        self.sp = Int(lo)
+        self.wtab.put(at, w, r)
+        return r
+
+    @always_inline
+    def _fits(self, env: UInt32) -> Bool:
+        """Whether _spread can take env."""
+        return self._esize(env) < UInt32(VALS + 1) * ENV_ONE
+
+    @always_inline
+    def _spread(self, env: UInt32, to: Int):
+        """Put the values of env, at most VALS, at `to` and up, where there is
+        room for VALS."""
+        Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=to).unsafe_store(self._nears(env))
+
+    @always_inline
+    def _frame(mut self, env: UInt32, n: Int) raises Self.F -> Int:
+        """The place for the values of env, which _fits, with room for n more
+        before them. The caller sets sp back to n words below."""
+        var place = Int(self._reserve(n + VALS)) + 4 * n
+        self._spread(env, place)
+        return place
+
+    @always_inline
+    def _add_on(self, mut place: Int, v: UInt32):
+        place -= 4
+        _at_address(place)[] = v
 
     def apply(mut self, f0: UInt32, args: List[UInt32], start: Int, n: Int) raises Self.F -> UInt32:
         var f = f0
@@ -4163,8 +4431,21 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             if k == V_LAM:
                 self.tick()
                 var c = Int(self.vals.unsafe_get(Int(f)).b)
-                var env = self.push(self.clos.unsafe_get(c).env, args[unsafe_offset=i])
+                var env = self.clos.unsafe_get(c).env
                 var body = self.clos.unsafe_get(c).body
+                if self._fits(env):
+                    var end = self._frame(env, n - i)
+                    var base = end - 4 * (n - i)
+                    self._add_on(end, args[unsafe_offset=i])
+                    i += 1
+                    while i < n and self.ek(body) == E_LAM:
+                        self._add_on(end, args[unsafe_offset=i])
+                        body = self.eb(body)
+                        i += 1
+                    f = self._ev_on(end, self.clos.unsafe_get(c).st >> 1, body)
+                    self.sp = base
+                    continue
+                env = self.push(env, args[unsafe_offset=i])
                 i += 1
                 while i < n and self.ek(body) == E_LAM:
                     env = self.push(env, args[unsafe_offset=i])
@@ -4186,6 +4467,13 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     def inst(mut self, c: UInt32, x: UInt32) raises Self.F -> UInt32:
         var ci = Int(c)
+        if (self.clos.unsafe_get(ci).st & 1) == 0 and self._fits(self.clos.unsafe_get(ci).env):
+            var end = self._frame(self.clos.unsafe_get(ci).env, 1)
+            var base = end - 4
+            self._add_on(end, x)
+            var r = self._ev_on(end, self.clos.unsafe_get(ci).st >> 1, self.clos.unsafe_get(ci).body)
+            self.sp = base
+            return r
         var env = self.push(self.clos.unsafe_get(ci).env, x)
         if ((self.clos.unsafe_get(ci).st & 1) != 0):
             return self.infer(env, (self.clos.unsafe_get(ci).st >> 1), self.clos.unsafe_get(ci).body, ONLY)
@@ -5653,13 +5941,22 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return hit
         var outer = self.z_met
         self.z_met = False
-        var tl = self.zeta_env(x, v, self.envs.unsafe_get(Int(env)).tail())
-        var hd = self.zeta(x, v, self.envs.unsafe_get(Int(env)).head())
+        var rest = self.zeta_env(x, v, self._rest(env))
+        var n = Int(self._e_size(env))
+        var base = self._reserve(VALS)
+        base.unsafe_store(self._nears(env))
+        for i in reversed(range(min(n, VALS))):
+            base[unsafe_offset=i] = self.zeta(x, v, base[unsafe_offset=i])
+        self.sp = Int(base)
         if not self.z_met:
             self.zetatab.put(kx, env, LACKS)
             self.z_met = outer
             return env
-        var r = self.push(tl, hd)
+        var r: UInt32
+        if n == 1:
+            r = self.push_only(base[])
+        else:
+            r = self._known_by(base.unsafe_load[width=VALS](), rest, UInt32(n) * ENV_ONE + ENV_KNOWN)
         self.zetatab.put(kx, env, r)
         return r
 
@@ -5729,7 +6026,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if COUNTS:
             self.dc[12] += 1
         var sub = UInt32(kp & 0x1F_FFFF) >> 1
-        var base = self._reserve(Int(self.ec(e)))
+        # the values of an environment may follow the arguments
+        var base = self._reserve(Int(self.ec(e)) + VALS)
         # what this key leaves out, no part of the term has either
         var kc = kp if M == CHECK else self.lps_key ^ ((UInt64(sub) << 1) | CHECK)
         # the arguments, last one first; a shared partial application is
@@ -5742,7 +6040,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             # only an application can lack this flag
             if _is_shared(e):
                 break
-        self.sp = Int(i)
+        self.sp = Int(i) + 4 * VALS
         var info = node_ptr()[unsafe_offset=_unknown(Int(e))].info
         var ft: UInt32
         var more = True
@@ -5758,29 +6056,57 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             var c = self._vb(p)
             var cr = self.clos.unsafe_get(Int(c))
             var x = self._arg[M](en, sub, kc, i[], self._va(p), cr.body)
-            if (cr.st & 1) != 0:
-                ft = self.inst(c, x)
+            if (cr.st & 1) != 0 or not self._fits(cr.env):
+                i = _at_address(self._walk_env[M](en, sub, kc, Int(i), Int(base), c, x))
+                ft = i[]
                 more = Int(i) > Int(base)
                 continue
             # follow the codomain's own binders with the remaining arguments,
             # without building the Pi values between
+            # the values take the places of the arguments
             var tsub = cr.st >> 1
-            var tenv = self.push[True](cr.env, x)
+            self._spread(cr.env, Int(i) + 4)
+            i[] = x
             var tb = cr.body
             while Int(i) > Int(base):
                 var tn = node_ptr()[unsafe_offset=Int(tb)]
                 if _kind(tn.info) != E_PI:
                     break
+                var dom = self._ev_on(Int(i), tsub, tn.a) if M == CHECK else UInt32(0)
                 i = _at_address(_unknown(Int(i) - 4))
                 tb = tn.b
-                var dom = self.ev(tenv, tsub, tn.a) if M == CHECK else UInt32(0)
-                tenv = self.push[True](tenv, self._arg[M](en, sub, kc, i[], dom, tb))
-            ft = self.ev(tenv, tsub, tb)
+                i[] = self._arg[M](en, sub, kc, i[], dom, tb)
+            ft = self._ev_on(Int(i), tsub, tb)
             more = Int(i) > Int(base)
         self.sp = Int(base)
         self.inftab.put_at(at, k1, kp, ft)
         self.wtab.put(pi, w, ft)
         return ft
+
+    @no_inline
+    def _walk_env[M: UInt64](mut self, en: UInt32, sub: UInt32, kc: UInt64, at: Int, base: Int, c: UInt32, x: UInt32) raises Self.F -> Int:
+        """The steps of _infer_app after the argument at `at` with the value x,
+        for a codomain c that is inferred, or has an environment that _spread
+        can't take. Where it stops, the place of the last argument used, is the
+        result, with the type there."""
+        var i = at
+        var cr = self.clos.unsafe_get(Int(c))
+        if (cr.st & 1) != 0:
+            _at_address(i)[] = self.inst(c, x)
+            return i
+        var tsub = cr.st >> 1
+        var tenv = self.push(cr.env, x)
+        var tb = cr.body
+        while i > base:
+            var tn = node_ptr()[unsafe_offset=Int(tb)]
+            if _kind(tn.info) != E_PI:
+                break
+            i -= 4
+            tb = tn.b
+            var dom = self.ev(tenv, tsub, tn.a) if M == CHECK else UInt32(0)
+            tenv = self.push(tenv, self._arg[M](en, sub, kc, _at_address(i)[], dom, tb))
+        _at_address(i)[] = self.ev(tenv, tsub, tb)
+        return i
 
     @always_inline
     def _head_type[M: UInt64](mut self, env: UInt32, sub: UInt32, kc0: UInt64, f: UInt32, info: UInt32) raises Self.F -> UInt32:
@@ -6078,8 +6404,20 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var j = 0
         while j < n:
             var c = self._vb(self.ensure_pi(t))
-            var env = self.push(self._c_env(c), self.arg(v, j) if self.uses_arg(c) else self.dummy)
             var b = self._c_body(c)
+            if not self._c_typed(c) and self._fits(self._c_env(c)):
+                var end = self._frame(self._c_env(c), n - j)
+                var base = end - 4 * (n - j)
+                self._add_on(end, self.arg(v, j))
+                j += 1
+                while j < n and self.ek(b) == E_PI:
+                    b = self.eb(b)
+                    self._add_on(end, self.arg(v, j))
+                    j += 1
+                t = self._ev_on(end, self._c_sub(c), b)
+                self.sp = base
+                continue
+            var env = self.push(self._c_env(c), self.arg(v, j) if self.uses_arg(c) else self.dummy)
             j += 1
             if self._c_typed(c):
                 t = self.infer(env, self._c_sub(c), b, ONLY)
@@ -6952,18 +7290,25 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var j = g.np + idx
         if g.ind != sname or Int(g.k) != self.nargs(v) or j >= g.n or g.lets > FIELD_LETS:
             return NONE
-        var env: UInt32 = 0
         var items = self._items(v)
-        for q in range(Int(g.k)):
-            env = self.push(env, items[unsafe_offset=q])
         var x = g.body
         for _ in range(Int(g.n - 1 - j)):
             x = self.ea(x)
         x = self.eb(x)
         var sub = self.sub(self.tc[].decl(i), self._vb(v))
         if g.lets != 0:
+            var env: UInt32 = 0
+            for q in range(Int(g.k)):
+                env = self.push(env, items[unsafe_offset=q])
             env = self._field_lets(g, env, sub, x)
-        r = self.ev(env, sub, x)
+            r = self.ev(env, sub, x)
+        else:
+            var end = self._frame(0, Int(g.k))
+            var base = end - 4 * Int(g.k)
+            for q in range(Int(g.k)):
+                self._add_on(end, items[unsafe_offset=q])
+            r = self._ev_on(end, sub, x)
+            self.sp = base
         comptime if Self.V:
             if self.fv_on and self._fv_pick():
                 var w = self.unfold(v)
@@ -7265,6 +7610,12 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self._fv_eval(e, self.ek(e), ctx, hit)
 
     @no_inline
+    def _fv_place(mut self, e: UInt32, place: Int, sub: UInt32, hit: UInt32) raises Self.F:
+        """Check a value that wtab gave for a term with the variables at
+        place."""
+        self._fv_copy(e, self._ctx(self._env_stack(_at_address(place), Int(self.elbr(e))), sub), hit)
+
+    @no_inline
     def _fv_copy_type(mut self, sub: UInt32, e: UInt32, k: UInt8, en: UInt32, k1: UInt64, hit: UInt32) raises Self.F:
         """Check a type that wtab gave for another copy of the term."""
         self._fv_infer(sub, e, k, en, k1, 0, hit)
@@ -7528,11 +7879,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var y = b
         if Int(max(a, b)) >= self.envs.end or self._e_size(x) != self._e_size(y):
             return False
-        while x != y:
-            if not self._fv_same(self.envs.unsafe_get(Int(x)).head(), self.envs.unsafe_get(Int(y)).head()):
+        if x == y:
+            return True
+        for i in range(self._e_size(x)):
+            if not self._fv_same(self._env_at(x, i), self._env_at(y, i)):
                 return False
-            x = self.envs.unsafe_get(Int(x)).tail()
-            y = self.envs.unsafe_get(Int(y)).tail()
         return True
 
     @no_inline
@@ -7550,26 +7901,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_depth -= 1
         if not self._fv_same(r, hit):
             self._fv_mismatch("field memo", r, hit)
-
-    @no_inline
-    def _fv_block(mut self, env: UInt32, w: Int, reads: UInt64, r0: UInt32, hit: UInt32):
-        """Look at every slot of what _trim_block remembered. A slot that is
-        not read may keep its value."""
-        if not self._fv_pick():
-            return
-        var x = env
-        var y = hit
-        var ok = Int(self._e_size(hit)) == w + Int(self._e_size(r0))
-        for i in range(w):
-            if not ok:
-                break
-            var got = self.envs.unsafe_get(Int(y)).head()
-            var has = self.envs.unsafe_get(Int(x)).head()
-            ok = got == has or (got == self.dummy and ((reads >> UInt64(i)) & 1) == 0)
-            x = self.envs.unsafe_get(Int(x)).tail()
-            y = self.envs.unsafe_get(Int(y)).tail()
-        if not ok or y != r0:
-            self._fv_mismatch("block of slots", env, hit)
 
     @no_inline
     def _fv_wide(mut self, e: UInt32, at: Int) raises Self.F:
@@ -7631,9 +7962,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             seen.add(i)
             var env: UInt32 = 0
             if i >= FIRST_ENV:
-                ref rec = self.envs.unsafe_get(Int(i))
-                todo.append(rec.head())
-                env = rec.tail()
+                for j in range(min(Int(self._e_size(i)), VALS)):
+                    todo.append(self._env_word(Int(i) + j))
+                env = self._rest(i)
             else:
                 var k = self.kind(i)
                 if k == V_LOCAL and self._va(i) == xid:
@@ -8089,11 +8420,14 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var hit = self._cp_find(key)
         if hit != NONE:
             return hit
-        var tl = self._cp_env(self.envs.unsafe_get(Int(env)).tail())
-        var hd = self._cp_value(self.envs.unsafe_get(Int(env)).head())
-        self._emit(P_PUSH)
-        self._emit(tl)
-        self._emit(hd)
+        var n = Int(self._e_size(env))
+        var vals = self.take()
+        for j in range(n):
+            vals.append(self._cp_value(self._env_at(env, UInt32(j))))
+        self._emit(P_ENV | (UInt32(n) << 3))
+        for j in range(n):
+            self._emit(vals[j])
+        self.give(vals^)
         return self._cp_done(key)
 
     def _cp_clo(mut self, c: UInt32) raises Self.F -> UInt32:
@@ -8183,9 +8517,14 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                     r = self.apply_at(head, args, n)
                 self.sp = Int(args)
                 pc += n
-            elif op == P_PUSH:
-                r = self.push(self._operand(code[unsafe_offset=pc + 1], base), self._operand(code[unsafe_offset=pc + 2], base))
-                pc += 3
+            elif op == P_ENV:
+                var n = Int(w >> 3)
+                var vals = self._reserve(n + VALS)
+                for j in range(n):
+                    vals[unsafe_offset=j] = self._operand(code[unsafe_offset=pc + 1 + j], base)
+                r = self._env_stack(vals, n)
+                self.sp = Int(vals)
+                pc += 1 + n
             elif op == P_CLO:
                 r = self.clo(self._operand(code[unsafe_offset=pc + 1], base), code[unsafe_offset=pc + 2], code[unsafe_offset=pc + 3], (w >> 3) != 0)
                 pc += 4
