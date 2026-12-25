@@ -12,7 +12,7 @@ Diesis (github.com/michaelreaton/Diesis, Apache-2.0) names its loaded terms
 like this. Only the idea is from there.
 """
 
-from std.bit import pop_count, rotate_bits_left
+from std.bit import pop_count
 from std.sys import CompilationTarget
 from std.sys._assembly import inlined_assembly
 
@@ -92,9 +92,8 @@ struct CopyTable(TrivialRegisterPassable):
         var h: UInt64
         comptime if CompilationTarget._has_feature["sse4.2"]():
             # crc32 starts from 32 bits: the first operand's node will do, as
-            # the variables that it reads seldom make a difference. The
-            # rotation brings it there without a copy of pa.
-            h = inlined_assembly["crc32q $1, $0", UInt64, constraints="=r,r,0", has_side_effect=False](pb, rotate_bits_left[32](pa))
+            # the variables that it reads seldom make a difference
+            h = inlined_assembly["crc32q $1, $0", UInt64, constraints="=r,r,0", has_side_effect=False](pb, pa >> 32)
         else:
             h = (((pa * 0x9E3779B97F4A7C15) ^ pb) * 0xBF58476D1CE4E5B9) >> 24
         h &= self.mask

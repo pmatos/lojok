@@ -37,7 +37,7 @@ from lojok.nat import (
     copy_limbs, same_limbs,
 )
 from lojok.store import (
-    is_binder, is_head, Node, Masks, Reps, KIND_BITS, LPARAM_INFO, SHARED_INFO, _LBR_SHIFT, MASK_WIDE, node_number, node_ptr, NODES_AT, KEYS_AT, KEYS_BYTES,
+    is_binder, is_head, Node, Masks, Reps, KIND_BITS, LPARAM_INFO, SHARED_INFO, _LBR_SHIFT, MASK_WIDE, node_number, node_ptr, NODES_AT,
     L_PARAM, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, LIST_HASH, fold, mix,
 )
 
@@ -1408,6 +1408,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var val_cap: Int
     var why: String
     """What the last Fault was about."""
+    var sorts: List[UInt32]
+    """The result of _pi_sorts."""
     var landings: List[Int]
     """With LEAPS: LANDING words for each method that catches faults and is
     running, as llvm.eh.sjlj.setjmp fills them, from word LANDING up."""
@@ -1429,8 +1431,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         # the large arrays from low to high; ENDS is more than the distance
         # between their places near the checker
         comptime ENDS = Self.NEAR // 4
-        # the loader's keys lie where the only checker has its values
-        comptime assert Self.AT + Self.NEAR <= KEYS_AT and KEYS_AT + KEYS_BYTES <= Self.AT + Self.HIGH
         comptime assert FIRST_ARG + MAX_STACK + ENDS <= FIRST_VALUE
         comptime assert FIRST_VALUE + MAX_VALUES * (size_of[VRec]() // 4) + ENDS <= FIRST_CLO
         comptime assert FIRST_CLO + MAX_RECS * (size_of[CRec]() // 4) + ENDS <= FIRST_SPINE
@@ -1652,6 +1652,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.st = List[Int](length=16, fill=0)
         self.fallbacks = 0
         self.why = String()
+        self.sorts = List[UInt32](capacity=16)
         self.landings = List[Int](length=LANDING * (MAX_LANDINGS + 1), fill=0)
         self.landing = Int(self.landings.unsafe_ptr())
         self.item_cap = env_int("LOJOK_X_ITEMS", 5 if Self.ONE else 2) << (self.x_session - 1)
@@ -7549,17 +7550,22 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def pi_sorts(mut self, d: Decl, mut out: List[UInt32]) raises:
         """check_decl for an axiom d. out gets the universe level of each
         domain of its type."""
-        if not self._try_pi_sorts(d, out):
+        if not self._try_pi_sorts(d):
             raise Error(self.why)
+        out.clear()
+        for l in self.sorts:
+            out.append(l)
 
     @no_inline
-    def _try_pi_sorts(mut self, d: Decl, mut out: List[UInt32]) -> Bool:
-        """_try_decl for _pi_sorts."""
+    def _try_pi_sorts(mut self, d: Decl) -> Bool:
+        """_try_decl for _pi_sorts, which leaves its result in self.sorts. A
+        list of the caller's would not do: LLVM may keep its fields in
+        registers during a call that cannot see it, and a fault loses them."""
         comptime if Self.LEAPS:
             if self._land():
                 return False
         try:
-            self._pi_sorts(d, out)
+            self._pi_sorts(d)
             comptime if Self.V:
                 self._fv_params(d, d.type)
         except:
@@ -7568,17 +7574,18 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             self._landed()
         return True
 
-    def _pi_sorts(mut self, d: Decl, mut out: List[UInt32]) raises Self.F:
+    def _pi_sorts(mut self, d: Decl) raises Self.F:
         """_infer_pi for d's type and the empty environment, which keeps the
         levels instead of the result."""
-        out.clear()
+        self.sorts.clear()
         self.begin(d)
         var e = self._root(d.type)
         var en = UInt32(0)
         while self.ek(e) == E_PI:
             self.tick()
             var dom = self.ea(e)
-            out.append(self.ensure_sort(self.infer(en, 0, dom, CHECK)))
+            var l = self.ensure_sort(self.infer(en, 0, dom, CHECK))
+            self.sorts.append(l)
             var x = self.enter(self.ev(en, 0, dom))
             e = self.eb(e)
             en = self._bind(en, x, e)
@@ -7613,26 +7620,26 @@ def fast_check_term(mut tc: TypeChecker, d: Decl, e: UInt32) raises:
     """check_term of tc's fast engine. d's universe parameters must differ."""
     if tc.verify:
         if tc.fast_one:
-            Pointer[FastChecker[True, True], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].check_term(d, e)
+            FastChecker[True, True].named(tc.fast)[].check_term(d, e)
         else:
-            Pointer[FastChecker[True, False], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].check_term(d, e)
+            FastChecker[True, False].named(tc.fast)[].check_term(d, e)
     elif tc.fast_one:
-        Pointer[FastChecker[False, True], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].check_term(d, e)
+        FastChecker[False, True].named(tc.fast)[].check_term(d, e)
     else:
-        Pointer[FastChecker[False, False], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].check_term(d, e)
+        FastChecker[False, False].named(tc.fast)[].check_term(d, e)
 
 
 def fast_pi_sorts(mut tc: TypeChecker, d: Decl, mut out: List[UInt32]) raises:
     """pi_sorts of tc's fast engine. d's universe parameters must differ."""
     if tc.verify:
         if tc.fast_one:
-            Pointer[FastChecker[True, True], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].pi_sorts(d, out)
+            FastChecker[True, True].named(tc.fast)[].pi_sorts(d, out)
         else:
-            Pointer[FastChecker[True, False], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].pi_sorts(d, out)
+            FastChecker[True, False].named(tc.fast)[].pi_sorts(d, out)
     elif tc.fast_one:
-        Pointer[FastChecker[False, True], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].pi_sorts(d, out)
+        FastChecker[False, True].named(tc.fast)[].pi_sorts(d, out)
     else:
-        Pointer[FastChecker[False, False], MutUntrackedOrigin](unsafe_from_address=tc.fast)[].pi_sorts(d, out)
+        FastChecker[False, False].named(tc.fast)[].pi_sorts(d, out)
 
 
 def fast_check_decl(mut tc: TypeChecker, d: Decl) raises:

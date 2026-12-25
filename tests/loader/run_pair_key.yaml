@@ -1,3 +1,0 @@
-outcome: reject
-description: |
-  run_ok with another key in the last app line of a run, the second of a pair.

@@ -158,12 +158,6 @@ struct Env(Copyable, Movable):
     but the export lacks are added after them, outside by_name."""
     var generated: Dict[UInt32, UInt32]
     """Those constants by name (see find_const)."""
-    var items: List[UInt64]
-    """For each item its key in the order of names, over its first record
-    (see order.ItemKeys). Empty: check in file order."""
-    var done: List[Bool]
-    """When the check does not follow the file: whether a record is checked.
-    Empty otherwise."""
 
     def __init__(out self):
         self.prelude = Prelude()
@@ -178,8 +172,6 @@ struct Env(Copyable, Movable):
         self.missing_at = List[UInt32]()
         self.n_file = 0
         self.generated = Dict[UInt32, UInt32]()
-        self.items = List[UInt64]()
-        self.done = List[Bool]()
 
     def add(mut self, var d: Decl) raises -> UInt32:
         """Append a declaration. Raises if its name is already declared."""

@@ -1,3 +1,0 @@
-outcome: reject
-description: |
-  run_thm_ok with another key in place of value in a theorem.

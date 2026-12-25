@@ -22,6 +22,7 @@ in `tests/loader/`, with the oracle's outcome in a `.yaml` beside each.
 | Top-level keys | must be exactly those of one record type | same |
 | Extra keys in nested objects | accepted | same |
 | Escaped object keys | decoded before lookup | same |
+| Escapes in the format version of the first line | decoded | same (until 2026-12-24 lojok read the version undecoded, and so took such a file for format 3.1) |
 | Duplicate keys in any object | reject after decoding | same |
 | Reference to an undefined name, level or expression | reject ("X not found") | reject |
 | Id bound twice | reject | reject |
@@ -93,15 +94,8 @@ instructions, an increase of 0.04%.
   checks that another one follows, so that a run has one branch per line.
   Numbers have at most 9 digits here, without leading zeros. The idea of
   such a table is from Diesis (Apache-2.0).
-- App lines are read two at a time from an even id on, with one test and one
-  conversion for both. No id in the middle of a pair ends in 0, so the text
-  of the expected id needs no carry there. Their layouts (`AppLayouts`) are
-  picked by the bytes above '9' alone, which takes one comparison. A line of
-  another kind may then pick any place in the tables, so all of them are safe
-  to read. Its bytes are still checked against the layout it picked.
 - `_const_line` keeps the level lists it met by their exact text, closing
-  bracket included, `_name_lines` reads runs of names, and `_decl_line`
-  reads theorems and definitions of the usual form.
+  bracket included, and `_name_lines` reads runs of names.
 - While reading, the loader also finds the copies among the nodes
   (`copies.mojo`). A place in that table has 24 bytes: the two parts of a
   node, which are compared in full, and its entry of `Store.rep_words`. An
@@ -188,9 +182,6 @@ while loading continues.
   instructions) gives byte-identical dumps on every small test.
 - `scripts/diff_oracle.py` finds no disagreement with the official
   checker on `tests/loader` and the arena tests.
-- The `tests/loader/run_pair_*` and `run_thm_*` fixtures have one fault each
-  that only one check in the loops above finds. With that check taken out,
-  the loader accepts the file.
 
 ## Measurements
 
@@ -239,28 +230,6 @@ are the next targets if the load becomes significant next to checking.
 Against the tier 3 targets (under 395 G instructions and 26 s on mathlib),
 loading takes about 10% of the instruction budget (11% without AVX-512)
 and, provisionally, about 12% of the wall time.
-
-### What reading costs on 2026-12-24
-
-Reading takes 17 G to 18 G instructions of mathlib's 107 G, about a sixth, so
-that no reader could save more than that. 80% of the lines are app lines. One
-took about 100 instructions: 36 for the text, 30 for the node and the
-variables it reads, and 30 to find out whether it is a copy. Pairs of app
-lines, closed nodes entered as their own first copy without a search, and
-the loops above brought that to about 88.
-
-| Instructions, profile-guided, profile retrained for each | Before | After |
-|---|---:|---:|
-| mathlib, loading (`--only Nat.add`) | 18.82 G | 18.06 G |
-| mathlib | 107.03 G | 106.27 G |
-| the first 100,000 declarations of mathlib | 11.11 G | 11.01 G |
-
-These are counts by DynamoRIO, which are 3% to 5% below callgrind's.
-
-Tried without a gain: a counter and an argument count packed differently into
-the node's info word, so that a node is made with fewer operations. An
-estimate for text loops with AVX-512 is 7 instructions less per line, 0.5%
-of mathlib, for a second version of the loops and a choice at run time.
 
 ## Decisions
 

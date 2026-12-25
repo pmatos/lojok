@@ -108,12 +108,11 @@ comptime _RESTARTS = "LOJOK_RESTARTS"
 comptime _MAX_RESTARTS = 20
 
 
-def restart(setting: String = String()):
+def restart():
     """Run this program again with the same arguments, for a new memory
     layout: the allocator maps memory at random addresses before main runs,
     and may have taken the place `reserve_at` needs. Returns if that did
-    not help 20 times, or if the program can't be started. With `setting`, a
-    `NAME=value` for the environment, it does not count as such a try."""
+    not help 20 times, or if the program can't be started."""
     var env = List[UInt8]()
     var tries = 0
     try:
@@ -121,7 +120,7 @@ def restart(setting: String = String()):
         env = open("/proc/self/environ", "r").read_bytes()
     except:
         return
-    if tries >= _MAX_RESTARTS and setting.byte_length() == 0:
+    if tries >= _MAX_RESTARTS:
         return
     var words = List[String]()
     for a in argv():
@@ -132,7 +131,7 @@ def restart(setting: String = String()):
     args.append(0)
     # the environment, whose strings end in a zero byte, with the new count
     # first: getenv takes the first of two entries for a name
-    var count = setting if setting.byte_length() > 0 else String(_RESTARTS, "=", tries + 1)
+    var count = String(_RESTARTS, "=", tries + 1)
     var vars = List[Int]()
     vars.append(Int(count.as_c_string_span().ptr()))
     var start = 0

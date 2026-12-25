@@ -544,12 +544,6 @@ tests/loader/num_m0e5.ndjson
 tests/loader/num_m0em0.ndjson
 tests/loader/num_m0p0.ndjson
 tests/loader/num_m1.ndjson
-tests/loader/run_pair_key.ndjson
-tests/loader/run_pair_self.ndjson
-tests/loader/run_pair_text.ndjson
-tests/loader/run_thm_key.ndjson
-tests/loader/run_thm_next.ndjson
-tests/loader/run_thm_ok.ndjson
 tests/loader/str_cont_cont.ndjson
 tests/loader/str_enc_surrogate.ndjson
 tests/loader/str_ff.ndjson

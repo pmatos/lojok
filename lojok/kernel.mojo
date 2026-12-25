@@ -603,11 +603,6 @@ struct TypeChecker(Movable):
         if i > self.cur:
             self.forward_refs += 1
             self.unsupported("reference to a later declaration")
-        if len(self.env[].done) > 0:
-            # a block's own recursors are checked right after the block is done
-            var ok = self.env[].done[Int(i)] if d.block == NONE else self.env[].block_ok[Int(d.block)]
-            if not ok:
-                self.unsupported("reference to a declaration that is not checked yet")
         return i
 
     def is_quot_name(self, name: UInt32) -> Bool:

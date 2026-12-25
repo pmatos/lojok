@@ -98,8 +98,12 @@ Peak memory on mathlib goes from 9.1 to 9.6 GB.
   none was a tail call. With one thread and without cache verification the
   methods now raise `Never`, and a fault jumps from where it happens to the
   method that catches it (`_leap`, `_land`), with LLVM's
-  `eh.sjlj.setjmp`. Only three methods catch faults, and each restores what
-  it changed. The other builds raise as before.
+  `eh.sjlj.setjmp`. Only the five methods named `_try_` catch faults, and each
+  restores what it changed. The other builds raise as before. What they run
+  may write only to the checker until it is done, not to an argument from
+  outside: LLVM may keep such an argument's fields in registers during a
+  call that cannot see it, and a leap loses them. A list that had grown was
+  then freed twice (`tests/recursors/many_fields_type`).
 - **Calling conventions.** Functions that call each other deeply saved and
   restored six registers each time. `scripts/call_conventions.py` gives 22 of
   them LLVM's `preserve_none`. They were chosen one at a time by count.
@@ -204,6 +208,19 @@ Whole runs of the profile-guided build, counted by DynamoRIO:
 The version before takes 107.01 G on mathlib if its profile is trained
 again, so 1.9% come from this change.
 
+On top of the [cheaper steps](#fewer-instructions-for-each-step-on-2026-12-24), both with their own trained profile:
+
+| | Before | Comparing | |
+|---|---:|---:|---:|
+| m2 | 3.965 G | 3.752 G | -5.4% |
+| slice of mathlib | 8.550 G | 8.181 G | -4.3% |
+| `Init` | 4.609 G | 4.526 G | -1.8% |
+| mathlib | 81.060 G | 79.024 G | -2.5% |
+
+Every entry point must reach the engine by `FastChecker.named`. Two that made
+a pointer from `tc.fast` hid its constant address from LLVM, and each hot
+function took 2 to 10% more instructions.
+
 What is left of the blocks' cost on mathlib is the check of the constructors'
 types (176 M) and of the recursors' types (157 M). About 40 blocks of
 `CategoryTheory`, such as `Presieve`, have a type that must be unfolded to
@@ -249,65 +266,6 @@ Tried and rejected: replacing a variable's value by its number, once known,
 when a rule fires. It turned more operations into numbers at once, but terms
 that differ only in how far they are computed were no longer shared, and
 Keccak-256 H2-0 rose from 584 M to 861 M.
-
-### The order of names on 2026-12-24
-
-| Mathlib, DynamoRIO's count | Instructions |
-|---|---:|
-| Before | 107.11 G |
-| Checked in the order of names | 104.69 G |
-| and small terms without an environment | 104.15 G |
-
-Each row has its own profile, trained on m2. These counts are from
-before the compiled rules (below) and the change for proofs under many
-binders (above). With those it is 102.93 G, and 105.88 G without this section's changes.
-
-**Order.** Declarations of one namespace share more work than neighbours in
-the file, which stand where something first needed them. So at `-j 1` a file
-with 65,536 items or more is checked along the tree of names, as
-[Diesis](https://github.com/michaelreaton/Diesis) (Apache-2.0) does; only the
-idea is from there. Every item still comes after all it uses. The code is in
-`lojok/order.mojo`:
-
-- Each item gets a key: a sweep over the names, then the namespace around that
-  of the declaration. Its sweep is the last one of all it uses, or the next one
-  if its namespace comes before that of something it uses there. So its key is
-  never less than theirs, and a stable sort by the keys is an order in which
-  everything comes after what it uses.
-- The loader keeps for each node the greatest key of the constants in it, which
-  takes three instructions for each application or binder and 4 bytes until the
-  file is read. An item's key comes from its type and value alone.
-- The first 4,096 items stay in file order, and so does everything up to the
-  last declaration that literals and the quotient need, as terms use those
-  without naming them.
-- A constant that is not declared yet where it is met has to be one of the
-  block that comes next. Any other such file is checked in file order.
-
-The keys only choose an order. That nothing uses an unchecked declaration
-rests on `TypeChecker.find_const`, which every engine asks before it uses a
-declaration for the first time: it finds none that is not checked yet. Each
-fact in a cache then follows from declarations that were checked before it was
-made. If anything does not pass, the program starts again in file order
-(`LOJOK_ORDER=file`), so verdicts and messages stay those of file order, and a
-file that is rejected or declined can take up to twice as long.
-
-Without a profile, on mathlib, the order saves 3.0% of all instructions when
-it is worked out beforehand, and 2.35% with the cost of working it out. Ready
-items along the tree of names, taken with the full dependencies, would save
-3.2%. Grouping by top-level namespace, by the declaration's own namespace or by
-place in the tree was no better. Depth first by dependencies saves nothing
-(see "Reordering in lojok" below). Small files gain nothing: m2 takes 0.4%
-more.
-
-**Small terms without an environment.** Inside a term of up to four variables
-the values of all terms within it are found from those four, in a vector
-register: a term's variables are among its parent's, so `pext` and one byte
-shuffle give the child's values. Such terms need no environment and no entry
-in the table of environments. The verify build does the same and compares each
-value with the one from an environment.
-
-`scripts/compare_orders.py` compares verdict and message in both orders. It
-finds no difference in tests/, and no accepted file there is checked twice.
 
 ### Longer sessions on 2026-12-23
 
@@ -1384,8 +1342,8 @@ nano-lean was measured here with its features turned off one at a time:
 
 ### Reordering in lojok (removed on 2026-12-23)
 
-This section describes what lojok did before the fifth round. Since
-2026-12-24 it uses another order (see "The order of names" above).
+Since the fifth round lojok always checks in file order. This section
+describes what it did before.
 
 At `-j 1` lojok checked the items (declarations, blocks, the quotient)
 in a dependency order (`LOJOK_REORDER=0` restored file order) and then absorbed their outcomes in file order, so

@@ -1,3 +1,0 @@
-outcome: reject
-description: |
-  run_thm_ok with a theorem whose proof is a term that is not there yet.
