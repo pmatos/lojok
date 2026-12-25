@@ -49,7 +49,7 @@ from lojok.nat import (
 )
 from lojok.store import (
     Store, ScratchMark, NONE, KIND_BITS, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT,
-    E_STR, E_BYTES, E_PROJ, E_FVAR,
+    E_STR, E_BYTES, E_PROJ, E_FVAR, N_NUM,
 )
 
 comptime EPtr = Pointer[Env, MutUntrackedOrigin]
@@ -136,6 +136,12 @@ struct TypeChecker(Movable):
     """Set when the check read inductive metadata that replay never
     verifies (numIndices, isRec). A failure after that is not trusted."""
     var forward_refs: Int
+    var circle_known: Bool
+    var circle: UInt32
+    """A constant that depends on itself, or NONE; looked for at the first
+    reference to a later declaration (lojok.replay.used_in_a_circle)."""
+    var absent: UInt32
+    """The name of the last "unknown constant" error."""
     var refused: Int
     """The declaration that the fast engine did not accept in
     lojok.check._accept_plain, or -1, and why."""
@@ -291,6 +297,9 @@ struct TypeChecker(Movable):
         self.reason = String()
         self.read_unverified = False
         self.forward_refs = 0
+        self.circle_known = False
+        self.circle = NONE
+        self.absent = NONE
         self.refused = -1
         self.refused_why = String()
         self.lps = List[UInt32]()
@@ -623,12 +632,31 @@ struct TypeChecker(Movable):
                 self.unsupported("reference to a declaration that is not checked yet")
         return i
 
+    def may_be_generated(self, name: UInt32) -> Bool:
+        """Whether a constant without a record is T.rec or T.rec_N for a type T
+        of the file whose block comes later or could not be decided."""
+        ref nm = self.s[].nm[]
+        ref r = nm.recs[Int(name)]
+        if name == 0 or r.kind == N_NUM or Int(r.len) < 3 or self.env[].lookup(name) != NONE:
+            return False
+        var at = Int(r.off)
+        if nm.n_bytes[at] != 114 or nm.n_bytes[at + 1] != 101 or nm.n_bytes[at + 2] != 99 or (Int(r.len) > 3 and nm.n_bytes[at + 3] != 95):
+            return False
+        var i = self.env[].lookup(r.parent)
+        if i == NONE:
+            return False
+        ref d = self.env[].decls[Int(i)]
+        if d.kind != D_INDUCT or d.safety != SAFE or d.block == self.cur_block:
+            return False
+        return not self.env[].block_ok[Int(d.block)] or self.env[].block_ok_at[Int(d.block)] > self.cur
+
     def is_quot_name(self, name: UInt32) -> Bool:
         return name == self.n_quot or name == self.n_quot_mk or name == self.n_quot_lift or name == self.n_quot_ind
 
     def get_const(mut self, name: UInt32) raises -> Decl:
         var i = self.find_const(name)
         if i == NONE:
+            self.absent = name
             raise Error("kernel: unknown constant '" + self.s[].name_to_string(name) + "'")
         return self.decl(i)
 

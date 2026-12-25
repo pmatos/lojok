@@ -1,0 +1,95 @@
+# Looks for files on which lojok and Lean's own checker disagree, see
+# docs/m8-hunting.md. Every night with a new seed, and for a few minutes on each
+# pull request that changes the checker. A failed run names each new difference
+# in its summary and has the files, cut down, in the artifact "differences".
+name: Hunt
+
+on:
+  schedule:
+    - cron: "40 1 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long to hunt
+        default: "45"
+      seed:
+        description: Any text; the default is the number of the run
+        default: ""
+  pull_request:
+    paths: ["lojok/**", "main.mojo", "scripts/hunt*", "scripts/diff_oracle.py", ".github/workflows/hunt.yml"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ELAN: v4.5.0
+  ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+
+jobs:
+  hunt:
+    name: Hunt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+      - name: Install both versions of Lean
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/$ELAN/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$ELAN_SHA256  $RUNNER_TEMP/elan.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none
+          for v in v4.36.0 v4.38.0-rc1; do "$HOME/.elan/bin/elan" toolchain install "leanprover/lean4:$v"; done
+      - name: Build lojok, and once more with tiny caches
+        run: |
+          scripts/build.sh
+          MOJO_FLAGS="-D LOJOK_SMALL=13" scripts/build.sh build/lojok-small
+      - name: Choose how long and from which seed
+        id: ready
+        env:
+          MINUTES: ${{ inputs.minutes || (github.event_name == 'pull_request' && '6') || '45' }}
+          SEED: ${{ inputs.seed || github.run_number }}
+        run: |
+          [[ "$MINUTES" =~ ^[0-9]+$ && "$SEED" =~ ^[A-Za-z0-9._-]+$ ]]
+          { echo "SECONDS_FILES=$((MINUTES * 40))"; echo "SECONDS_PROOFS=$((MINUTES * 20))"; echo "SEED=$SEED"; } >> "$GITHUB_ENV"
+      - name: The arena's tests
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          echo "## The arena's tests" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/hunt_arena.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Small files
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          { echo "## Small files"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          LOJOK_ARENA=build/hunt-arena/main python3 scripts/hunt.py --seconds "$SECONDS_FILES" --seed "$SEED" --checker build/lojok-small \
+            --variant "real build/lojok" --variant "threads -j 4" --variant "names LOJOK_ORDER=names" \
+            --variant "short LOJOK_X_HASH=6 LOJOK_X_SESSION=6 --verify-shallow 1" --variant "fresh --verify-fresh 1" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Real proofs with one change
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          { echo '```'; echo "## Real proofs with one change"; } >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/hunt_proofs.py --seconds "$SECONDS_PROOFS" --seed "$SEED" --variant "small build/lojok-small" \
+            --variant "names LOJOK_ORDER=names" --variant "threads -j 4" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep the differences
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: differences
+          path: |
+            build/hunt/*.ndjson
+            build/hunt/*.txt
+            build/hunt-proofs/*.ndjson
+          if-no-files-found: ignore

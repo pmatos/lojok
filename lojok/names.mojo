@@ -22,9 +22,10 @@ def _last_str(s: SPtr, n: UInt32) -> String:
 
 
 def name_append_after(s: SPtr, n: UInt32, i: Int) raises -> UInt32:
-    """name::append_after(unsigned): `a.b` becomes `a.b_i`."""
+    """name::append_after(unsigned): `a.b` becomes `a.b_i`. A name that ends
+    in a number gets a part of its own instead: these names never show."""
     if s[].nm[].recs[Int(n)].kind != N_STR:
-        raise Error("internal: append_after on a non-string name")
+        return mk_name_str(s, n, "_" + String(i))
     return mk_name_str(s, name_parent(s, n), _last_str(s, n) + "_" + String(i))
 
 

@@ -29,9 +29,22 @@ ORACLE_32 = "leanprover--lean4---v4.38.0-rc1"
 FORMAT_32 = re.compile(rb'"format"\s*:\s*\{\s*"version"\s*:\s*"3\.2\.')
 
 
+def format_of(line):
+    """The format version that a file's first line names, or None."""
+    try:
+        version = json.loads(line)["meta"]["format"]["version"]
+        return version if isinstance(version, str) else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def oracle_for(path):
     with path.open("rb") as f:
-        return ORACLE_32 if FORMAT_32.search(f.readline(4096)) else ORACLE_31
+        line = f.readline(4096)
+    version = format_of(line)
+    if version is not None:
+        return ORACLE_32 if version.startswith("3.2.") else ORACLE_31
+    return ORACLE_32 if FORMAT_32.search(line) else ORACLE_31
 
 
 def leanchecker(oracle):

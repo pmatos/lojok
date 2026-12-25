@@ -1,0 +1,2 @@
+outcome: reject
+# Invalid recursor LFalse.rec: Lean compares it with its own, metadata included

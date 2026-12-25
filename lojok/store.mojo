@@ -540,6 +540,9 @@ struct Store(Movable):
     var str_len: List[UInt32]
     var str_bytes: List[UInt8]
 
+    var metadata: Bool
+    """The file has a term with metadata, which the loader dropped."""
+
     def __init__(out self, expr_capacity: Int, name_hint: Int = 0, nodes_ready: Bool = False) raises:
         self.nm = ArcPointer(Names(max((name_hint if name_hint > 0 else expr_capacity) // 32, 1024)))
         self.v438 = False
@@ -577,6 +580,7 @@ struct Store(Movable):
         self.str_off = List[UInt64]()
         self.str_len = List[UInt32]()
         self.str_bytes = List[UInt8]()
+        self.metadata = False
         self.count = FIRST_NODE
         self.cap = node_id(expr_capacity)
         self.limit = self.cap
@@ -643,6 +647,7 @@ struct Store(Movable):
         self.str_off = fork_of.str_off.copy()
         self.str_len = fork_of.str_len.copy()
         self.str_bytes = fork_of.str_bytes.copy()
+        self.metadata = fork_of.metadata
 
     def shrink_scratch_table(mut self, max_slots: Int):
         """Replace a hash-cons table that grew past max_slots by a small one.

@@ -29,8 +29,8 @@ in `tests/loader/`, with the oracle's outcome in a `.yaml` beside each.
 | Name 0 and level 0 | predefined; binding them again rejects | same |
 | `bvar` index of 2^20 - 1 or more | reject (panic), even when unused | reject |
 | Two declarations with one name | reject; names compare by structure, after escapes are decoded | reject |
-| `natVal` | must be a non-empty digit string; leading zeros are fine | same |
-| `mdata` | `data` must be an object; its contents are dropped | same |
+| `natVal` | must be a non-empty digit string; leading zeros are fine. In format 3.1, escapes are decoded and v4.36.0 allows `_` between digits | same |
+| `mdata` | `data` must be an object; its contents are dropped | same; the store notes that the file has metadata, and a file with metadata inside an inductive type is declined (`lojok/metadata.mojo`), because Lean compares it there |
 | Ids of any size | accepted | same: from the first id above the dense tables' range on, the loader reads every line on the slow path, which gives such ids, by their digits, slots above that range |
 | A number field | Lean keeps a mantissa and a decimal exponent without normalizing, and a field matches only exponent 0 and a mantissa of at least 0: `0e0`, `1.5e1`, `1.0e1` and `-0` are natural numbers, `0.0`, `10e-1`, `0e-1` and `-1` reject | same |
 | A positive exponent above 100,000 anywhere in a line | reject (invalid JSON) | same |

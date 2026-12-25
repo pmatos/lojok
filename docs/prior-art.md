@@ -232,7 +232,7 @@ Lean 4.38 writes export format 3.2. At arena commit `54aba96` (2026-12-21) init,
 
 lojok's fast engine leaves out partial struct eta and the recursor eta rule. It may only accept, so there it falls back to the reference engine.
 
-Where lojok declines although v4.38.0-rc1 decides: a reference to a later declaration, a generated constant the export lacks, JSON nested more than 64 levels, and a nested occurrence that matches an earlier one but may differ in binder names, which the loader drops.
+Where lojok declines although v4.38.0-rc1 decides: a reference to a later declaration, a generated constant the export lacks, JSON nested more than 64 levels, metadata inside an inductive type, and a nested occurrence that matches an earlier one but may differ in binder names, which the loader drops.
 
 The `bad-prelude/` tests forge definitions such as `Nat.add`. `leanchecker` trusts the prelude, and the arena's entry for it declines them. lojok checks the prelude and rejects all 26; see [Trusted names](m3-inductive.md#trusted-names).
 

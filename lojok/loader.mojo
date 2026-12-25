@@ -1422,6 +1422,7 @@ struct Parser[PAR: Bool](Movable):
         _ = self._put(id, kind, k, 0, 0)
 
     def _on_mdata(mut self, id: UInt64, inner: UInt64) raises:
+        self.st[].metadata = True
         var e = self._expr(inner)
         comptime if Self.PAR:
             _ = self._put(id, E_COPY, e, 0, 0)
@@ -2973,7 +2974,7 @@ struct Parser[PAR: Bool](Movable):
             _fallback()
         # the slow path reads the rest of the file from now on (run())
         self.big_mode = True
-        var key = self._digits(tok)
+        var key = self.doc.digits(tok)
         var k = self.big.get(key)
         if k:
             return self.max_id + 1 + k.value()
@@ -2994,43 +2995,7 @@ struct Parser[PAR: Bool](Movable):
             return v
         comptime if Self.PAR:
             _fallback()
-        return self.st[].nm[].big_num(self._digits(tok))
-
-    @inline(.never)
-    def _digits(self, tok: Int) raises -> String:
-        """The canonical decimal digits of a number field _num accepted."""
-        var p = self.p
-        var s = self.doc.start(tok)
-        var e = self.doc.end(tok)
-        if p[unsafe_offset=s] == 45:
-            s += 1
-        var out = String()
-        var decimals = 0
-        var i = s
-        var frac = False
-        while i < e and p[unsafe_offset=i] != 101 and p[unsafe_offset=i] != 69:
-            var c = p[unsafe_offset=i]
-            if c == 46:
-                frac = True
-            else:
-                if frac:
-                    decimals += 1
-                if out.byte_length() > 0 or c != 48:
-                    out += chr(Int(c))
-            i += 1
-        var shift = 0
-        if i < e:
-            i += 1
-            if p[unsafe_offset=i] == 43 or p[unsafe_offset=i] == 45:
-                i += 1
-            while i < e:
-                shift = shift * 10 + Int(p[unsafe_offset=i]) - 48
-                i += 1
-        if out.byte_length() == 0:
-            return String("0")
-        for _ in range(shift - decimals):
-            out += "0"
-        return out^
+        return self.st[].nm[].big_num(self.doc.digits(tok))
 
     @inline(.never)
     def _num(self, tok: Int, mut over: Bool) raises -> UInt64:
@@ -3356,13 +3321,13 @@ struct Parser[PAR: Bool](Movable):
         var p = self.p
         var s = sp[0]
         var e = sp[1]
-        if sp[2] and self.v32:
+        if sp[2] or not self.v32:
             unescape(self.p, s, e, self.scratch)
+            if not self.v32:
+                _drop_separators(self.scratch)
             p = BytePtr(unsafe_from_address=Int(self.scratch.unsafe_ptr()))
             s = 0
             e = len(self.scratch)
-        elif sp[2]:
-            raise Error("Expr.lit natVal invalid")
         if s == e:
             raise Error("Expr.lit natVal invalid")
         # Accumulate base-10^9 chunks into 32-bit limbs, then pack to 64 bits.
@@ -3445,7 +3410,7 @@ struct Parser[PAR: Bool](Movable):
             var height = self._num(r, over)
             if over:
                 height = 0
-                for c in self._digits(r).as_bytes():
+                for c in self.doc.digits(r).as_bytes():
                     height = (height * 10 + UInt64(c - 48)) & 0xFFFF_FFFF
             d.hint = HINT_REGULAR
             d.height = UInt32(height & 0xFFFF_FFFF)
@@ -3678,6 +3643,20 @@ struct Parser[PAR: Bool](Movable):
             self.expr_map = List[UInt32]()
             self.name_map = List[UInt32]()
             self.level_map = List[UInt32]()
+
+
+def _drop_separators(mut digits: List[UInt8]) raises:
+    """Take the underscores out of a number. String.toNat?, which reads the
+    numbers of format 3.1, allows one between two digits."""
+    var n = 0
+    for i in range(len(digits)):
+        if digits[i] == 95:
+            if i == 0 or i + 1 == len(digits) or digits[i + 1] == 95:
+                raise Error("Expr.lit natVal invalid")
+            continue
+        digits[n] = digits[i]
+        n += 1
+    digits.resize(n, 0)
 
 
 def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) raises:

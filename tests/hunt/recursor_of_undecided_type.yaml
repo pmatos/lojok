@@ -1,0 +1,2 @@
+outcome: accept
+# uses E.rec, which the file lacks, and E itself uses a later declaration

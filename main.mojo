@@ -3,19 +3,23 @@ from std.sys import argv, exit
 from lojok.dump import dump_decls
 from lojok.check import CheckResult, check_env
 from lojok.exit_codes import ACCEPT, REJECT, DECLINE, ERROR
-from lojok.fast import FastChecker
+from lojok.fast import FastChecker, SMALL
 from lojok.io import MappedFile, max_rss_bytes, monotonic_ns, restart
 from lojok.env import Env
 from lojok.loader import Parser
 from lojok.prelude import print_digests
 from lojok.copysearch import CopySearch
 from lojok.pload import CHUNK_BYTES, LoadStats, SearchPtr, load_parallel
+from lojok.metadata import block_with_metadata
 from lojok.store import Store, FIRST_NODE, MAX_NODES
 from lojok.threads import Pool, CHECKER_STACK_BYTES
 
 # Room for terms built while checking, above the loaded ones. It is
 # reserved address space; only the pages used cost memory.
 comptime SCRATCH_NODES = 1 << 28
+comptime NAME_ROOM = SCRATCH_NODES if SMALL == 0 else 0
+"""Test builds start with a small table of names, which takes most of the time
+on a small file."""
 
 
 def _capacity(size: Int, workers: Int) -> Int:
@@ -150,7 +154,7 @@ def main():
         exit(ERROR)
     var store: Store
     try:
-        store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES)
+        store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + NAME_ROOM)
         # needed with threads too: they may leave the file to one checker
         if verify:
             FastChecker[True, True].claim()
@@ -169,14 +173,14 @@ def main():
         var sr = SearchPtr(unsafe_from_address=Int(Pointer(to=search)))
         try:
             load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls, sr)
-            finish(store, env, ls, t0, stats, dump, digests, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers, Int(sr))
+            finish(file, store, env, ls, t0, stats, dump, digests, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers, Int(sr))
         except e:
             fallback = String(e)
         end_search(Int(sr))
         _ = search^
         store.leave_nodes()
         try:
-            store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + SCRATCH_NODES, nodes_ready=True)
+            store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + NAME_ROOM, nodes_ready=True)
         except e:
             print("error:", e)
             exit(ERROR)
@@ -197,7 +201,7 @@ def main():
         exit(REJECT)
     ls.lines = loader.lines
     ls.fast_lines = loader.fast_lines
-    finish(store, loader.env, ls, t0, stats, dump, digests, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
+    finish(file, store, loader.env, ls, t0, stats, dump, digests, fallback, check, verify, trace, only, verify_every, vmode, verify_budget, workers)
 
 
 struct _CheckJob:
@@ -264,7 +268,7 @@ def end_search(search: Int):
 
 
 def finish(
-    store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, digests: Bool, fallback: String,
+    file: MappedFile, store: Store, env: Env, ls: LoadStats, t0: Int, stats: Bool, dump: Bool, digests: Bool, fallback: String,
     check: Bool, verify: Bool, trace: Bool, only: String, verify_every: Int, vmode: Int,
     verify_budget: Int, threads: Int, search: Int = 0,
 ):
@@ -352,5 +356,14 @@ def finish(
     if r.verdict == 2:
         print("declined:", r.message)
         exit(DECLINE)
+    if store.metadata:
+        try:
+            var line = block_with_metadata(file.data(), file.size, store.v438)
+            if line > 0:
+                print("declined: metadata in an inductive type (line", String(line) + ")")
+                exit(DECLINE)
+        except e:
+            print("error:", e)
+            exit(ERROR)
     print("accepted")
     exit(ACCEPT)
