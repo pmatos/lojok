@@ -13,7 +13,7 @@ that made it.
 """
 
 from std.bit import count_leading_zeros, count_trailing_zeros, pop_count, rotate_bits_left
-from std.memory import bitcast, pack_bits, unsafe_memset_zero
+from std.memory import bitcast, pack_bits, unsafe_memcpy, unsafe_memset_zero
 from std.collections import Set
 from std.utils import StaticTuple
 from std.os import abort, getenv
@@ -38,7 +38,7 @@ from lojok.nat import (
     copy_limbs, same_limbs,
 )
 from lojok.store import (
-    binds, is_binder, is_head, Node, Masks, Reps, LPARAM_INFO, SHARED_INFO, _LBR_SHIFT, MASK_WIDE, node_number, node_ptr, NODES_AT, KEYS_AT, KEYS_BYTES,
+    binds, is_binder, is_head, Node, Masks, Reps, LPARAM_INFO, SHARED_INFO, KIND_BITS, NEAR_INFO, NEAR, _LBR_SHIFT, MASK_WIDE, node_number, node_ptr, NODES_AT, KEYS_AT, KEYS_BYTES,
     L_PARAM, NONE, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, LIST_HASH, fold, mix,
 )
 
@@ -47,6 +47,7 @@ comptime TPtr = Pointer[TypeChecker, MutUntrackedOrigin]
 
 @always_inline
 def _kind(info: UInt32) -> UInt8:
+    """The kind, which for a near variable has NEAR_INFO too: see _is_bvar."""
     return info.cast[DType.uint8]()
 
 
@@ -56,6 +57,30 @@ def _is_kind(e: UInt32, k: UInt8) -> Bool:
     whole info, LLVM keeps that in a register, although mostly nothing else
     needs it."""
     return node_ptr().unsafe_offset(Int(e)).unsafe_bitcast[UInt8]()[] == k
+
+
+@always_inline
+def _is_bvar(k: UInt8) -> Bool:
+    """Whether a kind from _kind is that of a variable, near or not."""
+    comptime assert E_BVAR == 0
+    return (k & UInt8(KIND_BITS)) == 0
+
+
+@always_inline
+def _info_near(info: UInt32) -> Bool:
+    """_is_near for a node with this info."""
+    comptime if not HAS512:
+        return _kind(info) == E_BVAR
+    return (info & NEAR_INFO) != 0
+
+
+@always_inline
+def _is_near(e: UInt32) -> Bool:
+    """Whether node e is a variable that _env_near reads, as in _is_kind. The
+    others need not be found fast."""
+    comptime if not HAS512:
+        return _is_kind(e, E_BVAR)
+    return (node_ptr().unsafe_offset(Int(e)).unsafe_bitcast[UInt8]()[] & UInt8(NEAR_INFO)) != 0
 
 
 @always_inline
@@ -176,14 +201,14 @@ struct Past(TrivialRegisterPassable):
         self.n = 0
 
 
-comptime MAX_SPINES = 1 << 27
+# words of the spines in a session
+comptime MAX_SPINE_WORDS = 1 << 29
 # words of the large numbers in a session
 comptime MAX_LIMBS = 1 << 31
-comptime MAX_ITEMS = 1 << 32
 # loaded nodes from which workers get all pages of their tables at once
 comptime OWN_PAGES_NODES = 1 << 22
 # argument words on the evaluation stack
-comptime MAX_STACK = 1 << 26
+comptime MAX_STACK = 61 << 20
 # Where the large arrays start, in words of 4 bytes from places near the
 # checker: the first index of the stack, and the first id of each kind of
 # record after record 0, which is at such a place itself. So the arrays can be
@@ -196,8 +221,6 @@ comptime FIRST_ENV = 15 << 27
 comptime HAS512 = CompilationTarget.has_avx512f()
 """Whether the processor this is compiled for has AVX-512 (see
 docs/m7-instructions.md)."""
-comptime NEAR = 16 if HAS512 else 4
-"""How many values an environment holds itself."""
 comptime Near = SIMD[DType.uint32, NEAR]
 # byte shuffles in FastChecker.packs, which only processors without AVX-512
 # need
@@ -321,9 +344,9 @@ def _hash[H: Int](a: UInt64, b: UInt64) -> UInt64:
     that are both below 2^32. A key is always
     compared whole, so keys with the same hash only share a slot."""
     comptime if H == LOW2:
-        return _crc(b & 0xFFFF_FFFF, a)
+        return _crc(b, a)
     elif H == LOW1:
-        return _crc(a & 0xFFFF_FFFF, b)
+        return _crc(a, b)
     elif H == PAIR:
         return _pair_hash(UInt32(a & 0xFFFF_FFFF), UInt32(b & 0xFFFF_FFFF))
     else:
@@ -875,36 +898,47 @@ struct Tab1(Movable):
                 self.slots.unsafe_set(self.find(o.k), o)
 
 
-struct Ids(Movable):
-    """The records of one kind by their key, open addressing. A slot has the
-    32-bit hash of a key and above it the number of the record, or is 0 when
-    empty. The key is only in the record, so whoever looks a key up compares it
-    there: a lookup starts at slot(h) and goes on with after(i) until it finds
-    the record or an empty slot. Record 0 of every kind is a filler that has no
-    key, so what an empty slot leads to is never taken for a match."""
+struct Slots[TAG: Int](Movable):
+    """The words of a growing table with open addressing.
 
-    var slots: ZArr[UInt64]
+    The only checker of a process has its tables at fixed places: TAG is a bit
+    that all indices of a table have, so that its memory starts at 8 << TAG and
+    an access needs nothing but the index. As `mask` has the bit and a hash is
+    below 2^32, the instruction that turns a hash into an index sets it. With
+    TAG 0 the memory is anywhere."""
+
+    comptime BIT = 1 << Self.TAG if Self.TAG != 0 else 0
+    comptime MOST = 1 << 29
+    """How many words fit in a fixed place. The records of a session, whose ids
+    have 32 bits, need no more."""
+    var own: ZArr[UInt64]
     var mask: Int
-    var room: Int
-    """How many more records fit before the table grows."""
-    var eighths: Int
-    """How much of the table is used before it grows."""
 
-    def __init__(out self, log2: Int, eighths: Int = 4):
-        var n = 1 << log2
-        self.slots = ZArr[UInt64](n)
-        self.mask = n - 1
-        self.eighths = eighths
-        self.room = n // 8 * eighths
+    def __init__(out self, n: Int):
+        comptime assert Self.TAG == 0 or Self.TAG >= 32
+        Self._check(n)
+        self.own = ZArr[UInt64](n if Self.TAG == 0 else 1)
+        self.mask = (n - 1) | Self.BIT
 
-    def reset(mut self):
-        """Empty the table, keeping its capacity."""
-        if self.room < (self.mask + 1) // 8 * self.eighths:
-            self.slots.zero()
-            self.room = (self.mask + 1) // 8 * self.eighths
+    @staticmethod
+    def claim() raises:
+        """Reserves the fixed place."""
+        comptime if Self.TAG != 0:
+            reserve_at(8 << Self.TAG, 8 * Self.MOST)
+
+    @staticmethod
+    def _check(n: Int):
+        if Self.TAG != 0 and n > Self.MOST:
+            print("resource: a table of the checker is too large")
+            exit(3)
 
     @always_inline
-    def slot(self, h: UInt64) -> Int:
+    def size(self) -> Int:
+        return (self.mask ^ Self.BIT) + 1
+
+    @always_inline
+    def index(self, h: UInt64) -> Int:
+        """Where to look first for a hash below 2^32."""
         # with the complement, one instruction finds the slot and leaves h
         return ~Int(h) & self.mask
 
@@ -913,43 +947,115 @@ struct Ids(Movable):
         return (i + 1) & self.mask
 
     @always_inline
+    def at(self, i: Int) -> Pointer[UInt64, MutUntrackedOrigin]:
+        comptime if Self.TAG != 0:
+            return {unsafe_from_address = 8 * i}
+        else:
+            return self.own.p.unsafe_offset(i)
+
+    @always_inline
+    def low(self, i: Int) -> ref[MutUntrackedOrigin] UInt32:
+        return self.at(i).unsafe_bitcast[UInt32]()[]
+
+    @always_inline
+    def high(self, i: Int) -> ref[MutUntrackedOrigin] UInt32:
+        return self.at(i).unsafe_bitcast[UInt32]()[unsafe_offset=1]
+
+    @always_inline
+    def index_of(self, address: Int) -> Int:
+        """The index of the word at that address."""
+        comptime if Self.TAG != 0:
+            return address >> 3
+        else:
+            return (address - Int(self.own.p)) >> 3
+
+    def zero(mut self):
+        comptime if Self.TAG != 0:
+            release_pages(8 << Self.TAG, 8 * self.size())
+        else:
+            self.own.zero()
+
+    def keep_pages(mut self):
+        comptime if Self.TAG == 0:
+            self.own.keep_pages()
+
+    def grow(mut self) -> ZArr[UInt64]:
+        """Take twice as many words, all 0. Returns the words so far."""
+        var n = self.size()
+        var old = ZArr[UInt64](n if Self.TAG != 0 else 2 * n)
+        comptime if Self.TAG != 0:
+            Self._check(2 * n)
+            unsafe_memcpy(dest=old.p, src=self.at(Self.BIT), count=n)
+            self.zero()
+        else:
+            old.keep = self.own.keep
+            swap(old, self.own)
+        self.mask = (2 * n - 1) | Self.BIT
+        return old^
+
+
+struct Ids[TAG: Int = 0](Movable):
+    """The records of one kind by their key, open addressing. A slot has the
+    32-bit hash of a key and above it the number of the record, or is 0 when
+    empty. The key is only in the record, so whoever looks a key up compares it
+    there: a lookup starts at slot(h) and goes on with after(i) until it finds
+    the record or an empty slot. Record 0 of every kind is a filler that has no
+    key, so what an empty slot leads to is never taken for a match."""
+
+    var slots: Slots[Self.TAG]
+    var room: Int
+    """How many more records fit before the table grows."""
+    var eighths: Int
+    """How much of the table is used before it grows."""
+
+    def __init__(out self, log2: Int, eighths: Int = 4):
+        self.slots = Slots[Self.TAG](1 << log2)
+        self.eighths = eighths
+        self.room = (1 << log2) // 8 * eighths
+
+    def reset(mut self):
+        """Empty the table, keeping its capacity."""
+        if self.room < self.slots.size() // 8 * self.eighths:
+            self.slots.zero()
+            self.room = self.slots.size() // 8 * self.eighths
+
+    @always_inline
+    def slot(self, h: UInt64) -> Int:
+        return self.slots.index(h)
+
+    @always_inline
+    def after(self, i: Int) -> Int:
+        return self.slots.after(i)
+
+    @always_inline
     def hash(self, i: Int) -> UInt32:
-        return self.slots.p.unsafe_offset(i).unsafe_bitcast[UInt32]()[]
+        return self.slots.low(i)
 
     @always_inline
     def id(self, i: Int) -> UInt32:
-        return self.slots.p.unsafe_offset(i).unsafe_bitcast[UInt32]()[unsafe_offset=1]
-
-    @always_inline
-    def set(self, i: Int, h: UInt64, id: UInt32):
-        var p = self.slots.p.unsafe_offset(i).unsafe_bitcast[UInt32]()
-        p[unsafe_offset=0] = UInt32(h)
-        p[unsafe_offset=1] = id
+        return self.slots.high(i)
 
     @always_inline
     def fill(mut self, i: Int, h: UInt64, id: UInt32):
         """Store a new record in slot i, the empty one that its lookup ended
         at. No other record may have been stored since."""
-        self.set(i, h, id)
+        self.slots.low(i) = UInt32(h)
+        self.slots.high(i) = id
         self.room -= 1
         if self.room < 0:
             self._grow()
 
     @no_inline
     def _grow(mut self):
-        var n = (self.mask + 1) * 2
-        var old = self.slots^
-        self.slots = ZArr[UInt64](n)
-        self.slots.keep = old.keep
-        self.mask = n - 1
-        self.room += n // 16 * self.eighths
+        var old = self.slots.grow()
+        self.room += self.slots.size() // 16 * self.eighths
         for j in range(len(old)):
             var w = old.unsafe_get(j)
             if w != 0:
                 var i = self.slot(w & 0xFFFF_FFFF)
-                while self.slots.unsafe_get(i) != 0:
+                while self.slots.at(i)[] != 0:
                     i = self.after(i)
-                self.slots.unsafe_set(i, w)
+                self.slots.at(i)[] = w
 
 
 @fieldwise_init
@@ -1200,10 +1306,13 @@ struct VRec(TrivialRegisterPassable):
 
 @fieldwise_init
 struct SpRec(TrivialRegisterPassable):
-    """A spine: its items' offset and number, the high half of its hash, and
-    the first constant application made with it, or 0."""
+    """A spine: the number of its items, the high half of its hash, and the
+    first constant application made with it, or 0. The items follow, with zeros
+    up to a multiple of four."""
 
-    var off: UInt32
+    comptime WORDS = 3
+    comptime LEAST = Self.WORDS + 4
+    """The words of the smallest spine with an item."""
     var n: UInt32
     var hash: UInt32
     var first: UInt32
@@ -1354,20 +1463,25 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     comptime BELOW = (Self.LOW + (1 << 21) - 1) & ~((1 << 21) - 1)
     comptime AT = Self.BELOW + (1 << 21)
     """Where the only checker of a process is."""
+    comptime TAG = 33 if Self.ONE and CompilationTarget._has_feature["sse4.2"]() else 0
+    """The first of the Slots.TAGs of its growing tables. Only crc32 gives
+    hashes of 32 bits. The tables lie above all nodes; 34 would be the place of
+    the input file (io.MappedFile)."""
+    comptime TAG1 = 35 if Self.TAG != 0 else 0
+    comptime TAG2 = 36 if Self.TAG != 0 else 0
+    comptime TAG3 = 37 if Self.TAG != 0 else 0
 
     var tc: TPtr
     var s: SPtr
 
     # values
     var vals: IdRecsBeside[VRec, Self.O_VALS, FIRST_VALUE]
-    var vtab: Ids
+    var vtab: Ids[Self.TAG]
 
     # spines: id 0 is empty
     var sps: IdRecsBeside[SpRec, Self.O_SPS, FIRST_SPINE]
-    var sp_items: Recs[UInt32]
-    var sp_slots: ZArr[UInt64]
+    var sp_slots: Slots[Self.TAG3]
     """hash >> 32 << 32 | id, or 0 when empty."""
-    var sp_mask: Int
     var sp_full: Int
     """The last spine for which sp_slots has room."""
     var sp_tail: Beside[SIMD[DType.uint32, 4], Self.O_TAILS]
@@ -1375,13 +1489,13 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     # closures and lazies
     var clos: IdRecsBeside[CRec, Self.O_CLOS, FIRST_CLO]
-    var ctab: Ids
+    var ctab: Ids[Self.TAG1]
     var lzs: IdRecs[ZRec]
-    var ztab: Ids
+    var ztab: Ids[]
 
     # environments: id 0 is empty
     var envs: IdRecsBeside[ERec, Self.O_ENVS, FIRST_ENV]
-    var etab: Ids
+    var etab: Ids[Self.TAG2]
 
     # level substitutions: id 0 is the identity
     var u_poff: List[UInt32]
@@ -1567,7 +1681,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var dunf2: Dict[UInt32, Int]
     var st: List[Int]
     var fallbacks: Int
-    var item_cap: Int
+    var word_cap: Int
     """How many spine items end a session."""
     var val_cap: Int
     var why: String
@@ -1588,6 +1702,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         be there already (see io.restart), so main does this first."""
         comptime assert Self.ONE
         reserve_at(Self.AT - Self.BELOW, Self.BELOW + Self.HIGH)
+        comptime if Self.TAG != 0:
+            Slots[Self.TAG].claim()
+            Slots[Self.TAG1].claim()
+            Slots[Self.TAG2].claim()
+            Slots[Self.TAG3].claim()
 
     @staticmethod
     def place(tc: TPtr, workers: Int = 1) -> Pointer[Self, MutUntrackedOrigin]:
@@ -1602,7 +1721,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         comptime assert FIRST_ARG + MAX_STACK + ENDS <= FIRST_VALUE
         comptime assert FIRST_VALUE + MAX_VALUES * (size_of[VRec]() // 4) + ENDS <= FIRST_CLO
         comptime assert FIRST_CLO + MAX_RECS * (size_of[CRec]() // 4) + ENDS <= FIRST_SPINE
-        comptime assert FIRST_SPINE + MAX_SPINES * (size_of[SpRec]() // 4) + ENDS <= FIRST_ENV
+        comptime assert size_of[SpRec]() == 4 * SpRec.WORDS
+        comptime assert FIRST_SPINE + MAX_SPINE_WORDS + SpRec.LEAST + ENDS <= FIRST_ENV
         # no id looks like a register in the code of a rule
         comptime assert FIRST_ENV + MAX_ENVS * (size_of[ERec]() // 4) <= Int(P_REG)
         # _remap, _trim_wide and _trim_block make keys of ids that are not used
@@ -1699,20 +1819,18 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.n_rule_checks = 0
         self.s = tc[].s
         self.vals = {}
-        self.vtab = Ids(tl - 3 - less)
+        self.vtab = Ids[Self.TAG](tl - 3 - less)
         self.sps = {}
-        self.sp_items = Recs[UInt32](MAX_ITEMS)
         var sl = tl - 1 - less
-        self.sp_slots = ZArr[UInt64](1 << sl)
-        self.sp_mask = (1 << sl) - 1
-        self.sp_full = FIRST_SPINE + self.sp_mask * 5 // 8 * (size_of[SpRec]() // 4)
+        self.sp_slots = Slots[Self.TAG3](1 << sl)
+        self.sp_full = 0
         self.sp_tail = {}
         self.clos = {}
-        self.ctab = Ids(tl - 2 - less)
+        self.ctab = Ids[Self.TAG1](tl - 2 - less)
         self.lzs = IdRecs[ZRec](MAX_RECS)
-        self.ztab = Ids(tl - 6)
+        self.ztab = Ids[](tl - 6)
         self.envs = {}
-        self.etab = Ids(tl, eighths=6)
+        self.etab = Ids[Self.TAG2](tl, eighths=6)
         self.u_poff = List[UInt32]()
         self.u_n = List[UInt32]()
         self.u_ll = List[UInt32]()
@@ -1824,11 +1942,14 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.sorts = List[UInt32](capacity=16)
         self.landings = List[Int](length=LANDING * (MAX_LANDINGS + 1), fill=0)
         self.landing = Int(self.landings.unsafe_ptr())
-        self.item_cap = env_int("LOJOK_X_ITEMS", 5 if Self.ONE else 2) << (self.x_session - 1)
+        var item_cap = env_int("LOJOK_X_ITEMS", 5 if Self.ONE else 2) << (self.x_session - 1)
         self.val_cap = (1 << self.x_session) - (1 << self.x_session) // env_int("LOJOK_X_VSLACK", 32)
         # sessions of more items than usual need more of the others too
-        self.val_cap = max(self.val_cap, self.item_cap // 3)
-        self.env_cap = max(SESSION_ENVS, self.item_cap // 10 * (3 if HAS512 else 4))
+        self.val_cap = max(self.val_cap, item_cap // 3)
+        self.env_cap = max(SESSION_ENVS, item_cap // 10 * (3 if HAS512 else 4))
+        # nearly all spines are of the smallest size
+        self.word_cap = min(item_cap // 4 * SpRec.LEAST, MAX_SPINE_WORDS // 2)
+        self._set_sp_full()
 
     # ------------------------------------------------------------------
     # per-declaration state
@@ -1841,9 +1962,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.vals.unsafe_get(0) = VRec(NONE, NONE, NONE, NONE, 0xFF, 0, 0, NONE, NONE, NONE, NONE, 0)
         self.vtab.reset()
         self.sps.clear()
-        self.sp_items.clear()
         self.sp_slots.zero()
-        self.sps.unsafe_get(0) = SpRec(0, 0, 0, 0)
+        self.sps.unsafe_get(0) = SpRec(0, 0, 0)
         self.clos.clear()
         self.clos.unsafe_get(0) = CRec(NONE, NONE, NONE, NONE)
         self.ctab.reset()
@@ -1920,8 +2040,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         """Start a declaration. Values and caches persist across the
         declarations of a session (see docs/m7-instructions.md); the session
         starts again once it holds about 2^x_session values (LOJOK_X_SESSION)
-        or item_cap spine items (LOJOK_X_ITEMS), or env_cap environments."""
-        if not self.vals.longer(0) or self.vals.longer(self.val_cap) or len(self.u_poff) > Int(MAX_SUBS) // 2 or len(self.sp_items) > self.item_cap or self.envs.longer(self.env_cap):
+        or word_cap words of spines (LOJOK_X_ITEMS), or env_cap environments."""
+        if not self.vals.longer(0) or self.vals.longer(self.val_cap) or len(self.u_poff) > Int(MAX_SUBS) // 2 or self.sps.end - FIRST_SPINE > self.word_cap or self.envs.longer(self.env_cap):
             if self.prof_fd >= 0:
                 var i0 = self._instr()
                 self.begin_session()
@@ -1981,7 +2101,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         print("fast eval hits closed/open", self.st[0], self.st[1], "misses", self.st[2], self.st[3])
         print("fast infer hits closed/open", self.st[4], self.st[5], "misses", self.st[6], self.st[7])
         print("fast values", len(self.vals), "sessions", self.n_session_resets, "probes out", self.n_probe_out)
-        print("fast tables vtab", self.vtab.mask + 1, "ctab", self.ctab.mask + 1, "ztab", self.ztab.mask + 1, "etab", self.etab.mask + 1, "utab", self.utab.mask + 1, "sp_slots", len(self.sp_slots), "hot", self.hot.mask + 1, "sup_s", self.sup_s.mask + 1)
+        print("fast tables vtab", self.vtab.slots.size(), "ctab", self.ctab.slots.size(), "ztab", self.ztab.slots.size(), "etab", self.etab.slots.size(), "utab", self.utab.mask + 1, "sp_slots", self.sp_slots.size(), "hot", self.hot.mask + 1, "sup_s", self.sup_s.mask + 1)
         print("fast rules derived", self.n_derives, "failed", self.n_derive_fails, "fires", self.n_fires, "misses", self.n_fire_misses, "checked", self.n_rule_checks)
 
     def take(mut self) -> List[UInt32]:
@@ -2265,9 +2385,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 return v
         var r: UInt32
         comptime if HOT:
-            r = self._mk_first(k, ab, cd, Int(self.vtab.slots.p.unsafe_offset(i)), h)
+            r = self._mk_first(k, ab, cd, Int(self.vtab.slots.at(i)), h)
         else:
-            r = self._mk_on(k, ab, cd, Int(self.vtab.slots.p.unsafe_offset(i)), h)
+            r = self._mk_on(k, ab, cd, Int(self.vtab.slots.at(i)), h)
         comptime if not Self.LEAPS:
             if r == 0:
                 raise self._faulted()
@@ -2307,7 +2427,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         where it hits."""
         var slot = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=at)
         if slot[unsafe_offset=1] != 0:
-            var i = (at - Int(self.vtab.slots.p)) >> 3
+            var i = self.vtab.slots.index_of(at)
             while True:
                 i = self.vtab.after(i)
                 var v = self.vtab.id(i)
@@ -2318,7 +2438,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                         return v
                 if v == 0:
                     break
-            slot = self.vtab.slots.p.unsafe_offset(i).unsafe_bitcast[UInt32]()
+            slot = self.vtab.slots.at(i).unsafe_bitcast[UInt32]()
         if self.vals.end >= self.vlimit:
             return self._no_value()
         var v: UInt32
@@ -2403,10 +2523,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         elif k == V_CONST or k == V_PROJ:
             var sp = self.sps.unsafe_get(Int(self.spine(v)))
             # locals are mostly in the last arguments, after types and instances
-            var j = Int(sp.off) + Int(sp.n)
-            while not open and j > Int(sp.off):
+            var j = Int(sp.n)
+            while not open and j > 0:
                 j -= 1
-                open = self._vopen_slow(self.sp_items.unsafe_get(j), depth + 1)
+                open = self._vopen_slow(self.arg(v, j), depth + 1)
         self.vals.unsafe_get(Int(v)).open = 2 if open else 1
         return open
 
@@ -2496,14 +2616,15 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     @always_inline
     def arg(self, v: UInt32, i: Int) -> UInt32:
-        var sp = Int(self.spine(v))
-        return self.sp_items.unsafe_get(Int(self.sps.unsafe_get(sp).off) + i)
+        return self._sp_items(self.spine(v))[unsafe_offset=i]
+
+    @always_inline
+    def _sp_items(self, sp: UInt32) -> Pointer[UInt32, MutUntrackedOrigin]:
+        return self.sps.ptr().unsafe_offset(Int(sp) + SpRec.WORDS)
 
     def args_into(self, v: UInt32, mut out: List[UInt32]):
-        var sp = Int(self.spine(v))
-        var o = Int(self.sps.unsafe_get(sp).off)
-        for i in range(Int(self.sps.unsafe_get(sp).n)):
-            out.append(self.sp_items.unsafe_get(o + i))
+        for i in range(self.nargs(v)):
+            out.append(self.arg(v, i))
 
     def intern_spine(mut self, items: List[UInt32], start: Int, n: Int) raises Self.F -> UInt32:
         var base = self._reserve(n)
@@ -2555,68 +2676,64 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             h = _crc(_crc(h, w2[0]), w2[1])
         comptime if Self.V:
             h &= self.x_hash
-        var slot = ~Int(h) & self.sp_mask
+        var slot = self.sp_slots.index(h)
         while True:
             if self._sp_hash(slot) == UInt32(h):
                 # spine 0 has no items
                 var id = Int(self._sp_id(slot))
                 ref rec = self.sps.unsafe_get(id)
                 if Int(rec.n) == n:
-                    var old = self.sp_items.p.unsafe_offset(Int(rec.off))
+                    var old = self._sp_items(UInt32(id))
                     comptime if LONG:
                         i = 0
                         while i < full and all(old.unsafe_offset(i).unsafe_load[width=4]().eq(args.unsafe_offset(i).unsafe_load[width=4]())):
                             i += 4
                     if i == full and all(old.unsafe_offset(i).unsafe_load[width=4]().eq(last)):
                         comptime if Self.V:
-                            self._fv_args(rec, args, n)
+                            self._fv_args(UInt32(id), args, n)
                         return UInt32(id)
             if self._sp_id(slot) == 0:
                 break
-            slot = (slot + 1) & self.sp_mask
+            slot = self.sp_slots.after(slot)
         var id = self.sps.end
         if id > self.sp_full:
             return self._intern_more(args, n)
-        var o = len(self.sp_items)
         comptime if LONG:
-            # with room for one group in each spine that may still come
-            if o + full + 4 >= MAX_ITEMS - 4 * MAX_SPINES:
+            if id + full >= FIRST_SPINE + MAX_SPINE_WORDS:
                 raise self.fault("spine item limit")
         ref sp = self.sps.unsafe_get(id)
-        sp.off = UInt32(o)
         sp.n = UInt32(n)
         # with the hash, no value in first
         Pointer(to=sp.hash).unsafe_bitcast[UInt64]()[] = h
-        self.sps.end += self.sps.WORDS
-        var to = self.sp_items.p.unsafe_offset(o)
+        self.sps.end = id + full + SpRec.LEAST
+        var to = self._sp_items(UInt32(id))
         comptime if LONG:
             i = 0
             while i < full:
                 to.unsafe_offset(i).unsafe_store(args.unsafe_offset(i).unsafe_load[width=4]())
                 i += 4
         to.unsafe_offset(full).unsafe_store(last)
-        self.sp_items.n = o + full + 4
-        self.sp_slots.unsafe_set(slot, (h << 32) | UInt64(id))
+        self.sp_slots.at(slot)[] = (h << 32) | UInt64(id)
         return UInt32(id)
 
     @no_inline
-    def _fv_args(mut self, rec: SpRec, args: Pointer[UInt32, MutUntrackedOrigin], n: Int):
+    def _fv_args(mut self, id: UInt32, args: Pointer[UInt32, MutUntrackedOrigin], n: Int):
         """Compare a known argument list with the one it is to stand for, item
         by item. With LOJOK_X_HASH many different ones meet."""
-        var same = Int(rec.n) == n
+        var same = Int(self.sps.unsafe_get(Int(id)).n) == n
         for i in range(n):
-            if same and self.sp_items.unsafe_get(Int(rec.off) + i) != args[unsafe_offset=i]:
+            if same and self._sp_items(id)[unsafe_offset=i] != args[unsafe_offset=i]:
                 same = False
         if not same:
             self._fv_mismatch("argument list", 0, 0)
 
     @always_inline
     def _sp_id(self, slot: Int) -> ref[MutUntrackedOrigin] UInt32:
-        return self.sp_slots.p.unsafe_offset(slot).unsafe_bitcast[UInt32]()[]
+        return self.sp_slots.low(slot)
 
     @always_inline
     def _sp_hash(self, slot: Int) -> ref[MutUntrackedOrigin] UInt32:
-        return self.sp_slots.p.unsafe_offset(slot).unsafe_bitcast[UInt32]()[unsafe_offset=1]
+        return self.sp_slots.high(slot)
 
     @no_inline
     def _intern_more(mut self, args: Pointer[UInt32, MutUntrackedOrigin], n: Int) raises Self.F -> UInt32:
@@ -2625,21 +2742,24 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return self._intern_args(args, n)
 
     def _set_sp_full(mut self):
-        self.sp_full = FIRST_SPINE + min(self.sp_mask * 5 // 8, MAX_SPINES - 1) * (size_of[SpRec]() // 4)
+        """Set the last id that a new spine can have: 5/8 of the slots are full
+        by then at most, and the words of a small one fit."""
+        self.sp_full = FIRST_SPINE + min((self.sp_slots.size() - 1) * 5 // 8 * SpRec.LEAST, MAX_SPINE_WORDS)
 
     def _grow_spines(mut self) raises Self.F:
-        if len(self.sps) >= MAX_SPINES:
+        if self.sps.end > FIRST_SPINE + MAX_SPINE_WORDS:
             raise self.fault("spine limit")
-        var n = (self.sp_mask + 1) * 2
-        self.sp_slots = ZArr[UInt64](n)
-        self.sp_mask = n - 1
+        _ = self.sp_slots.grow()
         self._set_sp_full()
-        for id in range(FIRST_SPINE, self.sps.end, self.sps.WORDS):
-            var h = UInt64(self.sps.unsafe_get(id).hash)
-            var slot = ~Int(h) & self.sp_mask
-            while self.sp_slots.unsafe_get(slot) != 0:
-                slot = (slot + 1) & self.sp_mask
-            self.sp_slots.unsafe_set(slot, (h << 32) | UInt64(id))
+        var id = FIRST_SPINE
+        while id < self.sps.end:
+            ref sp = self.sps.unsafe_get(id)
+            var h = UInt64(sp.hash)
+            var slot = self.sp_slots.index(h)
+            while self.sp_slots.at(slot)[] != 0:
+                slot = self.sp_slots.after(slot)
+            self.sp_slots.at(slot)[] = (h << 32) | UInt64(id)
+            id += ((Int(sp.n) - 1) & ~3) + SpRec.LEAST
 
     def with_spine(mut self, v: UInt32, sp: UInt32) raises Self.F -> UInt32:
         """The neutral v with its spine replaced by sp."""
@@ -2668,6 +2788,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         """Room for n more words on the stack; the caller sets sp back."""
         var base = self.sp
         self.sp = base + 4 * n
+        comptime END = Self.O_STACK + 4 * (FIRST_ARG + MAX_STACK)
+        # below 2^31, so that an instruction can hold it
+        comptime assert Self.V or Self.AT + END < 1 << 31
         if self.sp > Int(self.stack.ptr()) + 4 * (FIRST_ARG + MAX_STACK):
             raise self.fault("argument stack limit")
         return _at_address(base)
@@ -2676,11 +2799,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if n == 0:
             return v
         var sp = Int(self.spine(v))
-        var o = Int(self.sps.unsafe_get(sp).off)
         var m = Int(self.sps.unsafe_get(sp).n)
         var base = self._reserve(m + n)
         if m > 0:
-            self._copy(base, self.sp_items.p.unsafe_offset(o), m)
+            self._copy(base, self._sp_items(UInt32(sp)), m)
         self._copy(base.unsafe_offset(m), args, n)
         if m + n == 2 and self.kind(v) == V_CONST and self._vb(v) == 0:
             var r = self._nat_call(self._va(v), base, 2)
@@ -2956,7 +3078,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             ref rec = self.envs.unsafe_get(Int(x))
             if rec.head() == v and self._sure(rec.tail() == env):
                 return x
-        var r = self._push_on(Int(env), v, Int(self.etab.slots.p.unsafe_offset(i)), h)
+        var r = self._push_on(Int(env), v, Int(self.etab.slots.at(i)), h)
         comptime if not Self.LEAPS:
             if r == 0:
                 raise self._faulted()
@@ -2975,7 +3097,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     @no_inline
     def _push_after(mut self, env: Int, v: UInt32, at: Int, h: UInt64) -> UInt32:
         """_push_on when the first slot has another environment."""
-        var i = (at - Int(self.etab.slots.p)) >> 3
+        var i = self.etab.slots.index_of(at)
         while True:
             i = self.etab.after(i)
             var x = self.etab.id(i)
@@ -2985,7 +3107,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                     return x
             if x == 0:
                 break
-        return self._push_new(env, v, self.etab.slots.p.unsafe_offset(i).unsafe_bitcast[UInt32](), h)
+        return self._push_new(env, v, self.etab.slots.at(i).unsafe_bitcast[UInt32](), h)
 
     @always_inline
     def _env_place(self, env: UInt32) -> Int:
@@ -3053,8 +3175,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def _reads0(mut self, b: UInt32) raises Self.F -> Bool:
         """Whether the binder body b, a loaded node, reads its own
         variable."""
-        # the first test alone finds nearly all that do
-        return self._low_mask(b) & 1 != 0 or (self.masks[unsafe_offset=Int(b)] >> 63) != 0
+        # a variable from 63 up sets bit 63, which stays set in the masks of the
+        # terms around it and moves down one bit for each binder, so bit 0 is
+        # there once it is variable 0
+        return self._low_mask(b) & 1 != 0
 
     def _has_bvar0(mut self, b: UInt32) raises Self.F -> Bool:
         """_reads0, but exact for bodies with wide masks too."""
@@ -3079,8 +3203,17 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return self._env_at(env, i)
 
     @always_inline
+    def _env_near(mut self, env: UInt32, i: UInt32) raises Self.F -> UInt32:
+        """env_get for a variable that _is_near finds."""
+        comptime if Self.V or not HAS512:
+            if HAS512 and Int(i) >= NEAR:
+                raise self.fault("far variable")
+            return self.env_get(env, i)
+        return self._near(env, UInt64(i))
+
+    @always_inline
     def _near(self, env: UInt32, i: UInt64) -> UInt32:
-        """Slot i of env, below 4."""
+        """Slot i of env, below NEAR."""
         return self._env_word(Int(env) + Int(i))
 
     @always_inline
@@ -3308,7 +3441,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return self.sup_lo_s.unsafe_get(Int(hit))
         var k = self.ek(e)
         var m: UInt64 = 0
-        if k == E_BVAR:
+        if _is_bvar(k):
             var i = self.ea(e)
             m = (UInt64(1) << UInt64(i)) if i < 63 else (UInt64(1) << 63)
         elif k == E_APP:
@@ -3457,7 +3590,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var words = (Int(self.elbr(e)) + 63) // 64
         var l = List[UInt64](length=words, fill=0)
         var k = self.ek(e)
-        if k == E_BVAR:
+        if _is_bvar(k):
             var v = Int(self.ea(e))
             l[v // 64] = UInt64(1) << UInt64(v % 64)
         elif k == E_APP:
@@ -3791,19 +3924,19 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     @always_inline
     def ev(mut self, env: UInt32, sub: UInt32, e: UInt32) raises Self.F -> UInt32:
-        """eval, with bound variables looked up without a call."""
-        if self.ek(e) == E_BVAR:
-            return self.env_get(env, self.ea(e))
+        """eval, with near variables looked up without a call."""
+        if _is_near(e):
+            return self._env_near(env, self.ea(e))
         return self._eval_node(env, sub, e)
 
     def eval(mut self, env: UInt32, sub0: UInt32, e: UInt32) raises Self.F -> UInt32:
-        if self.ek(e) == E_BVAR:
-            return self.env_get(env, self.ea(e))
+        if _is_near(e):
+            return self._env_near(env, self.ea(e))
         return self._eval_node(env, sub0, e)
 
     @always_inline
     def _eval_node(mut self, env: UInt32, sub0: UInt32, e: UInt32) raises Self.F -> UInt32:
-        """eval for anything but a variable."""
+        """eval for anything but a near variable."""
         return self._eval_in(self._ctx(env, sub0), e)
 
     @always_inline
@@ -3831,12 +3964,16 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             return self._eval_app(e, ctx, at)
         if is_binder(k):
             return self._eval_binder(e, ctx, at)
+        if _is_bvar(k):
+            return self.env_get(UInt32(ctx >> 32), self.ea(e))
         return self._eval_miss(e, k, ctx, at)
 
     @no_inline
     def _eval_miss(mut self, e: UInt32, k: UInt8, ctx: UInt64, at: Int) raises Self.F -> UInt32:
         """The value of node e in ctx, for slot at of evtab."""
         var en = UInt32(ctx >> 32)
+        if _is_bvar(k):
+            return self.env_get(en, self.ea(e))
         var sub = UInt32(ctx & 0xFFFF_FFFF)
         comptime if Self.V:
             self._fv_scope(en, e)
@@ -3953,9 +4090,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             ref nd = node_ptr()[unsafe_offset=head]
             var b = nd.b
             head = Int(nd.a)
-            if _is_kind(b, E_BVAR):
+            if _is_near(b):
                 var j = self.ea(b)
-                if j < UInt32(NEAR):
+                if HAS512 or j < UInt32(NEAR):
                     lo[unsafe_offset=i] = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=place + (Int(j) << 2))[]
                 else:
                     lo[unsafe_offset=i] = self._env_at(UInt32(ctx >> 32), j)
@@ -4014,8 +4151,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     @always_inline
     def apply_args(mut self, f: UInt32, v: UInt32, k: Int) raises Self.F -> UInt32:
         """f applied to v's arguments from the k-th on."""
-        var sp = self.sps.unsafe_get(Int(self.spine(v)))
-        return self.apply_at(f, self.sp_items.p.unsafe_offset(Int(sp.off) + k), Int(sp.n) - k)
+        return self.apply_at(f, self._sp_items(self.spine(v)).unsafe_offset(k), self.nargs(v) - k)
 
     def apply_at(mut self, f0: UInt32, args: Pointer[UInt32, MutUntrackedOrigin], n: Int) raises Self.F -> UInt32:
         """apply to the n arguments at args, on the stack or in a spine:
@@ -4152,7 +4288,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     @always_inline
     def _items(self, v: UInt32) -> Pointer[UInt32, MutUntrackedOrigin]:
         """The arguments of v, a constant applied to some."""
-        return self.sp_items.p.unsafe_offset(Int(self.sps.unsafe_get(Int(self._vc(v))).off))
+        return self._sp_items(self._vc(v))
 
     @always_inline
     def _n_items(self, v: UInt32) -> Int:
@@ -4322,7 +4458,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var r: UInt32 = 0
         if self.ek(x) == E_PROJ:
             var y = self.ea(x)
-            if self.ek(y) == E_BVAR and self.ea(y) < k:
+            if _is_bvar(self.ek(y)) and self.ea(y) < k:
                 self.pjs.append(ProjFn(k, k - 1 - self.ea(y), self.eb(x), self.ec(x)))
                 r = UInt32(len(self.pjs))
         self.pjtab.put(UInt64(i), r)
@@ -4407,7 +4543,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 if (self.clos.unsafe_get(c).st & 1) != 0 or m > n or m > 32:
                     break
                 var j = 0
-                while j < m and self.ek(x) == E_APP and self.ek(self.eb(x)) == E_BVAR and Int(self.ea(self.eb(x))) == j:
+                while j < m and self.ek(x) == E_APP and _is_bvar(self.ek(self.eb(x))) and Int(self.ea(self.eb(x))) == j:
                     x = self.ea(x)
                     j += 1
                 if j < m or (self.sup(x) & ((UInt64(1) << UInt64(m)) - 1)) != 0:
@@ -5254,7 +5390,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def infer(mut self, env: UInt32, var sub: UInt32, e0: UInt32, mode: UInt64) raises Self.F -> UInt32:
         var e = e0
         var k = self.ek(e)
-        if k == E_BVAR:
+        if _is_bvar(k):
             var v = self.env_get(env, self.ea(e))
             if self.kind(v) == V_LOCAL and self._vb(v) == 0:
                 return self._l_type(self._va(v))
@@ -5617,7 +5753,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         else:
             ft = self._head_type[M](en, sub, kc, e, info)
         while more:
-            i = i.unsafe_offset(-1)
+            i = _at_address(_unknown(Int(i) - 4))
             var p = self.ensure_pi(ft)
             var c = self._vb(p)
             var cr = self.clos.unsafe_get(Int(c))
@@ -5635,7 +5771,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 var tn = node_ptr()[unsafe_offset=Int(tb)]
                 if _kind(tn.info) != E_PI:
                     break
-                i = i.unsafe_offset(-1)
+                i = _at_address(_unknown(Int(i) - 4))
                 tb = tn.b
                 var dom = self.ev(tenv, tsub, tn.a) if M == CHECK else UInt32(0)
                 tenv = self.push[True](tenv, self._arg[M](en, sub, kc, i[], dom, tb))
@@ -5648,12 +5784,12 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     @always_inline
     def _head_type[M: UInt64](mut self, env: UInt32, sub: UInt32, kc0: UInt64, f: UInt32, info: UInt32) raises Self.F -> UInt32:
-        """infer, with variables, constants and applications looked up without
+        """infer, with near variables, constants and applications looked up without
         a call."""
         var k = _kind(info)
         if M != CHECK or not is_head(k):
-            if k == E_BVAR:
-                var v = self.env_get(env, self.ea(f))
+            if _info_near(info):
+                var v = self._env_near(env, self.ea(f))
                 if self.kind(v) == V_LOCAL and self._vb(v) == 0:
                     return self._l_type(self._va(v))
                 return self.type_of(v)
@@ -5711,8 +5847,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         does not use it. In Check mode a must have type dom."""
         var info = node_ptr()[unsafe_offset=Int(a)].info
         var k = _kind(info)
-        if k == E_BVAR:
-            var v = self.env_get(env, self.ea(a))
+        if _info_near(info):
+            var v = self._env_near(env, self.ea(a))
             if M == CHECK:
                 var at = self._l_type(self._va(v)) if self.kind(v) == V_LOCAL and self._vb(v) == 0 else self.type_of(v)
                 if at != dom:
@@ -5765,7 +5901,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     @no_inline
     def _arg_other(mut self, env: UInt32, sub: UInt32, a: UInt32, dom: UInt32, body: UInt32) raises Self.F -> UInt32:
-        """_arg in Check mode for anything but a variable, a constant or an
+        """_arg in Check mode for anything but a near variable, a constant or an
         application."""
         if self.ek(a) == E_LAM and self.kind(dom) == V_PI:
             self.check_lam(env, sub, a, dom)
@@ -6201,7 +6337,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             n += 1
         if self.ek(ty) == E_CONST and (self.ea(ty) == self.tc[].n_nat or self.ea(ty) == self.tc[].n_bool):
             return 0
-        if self.ek(ty) == E_BVAR and self.ea(ty) < n:
+        if _is_bvar(self.ek(ty)) and self.ea(ty) < n:
             return n - self.ea(ty)
         return NONE
 
@@ -6395,8 +6531,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if name != NONE:
             # items past 63 always matter
             m = self._mask(name, n) | (UInt64(1) << 63)
-        var x = self.sp_items.p.unsafe_offset(Int(a.off))
-        var y = self.sp_items.p.unsafe_offset(Int(b.off))
+        var x = self._sp_items(st)
+        var y = self._sp_items(ss)
         # four at a time: past the last item both spines have zeros
         var left = Int32(n)
         while True:
@@ -6542,7 +6678,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             j = self.find(self.ea(h))
             if j != NONE:
                 ty = self.tc[].decl(j).type
-        elif hk == E_BVAR:
+        elif _is_bvar(hk):
             var idx = Int(self.ea(h))
             var nl = len(loc)
             if idx < nl:
@@ -7459,7 +7595,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             if UInt64(self.elbr(x)) <= under:
                 continue
             var k = self.ek(x)
-            if k == E_BVAR:
+            if _is_bvar(k):
                 var v = Int(UInt64(self.ea(x)) - under)
                 l[v // 64] |= UInt64(1) << UInt64(v % 64)
                 continue

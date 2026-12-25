@@ -9,12 +9,16 @@ by such tables; only the idea is from there."""
 
 from std.bit import count_trailing_zeros, pop_count
 from std.memory import bitcast, pack_bits
-from std.sys import llvm_intrinsic
+from std.sys import CompilationTarget, llvm_intrinsic
 
 from lojok.copies import ranks
 from lojok.store import FIRST_NODE
 
 comptime Bytes32 = SIMD[DType.uint8, 32]
+
+
+comptime HAS512 = CompilationTarget.has_avx512f() and CompilationTarget._has_feature["avx512vl"]() and CompilationTarget._has_feature["avx512vbmi"]()
+"""Whether the reader uses AVX-512."""
 
 
 struct Layout(Copyable, TrivialRegisterPassable):
@@ -245,6 +249,21 @@ struct Head(TrivialRegisterPassable):
         return self.at.unsafe_offset(64).unsafe_bitcast[Int]()[]
 
 
+def app_pick(halves: Bytes32) -> Bytes32:
+    """From the shuffles within each half of an app line's bytes, one that
+    takes 16 bytes from all of them, for the first line of two. The second half
+    has the same for the other line, whose bytes count from 32. Places without
+    a digit get byte 0, which is a quote."""
+    var r = Bytes32(0)
+    for i in range(16):
+        if halves[i] < 16:
+            r[i] = halves[i]
+        elif halves[16 + i] < 16:
+            r[i] = halves[16 + i] + 16
+        r[16 + i] = r[i] + 32
+    return r
+
+
 def line_tables(id_len: Int) -> List[Bytes32]:
     """The tables for lines whose own ids have id_len digits. Only those for 9
     accept a number of 9 digits, as others are read without its first (see
@@ -266,6 +285,8 @@ def line_tables(id_len: Int) -> List[Bytes32]:
             # both numbers come out in the first half, wherever they are here
             l.add = max(l.add, l.add.rotate_left[4]())
             l.tail = 29 + n + m
+            comptime if HAS512:
+                l.pick = app_pick(l.pick)
             Apps.put(t, l, 15 + n + m)
     for n in range(2, longest + 1):
         for m in range(1, 8):

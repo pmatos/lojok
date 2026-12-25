@@ -214,6 +214,65 @@ all fixtures: a universe parameter that the declaration lacks, inside a `max`,
 unfolded first. `undeclared_*` and `unfolded_argument*` in `tests/keys` catch
 them.
 
+### Addresses that need no load on 2026-12-25
+
+After the joined version, by DynamoRIO with retrained profiles, the slices in
+the order of names:
+
+| File | before | with AVX-512 | | before | for x86-64-v3 | |
+|---|---:|---:|---:|---:|---:|---:|
+| Mathlib | 55.21 G | 53.98 G | −2.2% | 61.29 G | 60.33 G | −1.6% |
+| p100k, its first 100,000 declarations | 5.890 G | 5.746 G | −2.5% | 6.488 G | 6.362 G | −1.9% |
+| m2, a slice of mathlib | 2.718 G | 2.656 G | −2.3% | 3.016 G | 2.958 G | −1.9% |
+
+Peak memory on mathlib stays at 11.1 GB. The savings below are those on m2
+with AVX-512.
+
+- **The growing tables of the only checker lie at fixed places** (`Slots`):
+  the tables that find values, closures, environments and spines. All indices
+  of such a table have one more bit, which the mask puts there, so its memory
+  starts at 8 << that bit. A lookup needs neither a load nor an instruction for
+  the address. This needs hashes below 2^32, which crc32 gives. Growing copies
+  the table out, gives its pages back and fills it again in place. (−0.5%)
+- **The items of a spine follow its record** (`SpRec`), instead of lying in an
+  array of their own. So nothing loads where they start, and one end moves
+  instead of two. The ids of spines are no longer a multiple of anything, and
+  the limits of a session count words, not items: there is room for 2^29.
+  (−0.45%)
+- **A mark for variables below 16** (`NEAR_INFO`), in a free bit of the kind's
+  byte. One test finds a variable whose value is one load away, where the kind
+  and the index were tested before. All others take the way of the other terms.
+  Without AVX-512 only four values are that near, and the mark lost 1.8%, so
+  that build keeps the two tests. A kind read as a byte has the mark too:
+  compare it with `_is_bvar`. (−0.25%)
+- **The body of a binder reads its variable if bit 0 of its mask is set.** Bit
+  63, which stands for all variables from 63 up, stays set and moves down one
+  bit for each binder, so no second test is needed for it.
+- **The end of the argument stack fits an instruction**, with 61 << 20 words
+  instead of 64 << 20.
+- **`LOW1` and `LOW2` keep the low half of the key in the crc**: crc32 ignores
+  the high half of its start, so nothing has to clear it. (−0.3%)
+- The reader makes an application's record in six instructions; see
+  `docs/m1-loader.md`. (−1.2%)
+- The names in `scripts/call_conventions.py` were chosen again, for AVX-512.
+  (−0.2%)
+
+Not worth it: the table of constants' names at a fixed place, whose address
+needs 64 bits, so that an instruction takes the place of the load; the mark for
+near variables in the flags, which left 19 bits for the greatest variable,
+where Lean takes 20.
+
+14 mistakes were planted in the new code. The tests catch 8, with or without
+the verify modes. The others can't change a verdict: tables that grow wrongly
+only lose entries, an application whose arguments are counted wrongly is
+evaluated one argument at a time, and an application that seems closed because
+the top bit of its count of loose variables got lost is still refused, when the
+type of the variable itself is asked for.
+
+DynamoRIO itself breaks about one run in 20 on a busy machine, with a fault or
+an endless loop in the allocator's thread caches (`TcmallocSlab`). The version
+before does the same, and 240 runs without DynamoRIO were right.
+
 ### Sixteen words at a time on 2026-12-25
 
 The caches that find a term by what its variables stand for were built around

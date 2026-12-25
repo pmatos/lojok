@@ -23,13 +23,14 @@ what lojok can faithfully read; any other message is a rejection.
 from std.bit import count_trailing_zeros, pop_count
 from std.memory import pack_bits, bitcast
 from std.sys import CompilationTarget, llvm_intrinsic
+from std.sys._assembly import inlined_assembly
 
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR,
     D_REC, HINT_OPAQUE, HINT_ABBREV, HINT_REGULAR, SAFE, UNSAFE, PARTIAL,
     QUOT_TYPE, QUOT_CTOR, QUOT_LIFT, QUOT_IND,
 )
-from lojok.copies import CopyTable, add_copies, grow_copies, open_copies, ranks
+from lojok.copies import CopyTable, add_copies, grow_copies, new_node, open_copies, ranks
 from lojok.io import BytePtr, MappedFile, drop_pages
 
 comptime Bytes32 = SIMD[DType.uint8, 32]
@@ -38,12 +39,12 @@ comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.level import SPtr
 from lojok.lines import (
-    Apps, Binders, Head, LamTypes, PiTypes, fit_tables, line_tables, constant, FIRSTS, STEPS, opaque,
+    HAS512, Apps, Binders, Head, LamTypes, PiTypes, fit_tables, line_tables, constant, FIRSTS, STEPS, opaque,
     NameNumber, name_tables, APP1, APP2, ONE_APP, LAM, LAM_TYPE, PI, PI_TYPE,
 )
 from lojok.order import ItemKeys, KEYS_END
 from lojok.store import (
-    mix, key_ptr, node_ptr, FIRST_NODE, NODE_STEP, node_id, node_number,
+    mix, key_ptr, node_ptr, NODES_AT, FIRST_NODE, NODE_STEP, node_id, node_number,
     BIG_NUM,
     Store, Name, str_hash, num_hash, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
     put_loaded, Node, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO, _LBR_SHIFT, _LBR_BITS, _FLAG_SHIFT, F_INHERITED, SHARED_INFO, USED_INFO,
@@ -500,8 +501,14 @@ comptime _LAYOUTS = CompilationTarget.has_avx2() and CompilationTarget._has_feat
 def _values(d: Bytes32) -> SIMD[DType.int32, 8]:
     """4 times the values of the first 8 digits, then of the last 8, then both
     again, for each half of d. A byte of d is 0 or an ASCII digit."""
+    return _values_of(d & 15)
+
+
+@always_inline
+def _values_of(d: Bytes32) -> SIMD[DType.int32, 8]:
+    """_values of digits as numbers."""
     var x2 = llvm_intrinsic["llvm.x86.avx2.pmadd.ub.sw", SIMD[DType.int16, 16]](
-        d & 15, bitcast[DType.int8, 32](SIMD[DType.uint16, 16](10 | 1 << 8)))
+        d, bitcast[DType.int8, 32](SIMD[DType.uint16, 16](10 | 1 << 8)))
     var x4 = llvm_intrinsic["llvm.x86.avx2.pmadd.wd", SIMD[DType.int32, 8]](
         x2, bitcast[DType.int16, 16](SIMD[DType.uint32, 8](100 | 1 << 16)))
     x4 *= SIMD[DType.int32, 8](40000, 4, 40000, 4, 40000, 4, 40000, 4)
@@ -511,6 +518,13 @@ def _values(d: Bytes32) -> SIMD[DType.int32, 8]:
 @always_inline
 def _picked(v: Bytes32, pick: Bytes32) -> Bytes32:
     return llvm_intrinsic["llvm.x86.avx2.pshuf.b", Bytes32](v, pick)
+
+
+@always_inline
+def _digits(v: Bytes32, w: Bytes32, pick: Bytes32) -> Bytes32:
+    """The digits, as numbers, that pick chooses from v and w (see
+    lines.app_pick). Any character before '0' gives 0."""
+    return llvm_intrinsic["llvm.usub.sat", Bytes32](llvm_intrinsic["llvm.x86.avx512.vpermi2var.qi.256", Bytes32](v, pick, w), Bytes32(48))
 
 
 @always_inline
@@ -561,6 +575,82 @@ def _ids[use: Int](fours: SIMD[DType.int32, 8], tables: Pointer[UInt8, MutUntrac
     return bitcast[DType.uint32, 4](fours.slice[4]()) + bitcast[DType.uint32, 8](constant[FIRSTS, use](tables)).slice[4]()
 
 
+@always_inline
+def _unknown[constraints: StaticString, T: TrivialRegisterPassable](x: T) -> T:
+    """x, which the compiler must not take for a value it knows. So it stays in
+    a register."""
+    comptime if CompilationTarget.has_avx2():
+        return inlined_assembly["", T, constraints=constraints, has_side_effect=False](x)
+    else:
+        return x
+
+
+@always_inline
+def _after(p: BytePtr, x: Bytes32) -> BytePtr:
+    """p, but worked out after x, which then needs no copy of what p comes
+    from."""
+    comptime if CompilationTarget.has_avx2():
+        return inlined_assembly["", BytePtr, constraints="=r,0,v", has_side_effect=False](p, x)
+    else:
+        return p
+
+
+@always_inline
+def _some(bits: UInt32) -> SIMD[DType.bool, 8]:
+    """A mask for AVX-512 instructions, which stays in a register."""
+    comptime if HAS512:
+        return inlined_assembly["kmovd $1, $0", SIMD[DType.bool, 8], constraints="=^Yk,r", has_side_effect=False](bits)
+    else:
+        return SIMD[DType.bool, 8](fill=False)
+
+
+@always_inline
+def _make_app[by: Int, HALF: Bool](
+    a: Int, b: Int, base: Int, both: SIMD[DType.uint32, 8], lbr: SIMD[DType.uint32, 8],
+    not_c: SIMD[DType.bool, 8], half: SIMD[DType.bool, 8], fields: SIMD[DType.uint32, 8],
+):
+    """Make the record of the node base + by, an application of a to b, with
+    AVX-512: the greater of the two lbr, the flags and mask bits of both, the c
+    of a, and `fields` added, or with HALF only their first half. LLVM neither
+    reads b's record as part of these instructions nor leaves the masks in
+    their registers, so this is assembly."""
+    # where node 0 would be, which must fit an address
+    comptime assert NODES_AT - 8 * FIRST_NODE == 0x6FFF_FFF8
+    comptime IN = "r,r,r,v,v,^Yk,^Yk,v,~{ymm0},~{ymm1},~{memory}"
+    comptime if HALF:
+        comptime assert by == 0
+        inlined_assembly[
+            "vmovdqu 0x6FFFFFF8(,$0,8), %ymm0\n"
+            "vpmaxud 0x6FFFFFF8(,$1,8), %ymm0, %ymm1\n"
+            "vpternlogd $$0xC8, 0x6FFFFFF8(,$1,8), $3, %ymm0 {$5}\n"
+            "vpternlogd $$0xF8, $4, %ymm1, %ymm0\n"
+            "vpaddd $7, %ymm0, %ymm0 {$6}\n"
+            "vmovdqu %ymm0, 0x6FFFFFF8(,$2,8)",
+            NoneType, constraints=IN, has_side_effect=True,
+        ](a, b, base, both, lbr, not_c, half, fields)
+    elif by == 0:
+        inlined_assembly[
+            "vmovdqu 0x6FFFFFF8(,$0,8), %ymm0\n"
+            "vpmaxud 0x6FFFFFF8(,$1,8), %ymm0, %ymm1\n"
+            "vpternlogd $$0xC8, 0x6FFFFFF8(,$1,8), $3, %ymm0 {$5}\n"
+            "vpternlogd $$0xF8, $4, %ymm1, %ymm0\n"
+            "vpaddd $7, %ymm0, %ymm0\n"
+            "vmovdqu %ymm0, 0x6FFFFFF8(,$2,8)",
+            NoneType, constraints=IN, has_side_effect=True,
+        ](a, b, base, both, lbr, not_c, half, fields)
+    else:
+        comptime assert by == 4
+        inlined_assembly[
+            "vmovdqu 0x6FFFFFF8(,$0,8), %ymm0\n"
+            "vpmaxud 0x6FFFFFF8(,$1,8), %ymm0, %ymm1\n"
+            "vpternlogd $$0xC8, 0x6FFFFFF8(,$1,8), $3, %ymm0 {$5}\n"
+            "vpternlogd $$0xF8, $4, %ymm1, %ymm0\n"
+            "vpaddd $7, %ymm0, %ymm0\n"
+            "vmovdqu %ymm0, 0x70000018(,$2,8)",
+            NoneType, constraints=IN, has_side_effect=True,
+        ](a, b, base, both, lbr, not_c, half, fields)
+
+
 struct TermTables[KEYS: Bool](TrivialRegisterPassable):
     """Where _term_lines puts its nodes. The operands of a node come as the
     vector (b, a, b, a)."""
@@ -568,10 +658,27 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
     var copies: CopyTable
     comptime Record = SIMD[DType.uint32, 8]
     """All that a node has: its Node, its mask, its hash and its copy."""
+    var app: Self.Record
+    """In each half, what an app node has besides its operands: its kind, and
+    one argument more than its function."""
+    var both: Self.Record
+    """What an app has from both operands."""
+    var lbr: Self.Record
+    """The bits of an info that hold the lbr."""
+    var not_c: SIMD[DType.bool, 8]
+    """All words of a record but c."""
+    var half: SIMD[DType.bool, 8]
+    """The first half of a record."""
 
     @always_inline
     def __init__(out self, s: SPtr):
         self.copies = CopyTable(s)
+        comptime ALL = UInt32(0xFFFF_FFFF)
+        self.app = _unknown["=v,0"](Self.Record(E_APP, 0, 0, 1, E_APP, 0, 0, 1))
+        self.both = _unknown["=v,0"](Self.Record(F_INHERITED << _FLAG_SHIFT, 0, 0, 0, ALL, ALL, ALL, ALL))
+        self.lbr = _unknown["=v,0"](Self.Record(_LBR_BITS, 0, 0, 0, 0, 0, 0, 0))
+        self.not_c = _some(0xF7)
+        self.half = _some(0x0F)
 
     @staticmethod
     @always_inline
@@ -586,8 +693,10 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
         return Store.hashes.unsafe_offset(e).unsafe_bitcast[UInt64]()[]
 
     @always_inline
-    def put_app(self, at: Int, ab: Ids):
-        """Make the application of a to b."""
+    def put_app[by: Int = 0, HALF: Bool = False](self, base: Int, ab: Ids, fields: Self.Record = 0):
+        """Make the application of a to b as the node base + by. `fields` are
+        for _make_app."""
+        var at = base + by
         var a = Int(ab[1])
         var b = Int(ab[0])
         var ia = self.info(a)
@@ -595,11 +704,15 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
         if (ia.unsafe_bitcast[UInt8]()[unsafe_offset=1] & UInt8(SHARED_INFO >> 8)) == 0:
             ia[] += USED_INFO
         elif (ia.unsafe_bitcast[UInt8]()[] & (E_LET | E_STR)) != 0:
-            self.odd_app(at, ab)
+            Self.odd_app(self.copies, Int(new_node[by](base)), ab)
             return
         # Now the c of node a is its number of arguments, or 0. The record is
         # made as a whole: a maximum for the info's lbr, an OR for its flags
         # and for the mask.
+        comptime if HAS512:
+            _make_app[by, HALF](a, b, base, self.both, self.lbr, self.not_c, self.half, fields)
+            self._put_app_rest[by](base, a, b)
+            return
         var x = ia.unsafe_load[width=8]()
         var y = self.info(b)
         comptime INHERITED = F_INHERITED << _FLAG_SHIFT
@@ -610,44 +723,68 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
         r = r.shuffle[0, 1, 2, 11, 4, 5, 6, 7](x)
         r += Self.Record(E_APP, 0, 0, 1, 0, 0, 0, 0)
         self.info(at).unsafe_store(r.shuffle[0, 9, 10, 3, 4, 5, 6, 7](ab.join(ab)))
+        self._put_app_rest[by](base, a, b)
+
+    @always_inline
+    def fields(self, ab: SIMD[DType.uint32, 8]) -> Self.Record:
+        """In each half, what _make_app adds for the operands in that half."""
+        return self.app.shuffle[0, 9, 10, 3, 4, 13, 14, 7](ab)
+
+    @always_inline
+    def put_one(self, at: Int, ab: Ids):
+        """Make one application."""
+        comptime if HAS512:
+            self.put_app(at, ab, self.app.slice[4]().shuffle[0, 5, 6, 3](ab).join(Ids(0)))
+        else:
+            self.put_app(at, ab)
+
+    @always_inline
+    def put_two(self, at: Int, ab: SIMD[DType.uint32, 8]):
+        """Make the applications of two lines in a row."""
+        comptime if HAS512:
+            var f = _unknown["=v,0"](self.fields(ab))
+            self.put_app[0, True](at, ab.slice[4](), f)
+            var g = f.slice[4, offset=4]()
+            self.put_app[NODE_STEP](at, g.shuffle[2, 1, 2, 1](), g.join(Ids(0)))
+        else:
+            self.put_app(at, ab.slice[4]())
+            self.put_app(at + NODE_STEP, ab.slice[4, offset=4]())
+
+    @always_inline
+    def _put_app_rest[by: Int](self, base: Int, a: Int, b: Int):
+        """The key and the copy of an application whose record is made."""
+        var at = base + by
         self.put_key(at, a, b)
         var ma = Store.masks[unsafe_offset=a]
         var mb = Store.masks[unsafe_offset=b]
         # volatile, or the compiler takes it from the record's vector
-        var m = Store.masks.unsafe_offset(at).unsafe_load[width=1, volatile=True]()
+        var m = Store.masks.beyond[by](base).unsafe_load[width=1, volatile=True]()
         # at most 30 variables: this is the usual case
         if m - 1 < (1 << 30) - 1:
-            Store.reps[unsafe_offset=at] = self.copies.first(UInt32(at), self.rep(a) | ranks(ma, m), self.rep(b) | ranks(mb, m))
+            Store.reps.beyond[by](base)[] = self.copies.first[by](base, self.rep(a) | ranks(ma, m), self.rep(b) | ranks(mb, m))
         elif m == 0:
             # a closed node is its own first copy
-            Store.reps[unsafe_offset=at] = UInt32(at)
+            Store.reps.beyond[by](base)[] = new_node[by](base)
         else:
-            self.fill(at)
+            self.fill(Int(new_node[by](base)))
 
+    @staticmethod
     @no_inline
-    def odd_app(self, at: Int, ab: Ids):
+    def odd_app(copies: CopyTable, at: Int, ab: Ids):
         """put_app for a function whose c is something else."""
         put_loaded[E_APP](node_ptr(), Store.masks, at, UInt64(ab[1]), UInt64(ab[0]))
-        self.put_key(at, Int(ab[1]), Int(ab[0]))
-        self.copies.fill(at)
+        Self.put_key(at, Int(ab[1]), Int(ab[0]))
+        copies.fill(at)
 
+    @staticmethod
     @always_inline
-    def put_key(self, at: Int, a: Int, b: Int):
+    def put_key(at: Int, a: Int, b: Int):
         """ItemKeys.pair, if the keys are wanted. Reading three more keys than
         needed saves instructions."""
         comptime if Self.KEYS:
             var x = key_ptr().unsafe_offset(a).unsafe_load[width=4]()
             var y = key_ptr().unsafe_offset(b).unsafe_load[width=4]()
             key_ptr()[unsafe_offset=at] = max(x, y)[0]
-
-    @always_inline
-    def last_app(self, at: Int, ab: Ids):
-        self.put_app(at, ab)
-
-    @always_inline
-    def last_apps(self, at: Int, ab: SIMD[DType.uint32, 8]):
-        self.put_app(at, ab.slice[4]())
-        self.put_app(at + NODE_STEP, ab.slice[4, offset=4]())
 
     @always_inline
     def fill(self, at: Int):
@@ -679,21 +816,22 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
         Store.masks[unsafe_offset=at] = m
         if m - 1 < (1 << 30) - 1:
             Store.reps[unsafe_offset=at] = self.copies.first_binder(
-                UInt32(at), IS_PI, self.rep(a) | ranks(ma, m), self.rep(b) | ranks(mb, m << 1 | 1)
+                at, IS_PI, self.rep(a) | ranks(ma, m), self.rep(b) | ranks(mb, m << 1 | 1)
             )
         elif m == 0:
             Store.reps[unsafe_offset=at] = UInt32(at)
         else:
-            self.odd_binder[IS_PI](at, ab)
+            Self.odd_binder[IS_PI](self.copies, at, ab)
 
+    @staticmethod
     @no_inline
-    def odd_binder[IS_PI: Bool](self, at: Int, ab: Ids):
+    def odd_binder[IS_PI: Bool](copies: CopyTable, at: Int, ab: Ids):
         """put_binder for a node with many variables or an inexact mask."""
         comptime if IS_PI:
             put_loaded[E_PI](node_ptr(), Store.masks, at, UInt64(ab[1]), UInt64(ab[0]))
         else:
             put_loaded[E_LAM](node_ptr(), Store.masks, at, UInt64(ab[1]), UInt64(ab[0]))
-        self.copies.fill(at)
+        copies.fill(at)
 
     @always_inline
     def put_raw(self, at: Int, kind: UInt32, ab: Ids):
@@ -1778,115 +1916,12 @@ struct Parser[PAR: Bool](Movable):
         # the same for the name of a lam or forallE line
         var names = SIMD[DType.int32, 8](4 * Int32(self.next_n - 1))
         comptime assert FIRST_NODE % (2 * NODE_STEP) < NODE_STEP
-        var app = _is16['{"app":{"arg":'](line, 0)
         var done = False
-        while not done:
-            while app:
-                # Two lines at a time, from an even node on: a multiple of 10
-                # never comes between them. An id's text is compared up to 18
-                # bytes before the next line starts, as text has it.
-                if at & NODE_STEP == 0:
-                    while True:
-                        var v1 = line.unsafe_offset(12).unsafe_load[width=32]()
-                        var i1 = layouts.index[APP1](v1)
-                        var line2 = line.unsafe_offset(layouts.tail(i1))
-                        var x1 = line2.unsafe_offset(-18).unsafe_load[width=32]() ^ text
-                        var v2 = line2.unsafe_offset(12).unsafe_load[width=32]()
-                        var i2 = layouts.index[APP2](v2)
-                        var line3 = line2.unsafe_offset(layouts.tail(i2))
-                        var text2 = text + _ONE
-                        var x2 = line3.unsafe_offset(-18).unsafe_load[width=32]() ^ text2
-                        var p1 = _picked(v1, layouts.pick(i1))
-                        var p2 = _picked(v2, layouts.pick(i2))
-                        var ab = _values(_halves[0, 0](p1, p2) | _halves[1, 1](p1, p2))
-                        comptime if LONG:
-                            ab += layouts.add[4](i1).join(layouts.add[4](i2))
-                        var bad = _over(v1, layouts.low(i1), layouts.span(i1)) | _over(v2, layouts.low(i2), layouts.span(i2)) | _above(ab, most)
-                        var ids = bitcast[DType.uint32, 8](ab) + bitcast[DType.uint32, 8](constant[FIRSTS, APP1](tables))
-                        if not _none(bad | ((x1 | x2) & self.next_mask)):
-                            var next_mask = Pointer(to=self.next_mask).unsafe_bitcast[UInt8]().unsafe_load[width=32, volatile=True]()
-                            if not _none(bad | (x1 & next_mask) | (x2 & self.ie_mask)):
-                                break
-                            # the last two app lines of this run
-                            app = False
-                            line = line3
-                            comptime if Self.PAR:
-                                to.put_raw(at, E_APP, ids.slice[4]())
-                                to.put_raw(at + NODE_STEP, E_APP, ids.slice[4, offset=4]())
-                            else:
-                                to.last_apps(at, ids)
-                            # With what comes below for these, the compiler
-                            # would do that before it knows whether the lines
-                            # are right, and keep the old values as well.
-                            var two = opaque(tables)
-                            at += Int(two[15]) * NODE_STEP
-                            text += two
-                            most += bitcast[DType.int32, 8](constant[STEPS, APP1](tables))
-                            if at == self.ten:
-                                done = self._ten(at, line > past, text)
-                            break
-                        line = line3
-                        comptime if Self.PAR:
-                            to.put_raw(at, E_APP, ids.slice[4]())
-                            to.put_raw(at + NODE_STEP, E_APP, ids.slice[4, offset=4]())
-                        else:
-                            to.put_app(at, ids.slice[4]())
-                            to.put_app(at + NODE_STEP, ids.slice[4, offset=4]())
-                        at += 2 * NODE_STEP
-                        text = text2 + _ONE
-                        most += bitcast[DType.int32, 8](constant[STEPS, APP1](tables))
-                        if at == self.ten:
-                            done = self._ten(at, line > past, text)
-                            if done:
-                                break
-                    if done or not app:
-                        break
-                var v = line.unsafe_offset(12).unsafe_load[width=32]()
-                var i = layouts.index[ONE_APP](v)
-                var p = _picked(v, layouts.pick(i))
-                var ab = _values((p.slice[16]() | p.slice[16, offset=16]()).join(SIMD[DType.uint8, 16](0)))
-                comptime if LONG:
-                    ab += layouts.add[4](i).join(SIMD[DType.int32, 4](0))
-                var bad = _over(v, layouts.low(i), layouts.span(i)) | _above(ab, most)
-                var next = line.unsafe_offset(layouts.tail(i))
-                var x = next.unsafe_offset(-18).unsafe_load[width=32]() ^ text
-                var ids = _ids[ONE_APP](ab, tables)
-                if _none(bad | (x & self.next_mask)):
-                    # another app line follows
-                    line = next
-                    comptime if Self.PAR:
-                        to.put_raw(at, E_APP, ids)
-                    else:
-                        to.put_app(at, ids)
-                    at += NODE_STEP
-                    text += _ONE
-                    most += bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables))
-                    if at == self.ten:
-                        done = self._ten(at, line > past, text)
-                        if done:
-                            break
-                    continue
-                done = not _none(bad | (x & self.ie_mask))
-                if done:
-                    break
-                # the last app line of this run
-                line = next
-                comptime if Self.PAR:
-                    to.put_raw(at, E_APP, ids)
-                else:
-                    to.last_app(at, ids)
-                at += NODE_STEP
-                text += _ONE
-                most += bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables))
-                if at == self.ten:
-                    done = self._ten(at, line > past, text)
-                break
-            app = False
+        while True:
             while not done:
                 var c = line.unsafe_bitcast[UInt32]()[]
                 if c == _pat32['{"ap']():
-                    app = _is16['{"app":{"arg":'](line, 0)
-                    done = not app
+                    done = not _is16['{"app":{"arg":'](line, 0)
                     break
                 var ids: Ids
                 if c == _pat32['{"ie']():
@@ -1897,9 +1932,9 @@ struct Parser[PAR: Bool](Movable):
                             if q != 0:
                                 done = False
                                 line = self.p.unsafe_offset(q)
-                                at += NODE_STEP
-                                text += _ONE
-                                most += bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables))
+                                at = _unknown["=r,0"](at + NODE_STEP)
+                                text = _unknown["=v,0"](text + _ONE)
+                                most = _unknown["=v,0"](most + bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables)))
                                 if at == self.ten:
                                     done = self._ten(at, line > past, text)
                                 continue
@@ -1933,11 +1968,127 @@ struct Parser[PAR: Bool](Movable):
                 else:
                     done = True
                     break
-                at += NODE_STEP
-                text += _ONE
-                most += bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables))
+                at = _unknown["=r,0"](at + NODE_STEP)
+                text = _unknown["=v,0"](text + _ONE)
+                most = _unknown["=v,0"](most + bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables)))
                 if at == self.ten:
                     done = self._ten(at, line > past, text)
+            if done:
+                break
+            while True:
+                # Two lines at a time, from an even node on: a multiple of 10
+                # never comes between them. An id's text is compared up to 18
+                # bytes before the next line starts, as text has it.
+                if at & NODE_STEP == 0:
+                    var ended = False
+                    while True:
+                        var v1 = line.unsafe_offset(12).unsafe_load[width=32]()
+                        var i1 = layouts.index[APP1](v1)
+                        var line2 = _unknown["=r,0"](line.unsafe_offset(layouts.tail(i1)))
+                        var x1 = line2.unsafe_offset(-18).unsafe_load[width=32]() ^ text
+                        var v2 = line2.unsafe_offset(12).unsafe_load[width=32]()
+                        var i2 = layouts.index[APP2](v2)
+                        var line3 = _unknown["=r,0"](_after(line2, x1).unsafe_offset(layouts.tail(i2)))
+                        var text2 = _unknown["=v,0"](text + _ONE)
+                        var x2 = line3.unsafe_offset(-18).unsafe_load[width=32]() ^ text2
+                        var ab: SIMD[DType.int32, 8]
+                        comptime if HAS512:
+                            ab = _values_of(_digits(v1, v2, _halves[0, 1](layouts.pick(i1), layouts.pick(i2))))
+                        else:
+                            var p1 = _picked(v1, layouts.pick(i1))
+                            var p2 = _picked(v2, layouts.pick(i2))
+                            ab = _values(_halves[0, 0](p1, p2) | _halves[1, 1](p1, p2))
+                        comptime if LONG:
+                            ab += layouts.add[4](i1).join(layouts.add[4](i2))
+                        var bad = _over(v1, layouts.low(i1), layouts.span(i1)) | _over(v2, layouts.low(i2), layouts.span(i2)) | _above(ab, most)
+                        var ids = bitcast[DType.uint32, 8](ab) + bitcast[DType.uint32, 8](constant[FIRSTS, APP1](tables))
+                        if not _none(bad | ((x1 | x2) & self.next_mask)):
+                            var next_mask = Pointer(to=self.next_mask).unsafe_bitcast[UInt8]().unsafe_load[width=32, volatile=True]()
+                            # loaded again, as x2 has no register above
+                            x2 = line3.unsafe_offset(-18).unsafe_load[width=32, volatile=True]() ^ text2
+                            if not _none(bad | (x1 & next_mask) | (x2 & self.ie_mask)):
+                                # back to where it was
+                                line = line3.unsafe_offset(-layouts.tail(i2) - layouts.tail(i1))
+                                break
+                            # the last two app lines of this run
+                            ended = True
+                            line = line3
+                            comptime if Self.PAR:
+                                to.put_raw(at, E_APP, ids.slice[4]())
+                                to.put_raw(at + NODE_STEP, E_APP, ids.slice[4, offset=4]())
+                            else:
+                                to.put_two(at, ids)
+                            # With what comes below for these, the compiler
+                            # would do that before it knows whether the lines
+                            # are right, and keep the old values as well.
+                            var two = opaque(tables)
+                            at += Int(two[15]) * NODE_STEP
+                            text += two
+                            most += bitcast[DType.int32, 8](constant[STEPS, APP1](tables))
+                            if at == self.ten:
+                                done = self._ten(at, line > past, text)
+                            break
+                        line = line3
+                        comptime if Self.PAR:
+                            to.put_raw(at, E_APP, ids.slice[4]())
+                            to.put_raw(at + NODE_STEP, E_APP, ids.slice[4, offset=4]())
+                        else:
+                            to.put_two(at, ids)
+                        at = _unknown["=r,0"](at + 2 * NODE_STEP)
+                        text = _unknown["=v,0"](text2 + _ONE)
+                        most = _unknown["=v,0"](most + bitcast[DType.int32, 8](constant[STEPS, APP1](tables)))
+                        if at == self.ten:
+                            done = self._ten(at, line > past, text)
+                            if done:
+                                break
+                    if done or ended:
+                        break
+                var v = line.unsafe_offset(12).unsafe_load[width=32]()
+                var i = layouts.index[ONE_APP](v)
+                var ab: SIMD[DType.int32, 8]
+                comptime if HAS512:
+                    ab = _values_of(_digits(v, v, layouts.pick(i)))
+                else:
+                    var p = _picked(v, layouts.pick(i))
+                    ab = _values((p.slice[16]() | p.slice[16, offset=16]()).join(SIMD[DType.uint8, 16](0)))
+                comptime if LONG:
+                    ab += layouts.add[4](i).join(SIMD[DType.int32, 4](0))
+                var bad = _over(v, layouts.low(i), layouts.span(i)) | _above(ab, most)
+                var next = line.unsafe_offset(layouts.tail(i))
+                var x = next.unsafe_offset(-18).unsafe_load[width=32]() ^ text
+                var ids = _ids[ONE_APP](ab, tables)
+                if _none(bad | (x & self.next_mask)):
+                    # another app line follows
+                    line = next
+                    comptime if Self.PAR:
+                        to.put_raw(at, E_APP, ids)
+                    else:
+                        to.put_one(at, ids)
+                    at = _unknown["=r,0"](at + NODE_STEP)
+                    text = _unknown["=v,0"](text + _ONE)
+                    most = _unknown["=v,0"](most + bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables)))
+                    if at == self.ten:
+                        done = self._ten(at, line > past, text)
+                        if done:
+                            break
+                    continue
+                done = not _none(bad | (x & self.ie_mask))
+                if done:
+                    break
+                # the last app line of this run
+                line = next
+                comptime if Self.PAR:
+                    to.put_raw(at, E_APP, ids)
+                else:
+                    to.put_one(at, ids)
+                at = _unknown["=r,0"](at + NODE_STEP)
+                text = _unknown["=v,0"](text + _ONE)
+                most = _unknown["=v,0"](most + bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables)))
+                if at == self.ten:
+                    done = self._ten(at, line > past, text)
+                break
+            if done:
+                break
         node = node_number(at)
         self.ie_text = text
         return Int(line) - Int(self.p)
