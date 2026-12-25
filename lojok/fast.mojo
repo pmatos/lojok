@@ -1340,7 +1340,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var x_hash: UInt64
     """The bits of a record's hash that the verify build keeps
     (LOJOK_X_HASH)."""
-    var lpstab2: Tab[]
     var trace: Bool
     var x_verify_rules: Bool
     var hot: Tab[]
@@ -1574,7 +1573,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.nl_slots = List[UInt32](length=64, fill=NONE)
         self.nl_mask = 63
         self.lpstab = Tab[](6)
-        self.lpstab2 = Tab[](6)
         self.lps_id = 0
         self.lps_key = 0
         self.decl_start = 0
@@ -1701,7 +1699,6 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.pjtab.reset()
         self.pjs.clear()
         self.lpstab.reset()
-        self.lpstab2.reset()
         self.reltab.reset()
         self.names_gen += 1
         self.rel_masks.clear()
@@ -1774,7 +1771,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.eager = False
         self.decl_start = self.vals.end
         self.vlimit = min(FIRST_VALUE + MAX_VALUES * self.vals.WORDS, self.decl_start + DECL_VALUES * self.vals.WORDS)
-        self.lps_id = self.lparams_id(d)
+        self.lps_id = self.param_set(d)
         self.lps_key = (self.lps_id << 32) | ((self.lps_id & 0x7FF) << 21)
 
     @no_inline
@@ -2007,35 +2004,41 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.left = self.step_trip - steps
 
     def lparams_id(mut self, d: Decl) raises Self.F -> UInt64:
-        """A small id for d's universe parameter names, equal for equal lists
-        of up to four names."""
+        """A small id for the list of d's universe parameters, equal for equal
+        lists. 0 is the empty one."""
+        var id = UInt64(0)
+        for i in range(Int(d.lparams_len)):
+            id = self._longer_list(id, self.tc[].env[].ids.unsafe_get(Int(d.lparams_off) + i))
+        return id
+
+    def param_set(mut self, d: Decl) raises Self.F -> UInt64:
+        """lparams_id of d's universe parameters in the order of their names'
+        numbers, so it is equal for equal sets of them. That is all the check
+        of a level asks for."""
         var n = Int(d.lparams_len)
-        if n == 0:
-            return 0
-        var off = Int(d.lparams_off)
-        var hit: UInt32
-        var k1: UInt64
-        var k2: UInt64
-        if n <= 4:
-            var w = SIMD[DType.uint64, 4](UInt64(NONE))
-            for i in range(n):
-                w[i] = UInt64(self.tc[].env[].ids.unsafe_get(off + i))
-            k1 = (w[0] << 32) | w[1]
-            k2 = (w[2] << 32) | w[3]
-            hit = self.lpstab.get(k1, k2)
-            if hit != NONE:
-                return UInt64(hit)
-            var id = UInt32(self.lpstab.count() + self.lpstab2.count() + 1)
-            self.lpstab.put(k1, k2, id)
-            return UInt64(id)
-        k1 = UInt64(off)
-        k2 = UInt64(n)
-        hit = self.lpstab2.get(k1, k2)
-        if hit != NONE:
-            return UInt64(hit)
-        var id = UInt32(self.lpstab.count() + self.lpstab2.count() + 1)
-        self.lpstab2.put(k1, k2, id)
-        return UInt64(id)
+        var names = self.take()
+        for i in range(n):
+            var x = self.tc[].env[].ids.unsafe_get(Int(d.lparams_off) + i)
+            names.append(x)
+            var j = i
+            while j > 0 and names.unsafe_get(j - 1) > x:
+                names.unsafe_set(j, names.unsafe_get(j - 1))
+                j -= 1
+            names.unsafe_set(j, x)
+        var id = UInt64(0)
+        for i in range(n):
+            id = self._longer_list(id, names.unsafe_get(i))
+        self.give(names^)
+        return id
+
+    def _longer_list(mut self, id: UInt64, name: UInt32) -> UInt64:
+        """The id of the list id with one more name at its end."""
+        var i = self.lpstab.find(id, UInt64(name))
+        var next = self.lpstab.val(i)
+        if next == NONE:
+            next = UInt32(self.lpstab.count() + 1)
+            self.lpstab.fill(i, id, UInt64(name), next)
+        return UInt64(next)
 
     # ------------------------------------------------------------------
     # values

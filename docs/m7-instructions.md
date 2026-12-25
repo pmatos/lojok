@@ -360,6 +360,32 @@ description in the arena. Its other ideas on that list give nothing here:
 - Exact keys for comparisons, and keys for short substitutions without a copy:
   lojok has both. A substitution's levels are compared in place.
 
+### Universe parameters as a set on 2026-12-24
+
+A checked type or a value of a term with universe parameters holds for every
+declaration that declares them, because a level names its parameter. These
+entries carry the number of the declaration's parameter list, so a theorem over
+`u v` did not find those of one over `v u`, and with more than four names it
+did not even find those of the same list elsewhere. They now carry the number
+of the set of names: the list is sorted, and `_longer_list` gives each longer
+list a number from the shorter one and the name. Mathlib went from 79.30 to
+77.91 G by DynamoRIO (1.8% less), the slice m2 only 1.0%.
+
+- A substitution of levels for parameters goes by position. `sub` therefore
+  keeps the number of the list in the declared order (`lparams_id`). With the
+  number of the set there, `params_order_4_0_wrong` in `tests/keys` is accepted.
+- `params_order_*`, `params_const_*` and `params_sorts_*` cover other orders,
+  and sets with a name more, a name fewer and another name. Six planted
+  mistakes are each caught by one of these or by the older `params_*` files.
+- Best cases that were counted: ignoring the parameters altogether, which is
+  unsound, gives 77.62 G with the plain profile. Sharing across different sets
+  as long as the names are common ones gives 77.36 G, but it needs a cheap way
+  to know which parameters a term mentions, and there are no bits left for that.
+- Tried again on the faster engine and dropped: types found by the values of
+  the variables (m2 0.8% more), sessions 1.6 times as long (mathlib 1.1% more),
+  failed comparisons kept for a session (m2 0.1% more), closures of one body
+  compared by the values it reads (p100k 0.06% less).
+
 ### Compiled rules on 2026-12-24
 
 Proofs by computation (`omega`, `grind`, `decide`) take about 6% of the

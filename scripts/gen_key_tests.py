@@ -22,6 +22,48 @@ for n in range(1, 5):
                 f.define("second", one, f.const("B", *ones))
             f.save("params_%d_%d%s" % (n, i, "_wrong" if bad else ""), not bad)
 
+# Two constants with the same universe parameters in another order, applied to
+# the same levels. Each must put them for its own order.
+for n in range(2, 6):
+    names = ["u%d" % j for j in range(n)]
+    for i in range(n - 1):
+        other = names[:i] + [names[i + 1], names[i]] + names[i + 2:]
+        for bad in (False, True):
+            f = File()
+            f.axiom("A", f.sort(f.param(names[i])), names)
+            f.axiom("B", f.sort(f.param(names[i])), other)
+            levels = [f.lit(j + 1) for j in range(n)]
+            f.define("first", f.sort(levels[i]), f.const("A", *levels))
+            f.define("second", f.sort(levels[i if bad else i + 1]), f.const("B", *levels))
+            f.save("params_order_%d_%d%s" % (n, i, "_wrong" if bad else ""), not bad)
+
+# The same term in two declarations, which names all universe parameters of the
+# first one. The second one has them in another order, or one more, or lacks
+# one, or has another one in its place. The term is a constant with all of
+# them, or a type with a sort for each.
+for n in (1, 2, 4, 5):
+    names = ["u%d" % j for j in range(n)]
+    lists = {"reversed": names[::-1], "more": ["w"] + names, "last": names[1:] + ["w", names[0]]}
+    for i in range(n):
+        lists["lacks_%d_wrong" % i] = names[:i] + names[i + 1:]
+        lists["other_%d_wrong" % i] = names[:i] + ["w"] + names[i + 1:]
+    for sorts in (False, True):
+        for what, ps in lists.items():
+            f = File()
+            prop = f.sort(0)
+            f.n("w")
+            us = [f.param(u) for u in names]
+            f.axiom("q", prop)
+            q = f.const("q")
+            if sorts:
+                term = f.pi(*[f.sort(u) for u in us], q)
+            else:
+                f.axiom("P", f.pi(prop, prop, prop), names)
+                term = f.app(f.const("P", *us), q, q)
+            f.define("first", prop, f.pi(term, term), names)
+            f.define("second", prop, f.pi(term, term, q), ps)
+            f.save("params_%s_%d_%s" % ("sorts" if sorts else "const", n, what), not what.endswith("wrong"))
+
 # The same head of an application in two declarations, of which only the first
 # one has the universe parameter that it names.
 for args in (1, 2):
