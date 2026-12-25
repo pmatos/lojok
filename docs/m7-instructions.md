@@ -74,8 +74,10 @@ sections below. By DynamoRIO with retrained profiles, the slices in the order of
 | p100k, its first 100,000 declarations | 5.746 G | 5.537 G | −3.6% | 6.362 G | 6.235 G | −2.0% |
 | m2, a slice of mathlib | 2.656 G | 2.554 G | −3.8% | 2.958 G | 2.915 G | −1.5% |
 
-Peak memory on mathlib goes from 11.1 GB to 10.3 GB with AVX-512 and is 10.5 GB
-without. The savings below are those on mathlib with AVX-512.
+Peak memory on mathlib goes from 11.1 GB to 10.4 GB with AVX-512, and from
+10.4 GB to 10.7 GB without. About 0.15 GB of that is the table of names, which
+also had room for the terms made while checking. The savings below are those on
+mathlib with AVX-512.
 
 **A function's type is evaluated with its values on the argument stack.** To
 infer the type of `f a b`, the checker evaluates parts of f's type: each
