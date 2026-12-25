@@ -482,7 +482,7 @@ comptime _AES_KEY = SIMD[DType.uint64, 8](
 def _wide_hash(w: Near) -> UInt64:
     """32 bits to find an entry of a WCache by. Words 8 to 11, which few terms
     have enough variables for, count less than the others."""
-    comptime if CompilationTarget._has_feature["vaes"]():
+    comptime if HAS512 and CompilationTarget._has_feature["vaes"]():
         var x = bitcast[DType.uint64, 8](w.slice[16]())
         # a round of AES spreads a byte over a word, and the next one over
         # four of them
@@ -498,7 +498,7 @@ def _wide_hash(w: Near) -> UInt64:
 @always_inline
 def _vals_hash(w: Vals, rest: UInt32) -> UInt64:
     """32 bits for the key of FastChecker.gtab."""
-    comptime if CompilationTarget._has_feature["vaes"]():
+    comptime if HAS512 and CompilationTarget._has_feature["vaes"]():
         var x = bitcast[DType.uint64, 8](w)
         x = llvm_intrinsic["llvm.x86.aesni.aesenc.512", SIMD[DType.uint64, 8]](x, _AES_KEY)
         var y = llvm_intrinsic["llvm.x86.aesni.aesenc.256", SIMD[DType.uint64, 4]](x.slice[4](), x.slice[4, offset=4]())
