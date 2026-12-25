@@ -640,16 +640,16 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
             var y = key_ptr().unsafe_offset(b).unsafe_load[width=4]()
             key_ptr()[unsafe_offset=at] = max(x, y)[0]
 
-    @no_inline
+    @always_inline
     def last_app(self, at: Int, ab: Ids):
         self.put_app(at, ab)
 
-    @no_inline
+    @always_inline
     def last_apps(self, at: Int, ab: SIMD[DType.uint32, 8]):
         self.put_app(at, ab.slice[4]())
         self.put_app(at + NODE_STEP, ab.slice[4, offset=4]())
 
-    @no_inline
+    @always_inline
     def fill(self, at: Int):
         self.copies.fill(at)
 
@@ -2227,7 +2227,7 @@ struct Parser[PAR: Bool](Movable):
         self.in_of = self.next_n
         return True
 
-    @no_inline
+    @always_inline
     def _name_line(mut self, line: BytePtr) -> Int:
         """Read the name line at `line`, and return its length, or 0 for one
         that is not of the most usual form, or is wrong, or needs more room.

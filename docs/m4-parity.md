@@ -283,7 +283,7 @@ is made twice. The rest led to new tests and to a wider verify mode:
 - **`-D LOJOK_SMALL=13`** builds lojok with lossy caches 8,192 times
   smaller, whose entries meet far more often. With `--verify-shallow 1` a
   file of 60 MB then finds, in 2 seconds, eight faults in keys that nothing
-  found before, for example a first copy (`q` in `evp`) that is not
+  found before, for example a first copy (`q` in what is `wtab` now) that is not
   compared. The caches also keep less, so this comes on top of the runs
   with their normal size.
 - **`tests/keys`** has a file for each part of the keys of these caches,

@@ -82,7 +82,8 @@ for args in (1, 2):
 
 # A term that names a universe parameter: its value depends on the level that
 # the definition is used at, and it may be checked again only where that
-# parameter is declared. With n variables, or an argument with none.
+# parameter is declared. With n variables, or an argument with none. Terms of
+# more than 12 are remembered in another way than the others.
 def level_terms(f, n):
     """Terms over the last n variables, of type A or, for a function, A -> A."""
     A, u = f.const("A"), f.param("u")
@@ -124,7 +125,7 @@ def level_start(n):
     return f
 
 
-for n in (0, 1, 5):
+for n in (0, 1, 5, 13):
     for what in level_terms(level_start(n), n):
         for bad in (False, True):
             f = level_start(n)
@@ -145,6 +146,20 @@ for n in (0, 1, 5):
             f.define("g", f.pi(*[A] * n, to), f.lam(*[A] * n, t), ["u"])
             f.define("k", f.pi(*[A] * n, to), f.lam(*[A] * n, t), ps)
             f.save("level_check_%s_%d_%d%s" % (what, n, i, "" if i < 2 else "_wrong"), i < 2)
+
+# The same, but with so many other declarations of one parameter each between
+# the two that the numbers of the two lists of parameters differ in high bits
+# alone.
+for bad in (False, True):
+    f = level_start(5)
+    A = f.const("A")
+    t = level_terms(f, 5)["app"]
+    to = f.pi(*[A] * 5, A)
+    f.define("g", to, f.lam(*[A] * 5, t), ["u"])
+    for i in range(2047):
+        f.axiom("p%d" % i, f.sort(f.param("p%d" % i)), ["p%d" % i])
+    f.define("k", to, f.lam(*[A] * 5, t), ["v"] if bad else ["v", "u"])
+    f.save("level_check_many%s" % ("_wrong" if bad else ""), not bad)
 
 # A chain of three arrows of which one part lives in a higher universe.
 for i in range(-1, 4):
@@ -596,3 +611,157 @@ for n in (4, 5, 8, 9):
                 t = f.app(f.const("use"), x, f.app(f.const("h"), y), t)
             f.define("t", p, t)
             f.save("%s_argument_%d%s" % (place, n, "_wrong" if bad else ""), not bad)
+
+
+# The value and the type of a term are remembered by the values of its
+# variables, in order: of up to 12 variables as numbers next to each other, of
+# more by comparing two environments. Here two uses of a term differ in one.
+def reading(size, slots, i, kind, j=-1):
+    """A term that reads the slots of `size` binders, used twice. The second
+    use has another value for the i-th one, or none does with i < 0. With j,
+    the second use has the values of the i-th and the j-th one swapped."""
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, n = f.const("A"), len(slots)
+    if kind == "value":
+        f.axiom("a", A)
+        f.axiom("b", A)
+        f.axiom("C", f.pi(*[A] * n, A))
+        f.axiom("P", f.pi(A, f.sort(0)))
+        f.define("D", f.pi(*[A] * size, A), f.lam(*[A] * size, f.app(f.const("C"), *[f.var(s) for s in slots])))
+        use = lambda xs: f.app(f.const("P"), f.app(f.const("D"), *xs))
+        xs = [f.const("a")] * size
+        if j >= 0:
+            xs[size - 1 - slots[j]] = f.const("b")
+        f.axiom("h", use(xs))
+        if j >= 0:
+            xs[size - 1 - slots[j]] = f.const("a")
+        # a slot that is not read may differ
+        xs[size - 1 - (slots[i] if i >= 0 else 1)] = f.const("b")
+        f.define("t", use(xs), f.const("h"))
+    else:
+        f.axiom("F", f.pi(*[A] * n, f.sort(f.lit(1))))
+        f.axiom("g", f.pi(*[A] * n, f.app(f.const("F"), *[f.var(n - 1 - j) for j in range(n)])))
+        # slot 1 is not read, but for the second value of the i-th one
+        first, second = [f.var(s) for s in slots], [f.var(1 if at == i else s) for at, s in enumerate(slots)]
+        if j >= 0:
+            second[i], second[j] = first[j], first[i]
+        F, g = lambda xs: f.app(f.const("F"), *xs), lambda xs: f.app(f.const("g"), *xs)
+        f.define("s", f.pi(*[A] * size, F(first)), f.lam(*[A] * size, g(first)))
+        f.define("t", f.pi(*[A] * size, F(first)), f.lam(*[A] * size, g(second)))
+    return f
+
+
+dense = lambda n: [0] + list(range(2, n + 1))
+# from each group of 16 slots
+spread = [0, 2, 15, 16, 17, 31, 32, 47, 48, 60]
+for name, size, slots, some in (
+    ("5", 6, dense(5), (0, 3, 4)), ("12", 13, dense(12), range(12)), ("13", 14, dense(13), (0, 1, 2, 12)),
+    ("17", 18, dense(17), (0, 15, 16)), ("spread", 62, spread, range(10)),
+    ("spread_13", 62, [0, 2, 3, 4, 5, 6, 15, 16, 31, 32, 48, 59, 60], (0, 7, 11, 12)),
+    # past the 63 variables that a mask has a bit for
+    ("far", 80, [0, 2, 62, 63, 70], range(5))):
+    for kind in ("value", "type"):
+        for i in (-1, *(some if kind == "value" else list(some)[-2:])):
+            reading(size, slots, i, kind).save("reads_%s_%s%s" % (kind, name, "" if i < 0 else "_%d_wrong" % i), i < 0)
+# a value from one group of 16 slots in the place of one from another
+for kind in ("value", "type"):
+    for i, j in ((0, 3), (0, 6), (0, 8), (1, 4), (2, 5), (3, 6), (3, 8), (6, 8), (7, 9), (2, 3), (5, 6), (7, 8)):
+        reading(62, spread, i, kind, j).save("reads_%s_spread_%d_%d_wrong" % (kind, i, j), False)
+    # the same without AVX-512, where a group has 4 slots and a key 4 values
+    for slots in ([4, 5, 8], [0, 4, 5, 8], [2, 4, 6, 9]):
+        for i in range(len(slots)):
+            for j in range(i + 1, len(slots)):
+                name = "reads_%s_groups_%s" % (kind, "_".join(map(str, slots)))
+                reading(12, slots, i, kind, j).save("%s_swap_%d_%d_wrong" % (name, i, j), False)
+
+
+# Binders whose bodies differ but read the same values, so that they are made
+# in the same environment. The first closure of an environment is found through
+# it, the others by their hash. One argument in the type of `t` is another one
+# than in its value.
+def closures(name, lam, n):
+    def make(given, swap):
+        f = File()
+        f.axiom("A", f.sort(f.lit(1)))
+        A, prop = f.const("A"), f.sort(0)
+        T = f.pi(A, prop) if lam else prop
+        f.axiom("a", A)
+        f.axiom("R", f.pi(A, A, A, A, prop))
+        f.axiom("E", f.pi(*[T] * n, prop))
+        f.axiom("mk", f.pi(*[T] * n, f.app(f.const("E"), *[f.var(n - 1 - i) for i in range(n)])))
+        bind = f.lam if lam else f.pi
+
+        def body(i):
+            """y at place i among the values of another variable x"""
+            return bind(A, f.app(f.const("R"), *[f.var(0 if j == i else 1) for j in range(4)]))
+
+        ts = [body(i) for i in range(n)]
+        want = list(ts)
+        if swap is not None:
+            want[swap] = ts[given]
+        f.define("t", f.pi(A, f.app(f.const("E"), *want)), f.lam(A, f.app(f.const("mk"), *ts)))
+        f.save(name + ("" if swap is None else "_%d_%d_wrong" % (given, swap)), swap is None)
+
+    make(0, None)
+    for given in range(n):
+        for swap in range(n):
+            if given != swap:
+                make(given, swap)
+
+
+closures("closure_pi", False, 3)
+closures("closure_lam", True, 3)
+
+# A function type and a function with the same body in the same environment:
+# the body is a type in the one and gives the type of the function in the
+# other. `first` is what makes the closure for the function first.
+for first in (False, True):
+    for bad in (False, True):
+        f = File()
+        f.axiom("A", f.sort(f.lit(1)))
+        A, prop = f.const("A"), f.sort(0)
+        f.axiom("R", f.pi(A, A, prop))
+        f.axiom("p", prop)
+
+        def body(depth):
+            return f.app(f.const("R"), f.var(0), f.var(depth + 1))
+
+        def let(depth, bad, rest):
+            """a function of the variable depth binders out"""
+            t = f.pi(A, body(depth)) if bad else f.pi(A, prop)
+            return f.let(t, f.lam(A, body(depth)), rest)
+
+        v = let(1 if first else 0, bad, f.const("p"))
+        if first:
+            v = let(0, False, v)
+        f.define("t", f.pi(A, prop), f.lam(A, v))
+        f.save("closure_typed%s%s" % ("_second" if first else "", "_wrong" if bad else ""), not bad)
+
+
+# Two function types with the same codomain and other domains. The first type
+# made with a codomain is found through it.
+for name in ("closed", "open", "let", "level"):
+    for bad in (False, True):
+        f = File()
+        one = f.sort(f.lit(1))
+        for x in "ABC":
+            f.axiom(x, one)
+        A, B, C = (f.const(x) for x in "ABC")
+        f.axiom("p", f.sort(0))
+        f.axiom("F", f.pi(C, f.sort(0)))
+        if name == "closed":
+            to = lambda dom: f.pi(dom, f.const("p"))
+        elif name == "open":
+            to = lambda dom: f.pi(C, dom, f.app(f.const("F"), f.var(1)))
+        elif name == "let":
+            # the two domains are the same term under another environment
+            to = lambda dom: f.let(one, dom, f.pi(f.var(0), f.const("p")))
+        else:
+            # and here under other levels
+            f.axiom("L", one, ["u"])
+            f.define("G", f.sort(0), f.pi(f.const("L", f.param("u")), f.const("p")), ["u"])
+            to = lambda dom: f.const("G", f.lit(1 if dom == A else 2))
+        f.axiom("h", to(A))
+        f.define("t", to(B if bad else A), f.const("h"))
+        f.save("domain_first_%s%s" % (name, "_wrong" if bad else ""), not bad)

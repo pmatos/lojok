@@ -93,9 +93,9 @@ comptime SHARED_INFO: UInt32 = 8 << _FLAG_SHIFT
 applications whose uses still count."""
 comptime MAX_LBR = (1 << 20) - 1
 comptime MASK_WIDE: UInt64 = 1 << 63
-comptime MASK_FAR: UInt64 = 0xF8 << 56
+comptime MASK_FAR: UInt64 = 0xFFF8 << 48
 """The mask of a variable from 63 up. It has more bits than MASK_WIDE so that a
-mask of up to four bits is always exact."""
+mask of up to 12 bits is always exact."""
 
 
 @always_inline
