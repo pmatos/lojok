@@ -1333,6 +1333,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     part of the keys of evtab and inftab, so no earlier entry is found."""
     var fv_epochs: UInt64
     var fv_seen: Int
+    var fv_declared: Tab[]
+    """The terms of this session that _fv_params looked at, by parameter list."""
     var fv_name: UInt32
     var fv_redo: Bool
     """Whether the next hit that _fv_use sees is to be computed again."""
@@ -1491,6 +1493,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_epoch = 0
         self.fv_epochs = 0
         self.fv_seen = 0
+        self.fv_declared = Tab[](6)
         self.fv_name = 0
         self.fv_redo = False
         self.fv_locals = List[UInt32]()
@@ -1700,6 +1703,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.pjtab.reset()
         self.pjs.clear()
         self.lpstab.reset()
+        comptime if Self.V:
+            self.fv_declared.reset()
         self.reltab.reset()
         self.names_gen += 1
         self.rel_masks.clear()
@@ -6395,6 +6400,38 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         return True
 
     @no_inline
+    def _fv_params(mut self, d: Decl, e: UInt32) raises Self.F:
+        """An accepted term e must only have universe parameters that the
+        declaration d has. A cached type says so without looking, and the
+        recomputed ones are not checked, so this goes through e itself. It
+        remembers terms by the ordered list, not by the set that is tested."""
+        var list = self.lparams_id(d)
+        var todo = self.take()
+        todo.append(e)
+        while len(todo) != 0:
+            var x = todo.pop()
+            if not self.elp(x) or self.fv_declared.get(UInt64(x), list) != NONE:
+                continue
+            self.fv_declared.put(UInt64(x), list, 1)
+            var k = self.ek(x)
+            var bad = False
+            if k == E_SORT:
+                bad = has_undef_param(self.s, self.ea(x), self.tc[].lps)
+            elif k == E_CONST:
+                var o = Int(self.s[].ll_off.unsafe_get(Int(self.eb(x))))
+                for j in range(Int(self.s[].ll_len.unsafe_get(Int(self.eb(x))))):
+                    bad = bad or has_undef_param(self.s, self.s[].ll_items.unsafe_get(o + j), self.tc[].lps)
+            else:
+                todo.append(self.ea(x))
+                if k != E_PROJ:
+                    todo.append(self.eb(x))
+                if k == E_LET:
+                    todo.append(self.ec(x))
+            if bad:
+                self._fv_mismatch("undeclared universe parameter", x, UInt32(list))
+        self.give(todo^)
+
+    @no_inline
     def _fv_mismatch(mut self, what: String, a: UInt32, b: UInt32):
         self.tc[].mismatches += 1
         print("fast cache mismatch:", what, "in", self.s[].name_to_string(self.fv_name), a, b)
@@ -7440,6 +7477,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 return False
         try:
             self._check_profiled(d)
+            comptime if Self.V:
+                self._fv_params(d, d.type)
+                if d.kind != D_AXIOM:
+                    self._fv_params(d, d.value)
         except:
             return False
         comptime if Self.LEAPS:
@@ -7514,6 +7555,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 return False
         try:
             self._pi_sorts(d, out)
+            comptime if Self.V:
+                self._fv_params(d, d.type)
         except:
             return False
         comptime if Self.LEAPS:
@@ -7552,6 +7595,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         try:
             self.begin(d)
             _ = self.infer(0, 0, self._root(e), CHECK)
+            comptime if Self.V:
+                self._fv_params(d, e)
         except:
             return False
         comptime if Self.LEAPS:
