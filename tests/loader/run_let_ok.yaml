@@ -1,0 +1,3 @@
+outcome: accept
+description: |
+  run_thm_ok with more names at the end, so that the loop for terms takes its let line.

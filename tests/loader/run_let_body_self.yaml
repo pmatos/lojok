@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_let_ok with a let line that names itself as its body.

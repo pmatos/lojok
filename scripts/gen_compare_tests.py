@@ -438,3 +438,156 @@ for name, term, ok, why in (
     f = copied(f0)
     f.define("d", f.A, term(f))
     save(f, "typed_" + name, ok, why)
+
+# Terms inside a term of up to four variables, which the fast engine evaluates
+# from the values of those variables: a definition applied to constants, given
+# for what it unfolds to.
+f0 = start()
+f0.AA = f0.pi(f0.A, f0.A)
+f0.axiom("K", f0.pi(f0.A, f0.A, f0.A))
+f0.axiom("K4", f0.pi(f0.A, f0.A, f0.A, f0.A, f0.A))
+f0.axiom("F", f0.pi(f0.AA, f0.A))
+f0.axiom("E", f0.pi(f0.A, f0.type))
+f0.axiom("R", f0.pi(f0.type, f0.A))
+f0.axiom("s", f0.AA)
+f0.axiom("t0", f0.AA)
+block(f0, [("S", f0.type, [("S.mk", f0.pi(f0.A, f0.A, f0.const("S")), 2)])], **STRUCTURE)
+f0.axiom("m", f0.pi(f0.A, f0.A, f0.const("S")))
+f0.axiom("k", f0.AA, ["u"])
+f0.axiom("kf", f0.pi(f0.AA, f0.A), ["u"])
+
+
+def inside(name, types, body, right, wrong):
+    """Definition d of `body` over variables of the given types. right and
+    wrong are the arguments of d and the term that it is claimed to be."""
+    for ok, (args, term) in ((True, right), (False, wrong)):
+        f = copied(f0)
+        ts = [t(f) for t in types]
+        f.define("d", f.pi(*ts, f.A), f.lam(*ts, body(f)))
+        equal(f, f.app(f.const("d"), *[f.const(x) for x in args]), term(f))
+        save(f, "inside_" + name, ok, "the values of two variables are exchanged")
+
+
+A, AA = (lambda f: f.A), (lambda f: f.AA)
+g = lambda f, x: f.app(f.const("g"), x)
+K = lambda f, x, y: f.app(f.const("K"), x, y)
+inside("argument", [A, A], lambda f: g(f, K(f, f.var(1), f.var(0))),
+       ("ab", lambda f: g(f, K(f, f.a, f.b))), ("ab", lambda f: g(f, K(f, f.b, f.a))))
+inside("twice", [A, A], lambda f: K(f, g(f, f.var(0)), g(f, K(f, f.var(0), f.var(1)))),
+       ("ab", lambda f: K(f, g(f, f.b), g(f, K(f, f.b, f.a)))), ("ab", lambda f: K(f, g(f, f.a), g(f, K(f, f.b, f.a)))))
+inside("head", [AA, AA, A], lambda f: g(f, f.app(f.var(2), f.app(f.var(1), f.var(0)))),
+       (("s", "t0", "a"), lambda f: g(f, f.app(f.const("s"), f.app(f.const("t0"), f.a)))),
+       (("s", "t0", "a"), lambda f: g(f, f.app(f.const("t0"), f.app(f.const("s"), f.a)))))
+inside("lambda", [A, A], lambda f: f.app(f.const("F"), f.lam(f.A, K(f, f.var(2), K(f, f.var(0), f.var(1))))),
+       ("ab", lambda f: f.app(f.const("F"), f.lam(f.A, K(f, f.a, K(f, f.var(0), f.b))))),
+       ("ab", lambda f: f.app(f.const("F"), f.lam(f.A, K(f, f.b, K(f, f.var(0), f.a))))))
+E = lambda f, x: f.app(f.const("E"), x)
+inside("pi", [A, A], lambda f: f.app(f.const("R"), f.pi(E(f, f.var(1)), E(f, f.var(1)))),
+       ("ab", lambda f: f.app(f.const("R"), f.pi(E(f, f.a), E(f, f.b)))),
+       ("ab", lambda f: f.app(f.const("R"), f.pi(E(f, f.b), E(f, f.a)))))
+inside("domain", [A, A], lambda f: f.app(f.const("R"), f.pi(E(f, f.app(f.const("K"), f.var(1), f.var(0))), f.A)),
+       ("ab", lambda f: f.app(f.const("R"), f.pi(E(f, K(f, f.a, f.b)), f.A))),
+       ("ab", lambda f: f.app(f.const("R"), f.pi(E(f, K(f, f.b, f.a)), f.A))))
+inside("proj", [A, A], lambda f: g(f, f.proj("S", 0, f.app(f.const("m"), f.var(1), f.var(0)))),
+       ("ab", lambda f: g(f, f.proj("S", 0, f.app(f.const("m"), f.a, f.b)))),
+       ("ab", lambda f: g(f, f.proj("S", 0, f.app(f.const("m"), f.b, f.a)))))
+inside("field", [A, A], lambda f: g(f, f.proj("S", 1, f.app(f.const("S.mk"), f.var(1), f.var(0)))),
+       ("ab", lambda f: g(f, f.b)), ("ab", lambda f: g(f, f.a)))
+inside("let", [A, A], lambda f: g(f, f.let(f.A, K(f, f.var(1), f.var(0)), K(f, f.var(0), f.var(1)))),
+       ("ab", lambda f: g(f, K(f, K(f, f.a, f.b), f.b))), ("ab", lambda f: g(f, K(f, K(f, f.a, f.b), f.a))))
+inside("four", [A, A, A, A], lambda f: g(f, f.app(f.const("K4"), f.var(3), f.var(2), f.var(1), f.var(0))),
+       ("abab", lambda f: g(f, f.app(f.const("K4"), f.a, f.b, f.a, f.b))),
+       ("abab", lambda f: g(f, f.app(f.const("K4"), f.a, f.b, f.a, f.a))))
+
+inside("second", [A, A], lambda f: K(f, g(f, f.var(1)), g(f, f.var(0))),
+       ("ab", lambda f: K(f, g(f, f.a), g(f, f.b))), ("ab", lambda f: K(f, g(f, f.b), g(f, f.b))))
+inside("heads", [AA, AA], lambda f: g(f, f.app(f.var(1), f.app(f.var(0), f.a))),
+       (("s", "t0"), lambda f: g(f, f.app(f.const("s"), f.app(f.const("t0"), f.a)))),
+       (("s", "t0"), lambda f: g(f, f.app(f.const("t0"), f.app(f.const("t0"), f.a)))))
+S = lambda f: f.const("S")
+f0.axiom("s1", S(f0))
+f0.axiom("s2", S(f0))
+f0.axiom("KS", f0.pi(f0.A, S(f0), f0.A))
+inside("proj_variable", [S, S], lambda f: g(f, f.app(f.const("KS"), f.proj("S", 0, f.var(1)), f.var(0))),
+       (("s1", "s2"), lambda f: g(f, f.app(f.const("KS"), f.proj("S", 0, f.const("s1")), f.const("s2")))),
+       (("s1", "s2"), lambda f: g(f, f.app(f.const("KS"), f.proj("S", 0, f.const("s2")), f.const("s2")))))
+f0.axiom("B1", f0.type)
+f0.axiom("B2", f0.type)
+T = lambda f: f.type
+inside("domain_variable", [T, T], lambda f: f.app(f.const("R"), f.pi(f.var(1), f.var(1))),
+       (("B1", "B2"), lambda f: f.app(f.const("R"), f.pi(f.const("B1"), f.const("B2")))),
+       (("B1", "B2"), lambda f: f.app(f.const("R"), f.pi(f.const("B2"), f.const("B2")))))
+
+# The same term at two universe levels: d.{1} a and d.{2} a are not equal.
+for name, body in (
+    ("argument", lambda f, k, kf, x: g(f, f.app(k, x))),
+    ("deep", lambda f, k, kf, x: g(f, g(f, f.app(k, g(f, x))))),
+    ("lambda", lambda f, k, kf, x: g(f, f.app(f.const("F"), f.lam(f.A, K(f, f.var(1), f.app(k, f.var(0))))))),
+    ("constant", lambda f, k, kf, x: g(f, K(f, x, f.app(kf, k)))),
+):
+    for ok in (True, False):
+        f = copied(f0)
+        f.define("d", f.AA, f.lam(f.A, body(f, f.const("k", f.param("u")), f.const("kf", f.param("u")), f.var(0))), ["u"])
+        one, two = (f.app(f.const("d", f.lit(l)), f.a) for l in (1, 2))
+        if ok:
+            # an unfolded copy
+            f.define("e", f.AA, f.lam(f.A, body(f, f.const("k", f.lit(1)), f.const("kf", f.lit(1)), f.var(0))))
+            two = f.app(f.const("e"), f.a)
+        equal(f, one, two)
+        save(f, "inside_level_" + name, ok, "one level stands for another")
+
+# One term with other values for one of its four variables at a time, so that
+# the entries of a cache meet in the verify build, where the term alone chooses
+# the slot.
+f = copied(f0)
+f.define("d", f.pi(*[f.A] * 4, f.A), f.lam(*[f.A] * 4, g(f, f.app(f.const("K4"), f.var(3), f.var(2), f.var(1), f.var(0)))))
+f.axiom("P", f.pi(f.A, f.A, f.sort(0)))
+for i in range(9):
+    vs = [f.b if j == i // 2 and i % 2 else f.a for j in range(4)]
+    left, right = f.app(f.const("d"), *vs), g(f, f.app(f.const("K4"), *vs))
+    f.axiom("given%d" % i, f.app(f.const("P"), left, f.a))
+    f.define("then%d" % i, f.app(f.const("P"), right, f.a), f.const("given%d" % i))
+save(f, "inside_many", True, "")
+
+# Copies of a few arguments: the last one must not get lost.
+for n in (4, 5, 8, 9):
+    f = start(recursors=True)
+    f.axiom("N", f.pi(*[f.A] * (n + 1), f.A))
+    args = [f.a] * (n - 1) + [f.b]
+    for ok in (True, False):
+        g1 = copied(f)
+        left = g1.app(g1.lam(g1.pi(g1.A, g1.A), g1.app(g1.var(0), g1.a)), g1.app(g1.const("N"), *args))
+        equal(g1, left, g1.app(g1.const("N"), *(args if ok else [g1.a] * n), g1.a))
+        save(g1, "append_%d" % n, ok, "the last argument of a partial application")
+        # a motive and n - 1 minor premises
+        g2 = copied(f)
+        E = g2.const("E")
+        block(g2, [("E", g2.type, [("E.c%d" % i, E, 0) for i in range(n - 1)])])
+        rec = g2.app(g2.const("E.rec", g2.lit(1)), g2.lam(E, g2.A), *[g2.a] * (n - 2), g2.b, g2.const("E.c%d" % (n - 2)))
+        equal(g2, rec, g2.b if ok else g2.a)
+        save(g2, "minor_%d" % n, ok, "the last minor premise")
+
+# d.{u1, .., un} is k at one of its levels: another level must not stand for it.
+for n in (2, 3, 5):
+    for i in (0, n - 1):
+        for shape in ("plain", "succ", "list"):
+            f0 = start()
+            names = ["u%d" % j for j in range(n)]
+            many = shape == "list"
+            f0.axiom("k", f0.A, names if many else ["u"])
+            us = [f0.param(x) for x in names]
+            at = lambda f, l: [f.put("il", {"succ": l})] if shape == "succ" else [l]
+            # the list has them the other way round
+            f0.define("d", f0.A, f0.const("k", *(reversed(us) if many else at(f0, us[i]))), names)
+            for ok in (True, False):
+                f = copied(f0)
+                levels = [f.lit(j + 1) for j in range(n)]
+                got = f.const("d", *levels)
+                if many:
+                    want = list(reversed(levels))
+                    if not ok:
+                        want[i] = levels[i]
+                else:
+                    want = at(f, levels[i if ok else n - 1 - i])
+                equal(f, got, f.const("k", *want))
+                save(f, "level_%s_%d_%d" % (shape, n, i), ok, "another level of the list")

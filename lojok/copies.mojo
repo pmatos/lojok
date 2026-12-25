@@ -12,13 +12,13 @@ Diesis (github.com/michaelreaton/Diesis, Apache-2.0) names its loaded terms
 like this. Only the idea is from there.
 """
 
-from std.bit import pop_count
+from std.bit import count_trailing_zeros, pop_count, rotate_bits_left
 from std.sys import CompilationTarget
 from std.sys._assembly import inlined_assembly
 
 from lojok.io import release, release_pages, reserve
 from lojok.level import SPtr
-from lojok.store import node_ptr, NODE_STEP, FIRST_NODE, MAX_NODES, KIND_BITS, node_number, E_APP, E_BVAR, E_LAM, E_PI, E_PROJ, E_LET, MASK_WIDE, Masks, Reps, NONE, _LBR_SHIFT
+from lojok.store import node_ptr, NODE_STEP, FIRST_NODE, MAX_NODES, KIND_BITS, node_number, E_APP, E_BVAR, E_LAM, E_PI, E_PROJ, E_LET, MASK_WIDE, Masks, Reps, NONE, _LBR_SHIFT, COPIES_LOG2, PARTS_AT, copies_bytes
 
 comptime U64s = Pointer[UInt64, MutUntrackedOrigin]
 
@@ -44,9 +44,9 @@ def ranks(x: UInt64, m: UInt64) -> UInt64:
 # the kind of a node, in two bits of its first part that are free there: a
 # rank among at most 31 variables is below 2^31, and the second lowest bit of
 # a node's id is 0. An application has neither.
-comptime _BINDER: UInt64 = 1 << 31
+comptime _LAM: UInt64 = 1 << 31
 comptime _PI: UInt64 = 1 << 33
-comptime _PROJ: UInt64 = 1 << 33
+comptime _PROJ: UInt64 = _LAM | _PI
 
 
 def open_copies(s: SPtr, n: Int) raises:
@@ -55,15 +55,26 @@ def open_copies(s: SPtr, n: Int) raises:
     var k = 10
     while (1 << k) <= n:
         k += 1
-    s[].cp_tab = U64s(unsafe_from_address=reserve(24 << k))
+    if k > COPIES_LOG2:
+        raise Error("too many expressions")
+    s[].cp_tab = U64s(unsafe_from_address=reserve(copies_bytes(k)))
     s[].cp_log2 = k
     s[].cp_done = FIRST_NODE
 
 
 def close_copies(s: SPtr):
     if s[].cp_log2 > 0:
-        release(Int(s[].cp_tab), 24 << s[].cp_log2)
+        release(Int(s[].cp_tab), copies_bytes(s[].cp_log2))
         s[].cp_log2 = 0
+
+
+@always_inline
+def _marked[mark: UInt64](part: UInt64) -> UInt64:
+    """part | mark, for one bit in one instruction."""
+    comptime if CompilationTarget._has_feature["sse4.2"]():
+        return inlined_assembly["btsq $2, $0", UInt64, constraints="=r,0,i,~{flags}", has_side_effect=False](part, count_trailing_zeros(mark))
+    else:
+        return part | mark
 
 
 struct CopyTable(TrivialRegisterPassable):
@@ -71,48 +82,62 @@ struct CopyTable(TrivialRegisterPassable):
     holds both parts of a node, which say all about it but its numbering, and
     the first node with these parts. A part is an operand's first node and the
     variables that the operand reads, counted among the ones that the node reads.
-    A node is in the high half of its word."""
+    The nodes lie at the start of the memory and the parts from PARTS_AT on, so
+    that one index reaches both."""
 
-    var places: Pointer[UInt8, MutUntrackedOrigin]
-    """24 bytes for each place: the parts and the node, 0 in a free one."""
+    var parts: Pointer[UInt8, MutUntrackedOrigin]
     var mask: UInt64
-    """The bits of 8 times the number of a place."""
-    var room: Int
-    """The table must grow before it holds this node."""
+    """The bits of 4 times the number of a place."""
 
     @always_inline
     def __init__(out self, s: SPtr):
-        self.places = s[].cp_tab.unsafe_bitcast[UInt8]()
-        self.mask = (UInt64(8) << UInt64(s[].cp_log2)) - 8
-        self.room = (1 << s[].cp_log2) - 110
+        self.parts = s[].cp_tab.unsafe_bitcast[UInt8]().unsafe_offset(PARTS_AT)
+        self.mask = (UInt64(4) << UInt64(s[].cp_log2)) - 4
 
     @always_inline
-    def first(self, e: UInt64, pa: UInt64, pb: UInt64) -> UInt64:
+    def first(self, e: UInt32, pa: UInt64, pb: UInt64) -> UInt32:
         """The first node with these parts, which is e if there is none yet."""
         var h: UInt64
         comptime if CompilationTarget._has_feature["sse4.2"]():
             # crc32 starts from 32 bits: the first operand's node will do, as
-            # the variables that it reads seldom make a difference
-            h = inlined_assembly["crc32q $1, $0", UInt64, constraints="=r,r,0", has_side_effect=False](pb, pa >> 32)
+            # the variables that it reads seldom make a difference. The
+            # rotation brings it there without a copy of pa.
+            h = inlined_assembly["crc32q $1, $0", UInt64, constraints="=r,r,0", has_side_effect=False](pb, rotate_bits_left[32](pa))
         else:
             h = (((pa * 0x9E3779B97F4A7C15) ^ pb) * 0xBF58476D1CE4E5B9) >> 24
         h &= self.mask
-        while True:
-            var t = self.places.unsafe_offset(3 * h).unsafe_bitcast[UInt64]()
-            if t[unsafe_offset=0] == pa and t[unsafe_offset=1] == pb:
-                return t[unsafe_offset=2]
-            if t[unsafe_offset=2] == 0:
-                t[unsafe_offset=0] = pa
-                t[unsafe_offset=1] = pb
-                t[unsafe_offset=2] = e
-                return e
-            h = (h + 8) & self.mask
+        # The first place on its own: a loop from there would keep a copy of h.
+        if self._holds(h, pa, pb):
+            return self._node(h)[]
+        if self._node(h)[] != 0:
+            while True:
+                h = (h + 4) & self.mask
+                if self._holds(h, pa, pb):
+                    return self._node(h)[]
+                if self._node(h)[] == 0:
+                    break
+        var t = self.parts.unsafe_offset(4 * h).unsafe_bitcast[UInt64]()
+        t[unsafe_offset=0] = pa
+        t[unsafe_offset=1] = pb
+        self._node(h)[] = e
+        return e
 
     @always_inline
-    def first_binder(self, e: UInt64, is_pi: Bool, pa: UInt64, pb: UInt64) -> UInt64:
+    def _holds(self, h: UInt64, pa: UInt64, pb: UInt64) -> Bool:
+        """Whether the place h has these parts."""
+        var t = self.parts.unsafe_offset(4 * h).unsafe_bitcast[UInt64]()
+        return t[unsafe_offset=0] == pa and t[unsafe_offset=1] == pb
+
+    @always_inline
+    def _node(self, h: UInt64) -> Pointer[UInt32, MutUntrackedOrigin]:
+        """The node at the place h, 0 for none."""
+        return self.parts.unsafe_offset(Int(h)).unsafe_offset(-PARTS_AT).unsafe_bitcast[UInt32]()
+
+    @always_inline
+    def first_binder(self, e: UInt32, is_pi: Bool, pa: UInt64, pb: UInt64) -> UInt32:
         """`first` for a lambda or Pi e with type part pa and body part pb. Its
         own variable is the body's first."""
-        return self.first(e, pa | _BINDER | UInt64(Int(is_pi)) * _PI, pb)
+        return self.first(e, _marked[_PI](pa) if is_pi else _marked[_LAM](pa), pb)
 
     @always_inline
     def fill(self, i: Int):
@@ -120,7 +145,7 @@ struct CopyTable(TrivialRegisterPassable):
         comptime masks = Masks()
         comptime reps = Reps()
         var m = masks[unsafe_offset=i]
-        var r = UInt64(i) << 32
+        var r = UInt32(i)
         # The loader has merged equal closed nodes, the mask of a node that
         # reads past variable 62 is not exact, and a rank has 31 bits, one of
         # them for the variable of a binder.
@@ -138,8 +163,8 @@ struct CopyTable(TrivialRegisterPassable):
             elif kd == E_PROJ:
                 r = self.first(r, _part(a, m) | _PROJ, w1)
             elif kd == E_BVAR:
-                r = self.first(r, _BINDER | _PROJ, 0xFFFF_FFFF_FFFF_FFFF)
-        reps[unsafe_offset=i] = UInt32(r >> 32)
+                r = self.first(r, _PROJ, 0xFFFF_FFFF_FFFF_FFFF)
+        reps[unsafe_offset=i] = r
 
 
 @always_inline

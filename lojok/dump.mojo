@@ -7,7 +7,7 @@ Hashes are the store's structural hashes in hex.
 """
 
 from lojok.env import Env, D_DEF, D_THM, D_OPAQUE, D_INDUCT, D_CTOR, D_REC, D_QUOT
-from lojok.store import Store, node_id, node_number, NONE, KIND_BITS, E_APP, E_LAM, E_PI, E_LET, E_PROJ, F_INHERITED, mix, fold
+from lojok.store import Store, node_id, node_number, NONE, KIND_BITS, E_APP, E_LAM, E_PI, E_LET, E_PROJ, F_INHERITED, F_NONDEP, mix, fold
 
 def _kind(k: UInt8) -> String:
     if k == 0:
@@ -53,7 +53,7 @@ def _info_digests(store: Store) -> List[UInt32]:
         var x = store.node(e)
         var k = x.info & KIND_BITS
         # an application's own flags count its uses
-        var flags = store.flags(e) & (F_INHERITED if k == E_APP else ~UInt32(0))
+        var flags = store.flags(e) & (F_INHERITED | (F_NONDEP if k == E_LET else 0))
         var h = mix(UInt64(store.hash(e)), UInt64(flags | store.lbr(e) << 7))
         if k == E_APP or k == E_LAM or k == E_PI:
             h = mix(mix(h, UInt64(ih[node_number(Int(x.a))])), UInt64(ih[node_number(Int(x.b))]))

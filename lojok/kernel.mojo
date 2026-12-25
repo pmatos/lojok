@@ -136,6 +136,10 @@ struct TypeChecker(Movable):
     """Set when the check read inductive metadata that replay never
     verifies (numIndices, isRec). A failure after that is not trusted."""
     var forward_refs: Int
+    var refused: Int
+    """The declaration that the fast engine did not accept in
+    lojok.check._accept_plain, or -1, and why."""
+    var refused_why: String
     var lps: List[UInt32]
     var check_lps: Bool
     var fv_type: List[UInt32]
@@ -258,6 +262,9 @@ struct TypeChecker(Movable):
     waits until the block is published (see check._publish_block)."""
     var deferred_rules: Bool
     """The rules of these recursors wait as well."""
+    var rules_of: UInt32
+    """The published recursor whose rules are being checked, or NONE. The
+    current item is then the end of its block, not a record of it."""
     var quick: Bool
     """Try lojok.quick on inductive blocks (LOJOK_X_QUICK=0 turns it off)."""
     var ll_zero: UInt32
@@ -284,6 +291,8 @@ struct TypeChecker(Movable):
         self.reason = String()
         self.read_unverified = False
         self.forward_refs = 0
+        self.refused = -1
+        self.refused_why = String()
         self.lps = List[UInt32]()
         self.check_lps = False
         self.fv_type = List[UInt32]()
@@ -382,6 +391,7 @@ struct TypeChecker(Movable):
         self.fast_log = False
         self.deferred_recs = List[UInt32]()
         self.deferred_rules = False
+        self.rules_of = NONE
         self.quick = getenv("LOJOK_X_QUICK") != "0"
         var zero = List[UInt32]()
         zero.append(0)
@@ -451,9 +461,11 @@ struct TypeChecker(Movable):
         self.vactive = False
         # which hits a sampled verification picks depends only on the item,
         # not on the items this checker happened to check before
-        self.vseen = Int(cur) % self.verify_every
+        if self.verify:
+            self.vseen = Int(cur) % self.verify_every
         self.deferred_recs.clear()
         self.deferred_rules = False
+        self.rules_of = NONE
         self.occ_len = -1
         self.clear_caches()
 
@@ -507,10 +519,11 @@ struct TypeChecker(Movable):
         what replay replays before adding it: a declaration's type and
         value, or a block's types and constructor types."""
         var env = self.env
-        if self.uses_at != self.cur:
-            self.uses_at = self.cur
+        var item = self.cur if self.rules_of == NONE else self.rules_of
+        if self.uses_at != item:
+            self.uses_at = item
             self.uses_blocks.clear()
-            var d = env[].decls[Int(self.cur)]
+            var d = env[].decls[Int(item)]
             var stack = List[UInt32](capacity=32)
             if d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC:
                 for j in range(env[].n_file):
@@ -603,6 +616,11 @@ struct TypeChecker(Movable):
         if i > self.cur:
             self.forward_refs += 1
             self.unsupported("reference to a later declaration")
+        if len(self.env[].done) > 0:
+            # a block's own recursors are checked right after the block is done
+            var ok = self.env[].done[Int(i)] if d.block == NONE else self.env[].block_ok[Int(d.block)]
+            if not ok:
+                self.unsupported("reference to a declaration that is not checked yet")
         return i
 
     def is_quot_name(self, name: UInt32) -> Bool:

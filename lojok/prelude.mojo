@@ -338,7 +338,7 @@ struct Digester(Movable):
         var x = n
         while x != 0:
             ref nm = self.s[].nm[]
-            if nm.n_kind[Int(x)] == N_NUM:
+            if nm.recs[Int(x)].kind == N_NUM:
                 self._byte(2)
                 var t = nm.num_text(nm.num(Int(x)))
                 self._u32(UInt32(t.byte_length()))
@@ -346,12 +346,12 @@ struct Digester(Movable):
                     self.out.append(c)
             else:
                 self._byte(1)
-                var o = Int(nm.n_off[Int(x)])
-                var n_ = Int(nm.n_len[Int(x)])
+                var o = Int(nm.recs[Int(x)].off)
+                var n_ = Int(nm.recs[Int(x)].len)
                 self._u32(UInt32(n_))
                 for i in range(n_):
                     self.out.append(nm.n_bytes[o + i])
-            x = nm.n_parent[Int(x)]
+            x = nm.recs[Int(x)].parent
         self._byte(0)
 
     def _level(mut self, l: UInt32, depth: Int):

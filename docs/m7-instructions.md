@@ -63,6 +63,97 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Comparisons, levels and bookkeeping on 2026-12-24
+
+The same reading of machine code as in the next section, for the parts that compare and
+unfold, and for what surrounds a declaration. Counts by DynamoRIO with a
+retrained profile, in the order of names. "Before" already has the order of
+names and the faster inductive types.
+
+| File | before | now | |
+|---|---:|---:|---:|
+| Mathlib | 79.11 G | 74.45 G | −5.9% |
+| p100k, the first part of mathlib | 8.34 G | 7.82 G | −6.2% |
+| m2, a slice of mathlib | 3.85 G | 3.61 G | −6.4% |
+
+- **The record of a name knows more.** `NRec` keeps what a comparison or an
+  unfolding looks up next: which arguments count (`mask`), that an
+  application is never a proof (`no_proof`), that a definition is a
+  projection function (`pj`) or has no field to take. One lookup of the head
+  (`_head`) then serves the whole step.
+- **Argument lists are compared four at a time** (`_args_eq`), with the mask
+  shifted along. Items past 63 always count.
+- **Plain declarations are accepted without copies.** For an axiom, a
+  definition, a theorem or an opaque constant that the fast engine accepts,
+  `_accept_plain` replaces `_check_item`. Everything else, and every refusal,
+  takes the usual way, which reports the reason.
+- **Every entry point names the constant address.** Two that came in with the
+  inductive types reached the checker by a stored address, so that LLVM kept
+  `self` in a register everywhere. That alone cost 1.7%.
+- **Short lists of levels** are found by their items (`listtab`), a Pi into a
+  proposition skips the maximum over its binders, and a parameter inside a
+  level needs no call.
+- The names for `scripts/call_conventions.py` were chosen again (0.3%).
+
+Twelve mistakes were planted in the new shortcuts, one at a time. Two that
+accepted wrong proofs passed the fixtures of that time: losing the last one of
+five copied arguments, and taking the first level of a list for every
+parameter. `tests/compare` has `append_*`, `minor_*` and `level_*` against
+them now, and catches four more. The other six can't change a verdict: masks
+for another number of arguments only compare more than needed, whether an
+application may be a proof doesn't depend on how many arguments it has, one
+only trims less, and in `_accept_plain` a refusal is always decided again.
+
+### All changes of the night to 2026-12-25 together
+
+Several rounds that were counted on their own went in together: the reader
+(`docs/m1-loader.md`), comparisons, the order of names, universe parameters as
+a set, very large numbers and the keys below. With one retrained profile, by
+DynamoRIO:
+
+| File | main (58a115e) | now | |
+|---|---:|---:|---:|
+| Mathlib | 79.02 G | 65.52 G | −17.1% |
+| Init | 4.53 G | 3.85 G | −14.9% |
+| m2, a slice of mathlib | 3.75 G | 3.19 G | −15.0% |
+
+Peak memory on mathlib is 10.0 GB, and a run on one CPU takes 84 seconds here.
+
+`scripts/call_conventions.py` has to be chosen again after every larger
+change: the best list for one of the parts alone took 0.6% more on the whole.
+
+### Keys that ask less of a term on 2026-12-25
+
+A lookup in `evtab` or `inftab` first asked whether the term names a universe
+parameter, and left the substitution and the set of parameters out of the key
+if not. Now only closed terms are asked (`_eval_node`, `_arg`, `_head_type`,
+`infer`). A term with variables always has both in its key: hardly any is met
+again under another substitution, and the question cost more than the lookups
+it saved. Together with a few smaller cuts that is 1.3% less on m2.
+
+Later that night the key of `evtab` was turned around: the environment and the
+substitution come first (`_ctx`), because all parts of an application share
+them, and the node second. The test for up to four variables, the walk through
+an environment and the first argument of an application lost tests that never
+decided anything, and new environments and values are made without a stack
+frame (`_push_on`, `_mk_on`). That is another 2.3% on m2.
+
+- Keeping only the set of parameters out of the key of an open term without
+  any, as before, takes 0.4% more on mathlib.
+- An application's head is the first node with `SHARED_INFO`. Every node that
+  is no application has that flag (`Store._info`).
+- Tried without a gain: small applications that skip `evtab`, the types of
+  locals in the value's record, a shorter hash for `evp`, the growing of the
+  environments as a tail call, 48 settings of llc, and the thresholds of
+  LLVM's inliner and phi folding.
+
+Nine mistakes were planted in these keys, one at a time. Four of them passed
+`tests/keys` and `tests/levels`: an open term that loses its substitution, and
+the types of open terms or of arguments that are found again in a declaration
+without the parameter. `level_value_*` and `level_check_*` in `tests/keys` catch them now.
+The ninth, an argument's type without the substitution in its key, can't
+change anything, because terms are only checked under the empty one.
+
 ### Fewer instructions for each step on 2026-12-24
 
 The engine takes the same steps as before on every file. This round only made
@@ -121,7 +212,8 @@ and `preserve_most`.
 A few hazards for later changes. The ids of environments go past 2^31, so no
 tag fits in their top bit: tables that need one add a small number to the id,
 which no other environment has. The caches with `TERMS` take an all-zero slot
-for empty, so their first key must never be 0. A hash of 32 bits by one crc32
+for empty, so one of their keys must be a number that is never 0, such as a
+node's. A hash of 32 bits by one crc32
 step (`LOW2`) spreads badly when the first key is below 2^32.
 
 ### Proofs under many binders on 2026-12-24
@@ -267,6 +359,65 @@ when a rule fires. It turned more operations into numbers at once, but terms
 that differ only in how far they are computed were no longer shared, and
 Keccak-256 H2-0 rose from 584 M to 861 M.
 
+### The order of names on 2026-12-24
+
+| Mathlib, DynamoRIO's count | Instructions |
+|---|---:|
+| Before | 107.11 G |
+| Checked in the order of names | 104.69 G |
+| and small terms without an environment | 104.15 G |
+
+Each row has its own profile, trained on m2. These counts are from
+before the compiled rules (below) and the change for proofs under many
+binders (above). With those it is 102.93 G, and 105.88 G without this section's changes.
+
+**Order.** Declarations of one namespace share more work than neighbours in
+the file, which stand where something first needed them. So at `-j 1` a file
+with 65,536 items or more is checked along the tree of names, as
+[Diesis](https://github.com/michaelreaton/Diesis) (Apache-2.0) does; only the
+idea is from there. Every item still comes after all it uses. The code is in
+`lojok/order.mojo`:
+
+- Each item gets a key: a sweep over the names, then the namespace around that
+  of the declaration. Its sweep is the last one of all it uses, or the next one
+  if its namespace comes before that of something it uses there. So its key is
+  never less than theirs, and a stable sort by the keys is an order in which
+  everything comes after what it uses.
+- The loader keeps for each node the greatest key of the constants in it, which
+  takes three instructions for each application or binder and 4 bytes until the
+  file is read. An item's key comes from its type and value alone.
+- The first 4,096 items stay in file order, and so does everything up to the
+  last declaration that literals and the quotient need, as terms use those
+  without naming them.
+- A constant that is not declared yet where it is met has to be one of the
+  block that comes next. Any other such file is checked in file order.
+
+The keys only choose an order. That nothing uses an unchecked declaration
+rests on `TypeChecker.find_const`, which every engine asks before it uses a
+declaration for the first time: it finds none that is not checked yet. Each
+fact in a cache then follows from declarations that were checked before it was
+made. If anything does not pass, the program starts again in file order
+(`LOJOK_ORDER=file`), so verdicts and messages stay those of file order, and a
+file that is rejected or declined can take up to twice as long.
+
+Without a profile, on mathlib, the order saves 3.0% of all instructions when
+it is worked out beforehand, and 2.35% with the cost of working it out. Ready
+items along the tree of names, taken with the full dependencies, would save
+3.2%. Grouping by top-level namespace, by the declaration's own namespace or by
+place in the tree was no better. Depth first by dependencies saves nothing
+(see "Reordering in lojok" below). Small files gain nothing: m2 takes 0.4%
+more.
+
+**Small terms without an environment.** Inside a term of up to four variables
+the values of all terms within it are found from those four, in a vector
+register: a term's variables are among its parent's, so `pext` and one byte
+shuffle give the child's values. Such terms need no environment and no entry
+in the table of environments. The verify build does the same and compares each
+value with the one from an environment.
+
+`scripts/compare_orders.py` compares verdict and message in both orders. It
+finds no difference in tests/, and no accepted file there is checked twice.
+
 ### Longer sessions on 2026-12-23
 
 A count of every table's lookups, misses and probes on mathlib at `-j 1`
@@ -317,6 +468,41 @@ description in the arena. Its other ideas on that list give nothing here:
   large bitwise operations. Multiplying large numbers is 0.6%.
 - Exact keys for comparisons, and keys for short substitutions without a copy:
   lojok has both. A substitution's levels are compared in place.
+
+### Universe parameters as a set on 2026-12-24
+
+A checked type or a value of a term with universe parameters holds for every
+declaration that declares them, because a level names its parameter. These
+entries carry the number of the declaration's parameter list, so a theorem over
+`u v` did not find those of one over `v u`, and with more than four names it
+did not even find those of the same list elsewhere. They now carry the number
+of the set of names: the list is sorted, and `_longer_list` gives each longer
+list a number from the shorter one and the name. Mathlib went from 79.30 to
+77.91 G by DynamoRIO (1.8% less), the slice m2 only 1.0%.
+
+- A substitution of levels for parameters goes by position. `sub` therefore
+  keeps the number of the list in the declared order (`lparams_id`). With the
+  number of the set there, `params_order_4_0_wrong` in `tests/keys` is accepted.
+- `params_order_*`, `params_const_*` and `params_sorts_*` cover other orders,
+  and sets with a name more, a name fewer and another name. Six planted
+  mistakes are each caught by one of these or by the older `params_*` files.
+- Best cases that were counted: ignoring the parameters altogether, which is
+  unsound, gives 77.62 G with the plain profile. Sharing across different sets
+  as long as the names are common ones gives 77.36 G, but it needs a cheap way
+  to know which parameters a term mentions, and there are no bits left for that.
+- Tried again on the faster engine and dropped: types found by the values of
+  the variables (m2 0.8% more), sessions 1.6 times as long (mathlib 1.1% more),
+  failed comparisons kept for a session (m2 0.1% more), closures of one body
+  compared by the values it reads (p100k 0.06% less).
+
+### Very large numbers on 2026-12-25
+
+A profile of all of mathlib showed a cost that none of the slices has: about
+1% went to a few thousand numbers with over a thousand limbs each. Every limb
+was copied on its own into the checker's store (9 instructions), and a carry or
+borrow through a long run of ones or zeros took 10 per limb. Copies, equality
+and such runs now go through 8 or 16 limbs at a time. Mathlib went from 76.35 to
+75.91 G by DynamoRIO; the slices stay as they were.
 
 ### Compiled rules on 2026-12-24
 
@@ -1307,8 +1493,8 @@ nano-lean was measured here with its features turned off one at a time:
 
 ### Reordering in lojok (removed on 2026-12-23)
 
-Since the fifth round lojok always checks in file order. This section
-describes what it did before.
+This section describes what lojok did before the fifth round. Since
+2026-12-24 it uses another order (see "The order of names" above).
 
 At `-j 1` lojok checked the items (declarations, blocks, the quotient)
 in a dependency order (`LOJOK_REORDER=0` restored file order) and then absorbed their outcomes in file order, so

@@ -263,11 +263,23 @@ is made twice. The rest led to new tests and to a wider verify mode:
   `LOJOK_FAST_VERIFY_RULES=1` compares each use with plain unfolding, and
   `scripts/check_fixtures.sh` does so in a build that derives a rule at the
   first unfolding (`-D LOJOK_HOT=1`).
+- **Universe parameters.** A recomputed type is not checked, so the modes did
+  not see a term taken over from a declaration with a parameter that this one
+  lacks. Since 2026-12-25 every `--verify-*` run also goes through each
+  accepted term itself and looks for such parameters.
 - **`LOJOK_X_HASH=N`** keeps N bits of every record hash in a `--verify-*`
   run, so that unequal records meet all the time and a comparison that is
   missing shows. With `LOJOK_X_SESSION=6` nearly every declaration also
   starts a session. `scripts/check_fixtures.sh` runs the cache tests this
   way, and CI runs that script.
+  Argument lists are covered too: a known list is compared once more, item
+  by item, with the one it is to stand for.
+- **Types of copied terms (`infp`)** are found by a node and an exact key
+  together. In the verifying copy the node alone chooses the slot, so that
+  entries that differ only in the second key meet. The files `type_level_*`
+  in `tests/keys` need the right one of two such entries, and
+  `first_argument_*` and `last_argument_*` need argument lists that differ
+  in one argument to stay apart.
 - **`-D LOJOK_SMALL=13`** builds lojok with lossy caches 8,192 times
   smaller, whose entries meet far more often. With `--verify-shallow 1` a
   file of 60 MB then finds, in 2 seconds, eight faults in keys that nothing

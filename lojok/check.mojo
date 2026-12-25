@@ -27,10 +27,11 @@ from lojok.env import (
 from lojok.expr import expr_eq, expr_eq_known, show
 from lojok.fast import FastChecker, TPtr, env_int, fast_check_decl, fast_check_term
 from lojok.memo import Memo
-from lojok.io import monotonic_ns, thread_cpu_ns
+from lojok.io import monotonic_ns, restart, thread_cpu_ns
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr
 from lojok.level import SPtr
+from lojok.order import IN_FILE_ORDER, names_order
 from lojok.prelude import inspect
 from lojok.quick import quick_block
 from lojok.quot import add_quot, check_quot
@@ -518,6 +519,7 @@ def _check_rules(mut tc: TypeChecker, j: Int, end: Int) raises:
     for r in range(Int(e.list_len)):
         var rhs = tc.rule(e, r)[2]
         tc.begin(UInt32(end), lps)
+        tc.rules_of = UInt32(j)
         var accepted = False
         try:
             fast_check_term(tc, e, rhs)
@@ -528,6 +530,7 @@ def _check_rules(mut tc: TypeChecker, j: Int, end: Int) raises:
         if accepted and tc.engine == 1:
             continue
         tc.begin(UInt32(end), lps)
+        tc.rules_of = UInt32(j)
         _ = tc.check(rhs)
 
 
@@ -594,6 +597,8 @@ def _check_decl_fast(mut tc: TypeChecker, d: Decl, i: Int) raises -> Int:
     var accepted = False
     var why = String()
     try:
+        if tc.refused == i:
+            raise Error(tc.refused_why)
         fast_check_decl(tc, d)
         accepted = True
     except e:
@@ -1042,6 +1047,7 @@ def check_env(
                 return r^
         # only the sequential checker adds the generated constants the
         # export lacks, which some item uses: check again on one thread
+        env[].items.clear()
         return check_env(s, env, verify, trace, only, verify_every, vmode, verify_budget, 1, search)
     if tc.verify:
         res.cache_mismatches += bad_copies
@@ -1062,8 +1068,23 @@ def _check_seq[V: Bool](
     if tc.engine != 0:
         tc.fast = Int(fc)
     tc.persist = True
+    var order = List[UInt32]()
+    if not (trace or keep_going or sel.only.byte_length() > 0 or sel.blocks_only or sel.shard_n > 1) and len(env[].items) > 0:
+        order = names_order(env[], _literals_end(env, tc))
+        env[].done = List[Bool](length=n, fill=False)
+        if tc.fast_log:
+            print("in the order of names:", len(order), "items")
+    var in_names = len(order) > 0
+    var plain = in_names and not V and tc.engine == 1
+    var k = 0
     var i = 0
-    while i < n:
+    while k < len(order) if in_names else i < n:
+        if in_names:
+            i = Int(order[k])
+            k += 1
+        if plain and _accept_plain[V](tc, i, res):
+            env[].done[i] = True
+            continue
         var d = env[].decls[i]
         var next = i + 1
         var is_block = d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC
@@ -1080,13 +1101,86 @@ def _check_seq[V: Bool](
         if trace:
             print("check", i, s[].name_to_string(d.name), "nodes", s[].count)
         var o = _check_item(tc, i, next, d, False)
+        if in_names:
+            if o.status != OK:
+                if tc.fast_log:
+                    print("not in the order of names:", s[].name_to_string(d.name), o.err, o.reason)
+                return _in_file_order()
+            for j in range(i, next):
+                env[].done[j] = True
         _record(tc, d, o.status, block_status, quot_status)
         if _absorb(res, o, s, d, i, next, keep_going, failures):
             return res^
         i = next
     if tc.fast_log:
         fc[].report()
-    return _finish(res^, s, env, tc, block_status, quot_status, only_given, keep_going, failures)
+    var r = _finish(res^, s, env, tc, block_status, quot_status, only_given, keep_going, failures)
+    if in_names and r.verdict != 0:
+        return _in_file_order()
+    return r^
+
+
+@always_inline
+def _accept_plain[
+    V: Bool
+](mut tc: TypeChecker, i: Int, mut res: CheckResult) raises -> Bool:
+    """What _check_item and _absorb do for a definition, a theorem, an axiom
+    or an opaque constant that the fast engine accepts, without copies of the
+    record. False when the usual way has to decide."""
+    var s = tc.s
+    var fc = FastChecker[V, True].named(tc.fast)
+    var at = Pointer[Decl, MutUntrackedOrigin](unsafe_from_address=Int(tc.env[].decls.unsafe_ptr().unsafe_offset(i)))
+    ref d = at[]
+    comptime assert D_AXIOM == 0 and D_DEF == 1 and D_THM == 2 and D_OPAQUE == 3
+    if d.kind > D_OPAQUE or d.safety != SAFE or _is_quot_part(tc, d, i):
+        return False
+    var mark = s[].mark()
+    var nat0 = tc.nat_ops
+    var big0 = tc.nat_big_ops
+    var fw0 = tc.forward_refs
+    tc.begin_decl(UInt32(i), d)
+    var ok = fc[].passes(at)
+    if not ok:
+        tc.refused = i
+        tc.refused_why = fc[].why
+    ok = ok and not tc.unknown
+    var nodes = s[].count - mark.count
+    s[].reset(mark)
+    if not ok:
+        tc.nat_ops = nat0
+        tc.nat_big_ops = big0
+        tc.forward_refs = fw0
+        return False
+    if nodes > 0 and nodes // NODE_STEP > res.peak_nodes:
+        res.peak_nodes = nodes // NODE_STEP
+        res.peak_decl = s[].name_to_string(d.name)
+    res.checked += 1
+    res.fast_accepts += 1
+    res.nat_ops += tc.nat_ops - nat0
+    res.nat_big_ops += tc.nat_big_ops - big0
+    res.forward_refs += tc.forward_refs - fw0
+    return True
+
+
+def _literals_end(env: EPtr, tc: TypeChecker) -> Int:
+    """The end of the records that literals and the quotient need, which no
+    term has to name."""
+    ref p = env[].prelude
+    var end = 0
+    for at in [p.nat_at, p.str_at, p.bytes_at, tc.quot_index]:
+        if at != NONE:
+            end = max(end, Int(at) + 1)
+    return end
+
+
+def _in_file_order() -> CheckResult:
+    """Start the program again in file order: only that decides whether to
+    accept a file in which something does not pass in the order of names."""
+    restart(IN_FILE_ORDER)
+    var res = CheckResult()
+    res.verdict = 2
+    res.message = "cannot start again to check in file order"
+    return res^
 
 
 def _finish(

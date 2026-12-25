@@ -72,7 +72,8 @@ These are not negotiable. A false accept is the worst possible outcome.
 ## Parallelism rules
 
 - The verdict is the first failing declaration in file order. It must not depend on the thread count or on scheduling.
-- Items are checked in file order, at `-j N` by each worker within its share. Cached facts flow only forward: a cache entry made while checking declaration N may only serve declarations after N, or N itself. (Until 2026-12-23 `-j 1` used a dependency order, because the user ruled on 2026-11-27 that speed matters more than file order. It no longer saves anything.)
+- At `-j N` each worker checks the items of its share in file order. At `-j 1` a file with 65,536 items or more is checked in the order of names (`lojok/order.mojo`), in which every item comes after all it uses. `find_const` finds no declaration that has not been checked, whatever the order says. If anything does not pass, lojok starts again in file order, so the verdict and the message are always those of file order.
+- Cached facts flow only forward: a cache entry made while checking an item may only serve items that are checked after it, or that item itself.
 - The shared environment is immutable once published. Mutable state is per worker.
 - `ulimit -s` only sets the main thread's stack. Worker threads need an explicit stack size.
 - Every parallel feature has a `-j 1` mode, and CI compares verdicts between `-j 1` and `-j N`.
@@ -118,6 +119,7 @@ scripts/test_nat.py                 # big-number arithmetic vs Python's integers
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
 scripts/gen_prelude_tests.py        # rewrite tests/prelude
 scripts/gen_limit_tests.py          # rewrite tests/limits
+scripts/gen_order_tests.py tests/order  # rewrite tests/order
 scripts/check_fixtures.sh           # what CI runs: tracked fixtures, and the cache tests with every hit recomputed
 scripts/gen_key_tests.py tests/keys  # rewrite tests/keys
 scripts/gen_number_tests.py         # rewrite tests/numbers, proofs by computation on 64 and 128 bit numbers
@@ -133,6 +135,8 @@ scripts/diff_oracle.py PATH...      # verdicts vs leanchecker for the file's for
 scripts/gen_challenge.py [PROBLEM...]    # Lean Kernel Challenge examples -> tests/generated/challenge
 scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecker v4.37.0
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included
+scripts/compare_orders.py [PATH...] # the order of names vs file order: verdicts and messages
+LOJOK_ORDER=file build/lojok FILE   # check in file order; `names` forces the order of names on small files
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`
 scripts/cleanroom.sh [ARENA_REV]    # build HEAD in Ubuntu 22.04 + the arena's nix shell
 scripts/arena_baseline.py           # the arena numbers we compete against

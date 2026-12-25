@@ -139,8 +139,19 @@ def _chain(mut next: UInt64, t: Track) raises:
 
 
 @always_inline
-def _map(m: List[UInt32], id: UInt32) -> UInt32:
-    return m.unsafe_get(Int(id))
+def _place(i: UInt32, n: Int) raises -> Int:
+    """i, an index below n that a node holds until its chunk is committed. In a
+    damaged file a chunk may contain the id of another one's node and write
+    over it. The chain of ids shows that, but only after the first of the two
+    is committed."""
+    if Int(i) >= n:
+        raise Error("fallback")
+    return Int(i)
+
+
+@always_inline
+def _map(m: List[UInt32], id: UInt32) raises -> UInt32:
+    return m.unsafe_get(_place(id, len(m)))
 
 
 struct _Commit:
@@ -223,8 +234,9 @@ struct _Commit:
         for k in range(len(c.c_fix_const)):
             var e = Int(c.c_fix_const[k])
             var x = st[].node(UInt32(e))
-            var o = Int(c.c_lists_off[Int(x.b)])
-            var len_ = Int(c.c_lists_len[Int(x.b)])
+            var i = _place(x.b, len(c.c_lists_off))
+            var o = Int(c.c_lists_off[i])
+            var len_ = Int(c.c_lists_len[i])
             self.lv.clear()
             for j in range(len_):
                 self.lv.append(_map(self.lm, c.c_lists[o + j]))
@@ -237,19 +249,21 @@ struct _Commit:
         for k in range(len(c.c_fix_nat)):
             var e = Int(c.c_fix_nat[k])
             var x = st[].node(UInt32(e))
-            var o = Int(c.c_nat_off[Int(x.a)])
+            var i = _place(x.a, len(c.c_nat_off))
+            var o = Int(c.c_nat_off[i])
             self.limbs.clear()
-            for j in range(Int(c.c_nat_len[Int(x.a)])):
+            for j in range(Int(c.c_nat_len[i])):
                 self.limbs.append(c.c_nat_limbs[o + j])
             st[].set_node(e, x.info, st[].nat_pool_add(self.limbs), x.b, x.c)
             _finish_node(st, e)
         for k in range(len(c.c_fix_str)):
             var e = Int(c.c_fix_str[k])
             var x = st[].node(UInt32(e))
-            var o = Int(c.c_str_off[Int(x.a)])
+            var i = _place(x.a, len(c.c_str_off))
+            var o = Int(c.c_str_off[i])
             var sp = Span[UInt8, ImmUntrackedOrigin](
                 unsafe_ptr=BytePtr(unsafe_from_address=Int(c.c_str_bytes.unsafe_ptr()) + o),
-                length=Int(c.c_str_len[Int(x.a)]),
+                length=Int(c.c_str_len[i]),
             )
             st[].set_node(e, x.info, st[].str_pool_add(sp), x.b, x.c)
             _finish_node(st, e)
@@ -367,7 +381,7 @@ def load_parallel(
     stats.phase_ns[0] = monotonic_ns() - t0
     _ = ctx.parsers  # keeps ctx and the flags alive while workers use them
     _ = len(parsers)
-    _ = len(tables.layouts)
+    _ = len(tables.by_len)
     _ = done[0]
     _ = abort[0]
     _ = ends[0]

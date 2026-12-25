@@ -80,37 +80,48 @@ instructions, an increase of 0.04%.
   64- or 128-byte window. One SIMD compare gives a mask of digit bytes,
   digit runs are found with bit scans, and separators are checked with
   8-byte compares. Digit runs become integers with SWAR arithmetic.
-- In format 3.2, ids equal node indexes, and runs of app, `lam`,
-  `forallE` and `const` lines go through `_node_lines`. Each id is compared
-  with the text of the expected one instead of being read. It stops at the
-  first line it does not know, which the other paths then read.
-- On CPUs with AVX2 and BMI2, `_term_lines` reads runs of app, `lam` and
-  `forallE` lines. A mask of the bytes that are not digits says how long
-  each number is, and its bits, packed together, pick a `Layout` from a
-  table: the text around the numbers, the greatest value of each byte, the
-  order that the digits need for the conversion, and where the line goes
-  on. One subtraction with a saturating comparison checks all bytes at
-  once, and all errors of a line are ORed into one test. An app line also
-  checks that another one follows, so that a run has one branch per line.
-  Numbers have at most 9 digits here, without leading zeros. The idea of
+- In format 3.2, ids equal node numbers, and `_node_lines` reads runs of
+  lines. Each term id is compared with the text of the expected one instead of
+  being read. It stops at the first line it does not know, which the other
+  paths then read.
+- On CPUs with AVX2 and BMI2, `_term_lines` is the loop for app, `lam`,
+  `forallE`, `const`, `letE`, `proj` and name lines, and `_node_lines` reads
+  theorems and definitions between two runs of it. A mask of the bytes above
+  '9' says where the numbers of a line end, and its bits, packed together, pick
+  a `Layout` from a table (`lines.mojo`): the least value of each byte and how
+  much larger it may be, the order that the digits need for the conversion, and
+  where the line goes on. One subtraction with a comparison checks all bytes at
+  once, and all errors of a line are ORed into one test. An app line also checks
+  that another one follows, so that a run has one branch per line. The idea of
   such a table is from Diesis (Apache-2.0).
-- `_const_line` keeps the level lists it met by their exact text, closing
-  bracket included, and `_name_lines` reads runs of names.
+- A line of another kind may pick any place in the tables, so all of them are
+  safe to read. Its bytes are still checked against the layout it picked.
+- App lines are read two at a time from an even id on, with one test and one
+  conversion for both. No id in the middle of a pair ends in 0, so the text
+  of the expected id needs no carry there.
+- The conversion takes 8 digits. A ninth is always 1 and comes in as a number
+  that is added (`Layout.add`), which only the variant `LONG` of the loop does.
+  So the tables for files with shorter ids must not accept 9 digits: the loop
+  would lose the first one and read another term.
+- `_name_line` reads names of printable ASCII without escapes, whose parent has
+  up to 8 digits (15 in the number of a numbered name). `_const_line` keeps the
+  level lists it met by their exact text, closing bracket included.
 - While reading, the loader also finds the copies among the nodes
-  (`copies.mojo`). A place in that table has 24 bytes: the two parts of a
-  node, which are compared in full, and its entry of `Store.rep_words`. An
-  entry is a 64-bit word with the first copy's node in the high half, which
-  goes into the parts without a shift. Once the file is read, `_pack_reps`
-  packs the words in place into `Store.reps`, 4 bytes per node.
-- A finished application has the bit `APP_INFO` in its info word, so that
-  one test tells whether a head is itself an application.
+  (`copies.mojo`). A place in that table holds both parts of a node, which are
+  compared in full, and the first node that has them. `Store.reps` keeps the
+  first copy of each node, 4 bytes for each.
+- What is no application always has the flag `SHARED_INFO` in its info word,
+  and so has an application that heads two others. One test tells whether the
+  uses of a head still have to be counted.
 - Every byte of a line must be checked by one of these steps. Two were
   missed at first: the opening brace of a `lam` line, and a zero byte
   before the closing bracket of a level list, which looked like the padding
   of the stored text. To test a change here, put many bytes at each
   position of each kind of line, in the middle of a file of over 100 lines
   (the loops leave the last 1,456 bytes to the other paths), and compare
-  with a version that reads one line at a time.
+  with a version that reads one line at a time. Do it with ids of every
+  length, 9 digits included: a loader that starts at a high id needs no large
+  file for that. The lost first digit was found so.
 - The fast paths find the line end themselves: a record must be followed
   by a newline or the end of the file. Only lines that reach the strict
   parser are scanned for their newline first.
@@ -129,7 +140,9 @@ file order as soon as each one is parsed:
    and that the chunk's references to earlier chunks are to ids already
    bound.
 2. It interns the chunk's names and levels.
-3. It patches the operands that refer to names, levels and literal pools.
+3. It patches the operands that refer to names, levels and literal pools. In a
+   damaged file a chunk may contain an id of another chunk and write over its
+   node, so each of these is checked against the size of its pool.
 4. It computes each node's info, in id order, with prefetching.
 5. It adds the chunk's declarations, which runs the duplicate check.
 
@@ -182,6 +195,9 @@ while loading continues.
   instructions) gives byte-identical dumps on every small test.
 - `scripts/diff_oracle.py` finds no disagreement with the official
   checker on `tests/loader` and the arena tests.
+- The `tests/loader/run_*` fixtures have one fault each in a line that the
+  loops above read. With the check for it taken out, the loader accepts the
+  file or crashes.
 
 ## Measurements
 
@@ -230,6 +246,43 @@ are the next targets if the load becomes significant next to checking.
 Against the tier 3 targets (under 395 G instructions and 26 s on mathlib),
 loading takes about 10% of the instruction budget (11% without AVX-512)
 and, provisionally, about 12% of the wall time.
+
+### What reading costs on 2026-12-24
+
+Reading takes 17 G to 18 G instructions of mathlib's 107 G, about a sixth, so
+that no reader could save more than that. 80% of the lines are app lines. One
+took about 100 instructions: 36 for the text, 30 for the node and the
+variables it reads, and 30 to find out whether it is a copy. Pairs of app
+lines, closed nodes entered as their own first copy without a search, and
+the loops above brought that to about 88.
+
+| Instructions, profile-guided, profile retrained for each | Before | After |
+|---|---:|---:|
+| mathlib, loading (`--only Nat.add`) | 18.82 G | 18.06 G |
+| mathlib | 107.03 G | 106.27 G |
+| the first 100,000 declarations of mathlib | 11.11 G | 11.01 G |
+
+These are counts by DynamoRIO, which are 3% to 5% below callgrind's.
+
+On 2026-12-25 the loop got shorter code for each line and took over names,
+constants, `letE`, `proj`, theorems and definitions, on top of the cheaper
+checking of the day before. Each profile was retrained:
+
+| Instructions | Before | After |
+|---|---:|---:|
+| mathlib | 79.5 G | 74.29 G |
+| the slice m2 of 6.2 M lines | 3,851 M | 3,594 M |
+
+What helped: constants of the loop loaded from its tables where they are used,
+so that they take no registers; rare calls that preserve the vector registers
+(`scripts/call_conventions.py`); the first place in the table of copies tried
+outside its loop; and no return to `run` for a name or a declaration. Each such
+return cost about 230 instructions.
+
+Tried without a gain: a counter and an argument count packed differently into
+the node's info word, so that a node is made with fewer operations. An
+estimate for text loops with AVX-512 is 7 instructions less per line, 0.5%
+of mathlib, for a second version of the loops and a choice at run time.
 
 ## Decisions
 

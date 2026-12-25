@@ -21,7 +21,8 @@ those take memory.
 from std.atomic import Atomic, Ordering
 from std.sys.intrinsics import prefetch
 
-from std.sys import exit
+from std.bit import byte_swap
+from std.sys import size_of, exit
 from std.memory import ArcPointer, bitcast
 
 from lojok.io import BytePtr, reserve, reserve_at, release, release_pages, drop_pages
@@ -88,6 +89,8 @@ comptime USED_INFO: UInt32 = 4 << _FLAG_SHIFT
 """In a loaded application: another application has it as its function. One
 more use makes it SHARED_INFO, and later ones are not counted."""
 comptime SHARED_INFO: UInt32 = 8 << _FLAG_SHIFT
+"""What is no application always has this flag, so one test finds the
+applications whose uses still count."""
 comptime MAX_LBR = (1 << 20) - 1
 comptime MASK_WIDE: UInt64 = 1 << 63
 comptime MASK_FAR: UInt64 = 0xF8 << 56
@@ -105,6 +108,13 @@ def is_head(kind: UInt8) -> Bool:
 def is_binder(kind: UInt8) -> Bool:
     """Whether it is a lambda or a Pi."""
     return (kind & 4) != 0
+
+
+@always_inline
+def binds(kind: UInt8) -> Bool:
+    """Whether it is a lambda, a Pi or a let."""
+    comptime assert E_LAM == 4 and E_PI == 5 and E_LET == 8 and E_APP < 4 and E_NAT > 8
+    return kind - E_LAM <= E_LET - E_LAM
 
 
 @always_inline
@@ -193,6 +203,18 @@ comptime Hashes = NodePart[UInt32, 24]
 comptime Reps = NodePart[UInt32, 28]
 
 
+comptime COPIES_LOG2 = 29
+"""The most places that the table of copies.mojo can have, as a power of 2."""
+comptime PARTS_AT = 4 << COPIES_LOG2
+"""Where its second part starts. An x86 address can hold this constant."""
+
+
+def copies_bytes(log2: Int) -> Int:
+    """The address space of that table with 2^log2 places: 4 bytes for each,
+    and 16 more from PARTS_AT on."""
+    return PARTS_AT + (16 << log2)
+
+
 @always_inline
 def node_id(number: Int) -> Int:
     """The id of the node of that number, counted from 0."""
@@ -201,7 +223,38 @@ def node_id(number: Int) -> Int:
 
 @always_inline
 def node_number(id: Int) -> Int:
-    return (id - FIRST_NODE) // NODE_STEP
+    comptime assert NODE_STEP == 4
+    return (id - FIRST_NODE) >> 2
+
+
+comptime KEYS_AT = 0x8000_0000
+"""In the place of the only checker of a process (FastChecker.claim), which is
+made once the file is read."""
+comptime KEYS_BYTES = 0x3800_0000
+
+
+struct NodeKeys(TrivialRegisterPassable):
+    """For each of the first nodes, by id, its key while the loader runs (see
+    order.ItemKeys). As NODE_STEP is the size of a key, an id is an offset."""
+
+    @always_inline
+    def __init__(out self):
+        comptime assert NODE_STEP == 4
+
+    @always_inline
+    def unsafe_offset(self, id: Int) -> Pointer[UInt32, MutUntrackedOrigin]:
+        return Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_from_address=KEYS_AT - FIRST_NODE
+        ).unsafe_offset(id).unsafe_bitcast[UInt32]()
+
+    @always_inline
+    def __getitem__(self, *, unsafe_offset: Int) -> ref[MutUntrackedOrigin] UInt32:
+        return self.unsafe_offset(unsafe_offset)[]
+
+
+@always_inline
+def key_ptr() -> NodeKeys:
+    return {}
 
 
 @always_inline
@@ -247,20 +300,57 @@ struct IdTable(Copyable, Movable):
 
     @always_inline
     def needs_grow(self) -> Bool:
-        return (self.count + 1) * 2 > self.mask + 1
+        return not self.has_room(1)
+
+    @always_inline
+    def has_room(self, n: Int) -> Bool:
+        """Whether n more fit."""
+        return (self.count + n) * 2 <= self.mask + 1
+
+
+@fieldwise_init
+struct Name(TrivialRegisterPassable):
+    var hash: UInt32
+    var parent: UInt32
+    var off: UInt32
+    """For a string its place in Names.n_bytes, for a number its low half."""
+    var len: UInt32
+    """For a string its length, for a number its high half."""
+    var kind: UInt8
+
+
+@always_inline
+def str_hash[room: Bool](parent: UInt32, p: BytePtr, n: Int) -> UInt32:
+    """The hash of a name with the n bytes at p after one with that hash. With
+    `room`, n is not 0 and 8 bytes can be read there even if it is less."""
+    var h = mix(UInt64(parent), 1)
+    var last = UInt64(0)
+    if n >= 8:
+        var i = 0
+        while i + 8 <= n:
+            h = mix(h, _word8(p, i))
+            i += 8
+        # the last 8 bytes, some of them again
+        last = _word8(p, n - 8)
+    elif room:
+        last = byte_swap(_word8(p, 0)) >> UInt64(64 - 8 * n)
+    else:
+        for i in range(n):
+            last = last << 8 | UInt64(p[unsafe_offset=i])
+    return fold(mix(mix(h, last), UInt64(n)))
+
+
+@always_inline
+def num_hash(parent: UInt32, v: UInt64) -> UInt32:
+    """The hash of a name with the number v after one with that hash."""
+    return fold(mix(mix(UInt64(parent), 2), v))
 
 
 struct Names(Copyable, Movable):
     """The name table. Stores made by Store.fork() share it, so it is frozen
     while they exist: a lookup that would add a name raises instead."""
 
-    var n_kind: List[UInt8]
-    var n_parent: List[UInt32]
-    var n_off: List[UInt32]
-    """For a string its place in n_bytes, for a number its low half (num)."""
-    var n_len: List[UInt32]
-    """For a string its length, for a number its high half."""
-    var n_hash: List[UInt32]
+    var recs: List[Name]
     var n_bytes: List[UInt8]
     var n_table: IdTable
     var frozen: Bool
@@ -269,20 +359,38 @@ struct Names(Copyable, Movable):
     BIG_NUM + their index here."""
 
     def __init__(out self, capacity: Int):
-        self.n_kind = [N_ANON]
-        self.n_parent = [NONE]
-        self.n_off = [UInt32(0)]
-        self.n_len = [UInt32(0)]
-        self.n_hash = [fold(mix(0, 0x4E414D45))]
+        self.recs = [Name(fold(mix(0, 0x4E414D45)), NONE, 0, 0, N_ANON)]
         self.n_bytes = List[UInt8]()
         self.n_table = IdTable(capacity)
         self.frozen = False
         self.big_nums = List[String]()
 
     @always_inline
+    def put_bytes(mut self, p: BytePtr, n: Int) -> Bool:
+        """Copy the n bytes at p, after which 31 more can be read, behind the
+        end of n_bytes, unless it would get too long."""
+        var at = len(self.n_bytes)
+        if at + n + 32 > self.n_bytes.capacity():
+            if at + n > 0xFFFF_FFFF:
+                return False
+            self._more_bytes(n + 32)
+        var to = self.n_bytes.unsafe_ptr().unsafe_offset(at)
+        var i = 0
+        while True:
+            to.unsafe_offset(i).unsafe_store(p.unsafe_offset(i).unsafe_load[width=32]())
+            i += 32
+            if i >= n:
+                break
+        return True
+
+    @no_inline
+    def _more_bytes(mut self, n: Int):
+        self.n_bytes.reserve(2 * self.n_bytes.capacity() + n)
+
+    @always_inline
     def num(self, id: Int) -> UInt64:
         """The number of a numeric component."""
-        return UInt64(self.n_off.unsafe_get(id)) | (UInt64(self.n_len.unsafe_get(id)) << 32)
+        return UInt64(self.recs.unsafe_get(id).off) | (UInt64(self.recs.unsafe_get(id).len) << 32)
 
     def num_text(self, v: UInt64) -> String:
         """The decimal digits of numeric component v."""
@@ -301,47 +409,14 @@ struct Names(Copyable, Movable):
     def fit_table(mut self):
         """Rebuild the hash table for the names there are: the loader sizes
         it for the whole file."""
-        var t = IdTable(len(self.n_kind))
-        for id in range(1, len(self.n_kind)):
-            var slot = Int(self.n_hash.unsafe_get(id)) & t.mask
+        var t = IdTable(len(self.recs))
+        for id in range(1, len(self.recs)):
+            var slot = Int(self.recs.unsafe_get(id).hash) & t.mask
             while t.slots.unsafe_get(slot) != NONE:
                 slot = (slot + 1) & t.mask
             t.slots.unsafe_set(slot, UInt32(id))
-        t.count = len(self.n_kind) - 1
+        t.count = len(self.recs) - 1
         self.n_table = t^
-
-
-@always_inline
-def put_app(
-    e: Pointer[UInt32, MutUntrackedOrigin], na: Pointer[UInt32, MutUntrackedOrigin],
-    nb: Pointer[UInt32, MutUntrackedOrigin], ab: SIMD[DType.uint32, 4]
-):
-    """put_loaded for the application of node ab[0], at na, to node ab[1], at
-    nb, but for its mask. e is where the new node goes."""
-    comptime HI = _LBR_BITS
-    var ia = na[unsafe_offset=0]
-    var ib = nb[unsafe_offset=0]
-    var c = UInt32(1)
-    if (ia & KIND_BITS) == E_APP:
-        c += na[unsafe_offset=3]
-        if (ia & SHARED_INFO) == 0:
-            na[unsafe_offset=0] = ia + USED_INFO
-    e[unsafe_offset=0] = ((ia | ib) & (F_INHERITED << _FLAG_SHIFT)) | (max(ia, ib) & HI) | E_APP
-    e.unsafe_offset(1).unsafe_store(ab.slice[2]())
-    e[unsafe_offset=3] = c
-
-
-@always_inline
-def put_binder(e: Pointer[UInt32, MutUntrackedOrigin], ia: UInt32, ib: UInt32, kind: UInt32, a: UInt32, b: UInt32):
-    """put_loaded for the lambda or Pi with the type a and the body b, whose
-    infos are ia and ib, but for its mask."""
-    comptime HI = _LBR_BITS
-    comptime ONE = UInt32(1 << _LBR_SHIFT)
-    var under = max(ib, ONE) - ONE
-    e[unsafe_offset=0] = ((ia | ib) & (F_INHERITED << _FLAG_SHIFT)) | (max(ia, under) & HI) | kind
-    e[unsafe_offset=1] = a
-    e[unsafe_offset=2] = b
-    e[unsafe_offset=3] = 0
 
 
 @always_inline
@@ -373,7 +448,7 @@ def put_loaded[kind: UInt32](
             m = 0
     masks[unsafe_offset=e] = m
     var w = nodes.unsafe_offset(e).unsafe_bitcast[UInt64]()
-    w[unsafe_offset=0] = UInt64(kind | flags | lbr) | a << 32
+    w[unsafe_offset=0] = UInt64(kind | flags | lbr | (0 if kind == E_APP else SHARED_INFO)) | a << 32
     comptime if kind == E_APP:
         w[unsafe_offset=1] = b | c << 32
     else:
@@ -575,24 +650,11 @@ struct Store(Movable):
     # names
 
     def num_names(self) -> Int:
-        return len(self.nm[].n_kind)
+        return len(self.nm[].recs)
 
     def name_str(mut self, parent: UInt32, p: BytePtr, off: Int, n: Int) raises -> UInt32:
-        var h = mix(UInt64(self.nm[].n_hash.unsafe_get(Int(parent))), 1)
         var q = p.unsafe_offset(off)
-        var i = 0
-        while i + 8 <= n:
-            h = mix(h, _word8(q, i))
-            i += 8
-        var last = UInt64(0)
-        if n >= 8:
-            # the last 8 bytes, some of them again
-            last = _word8(q, n - 8)
-        else:
-            while i < n:
-                last = last << 8 | UInt64(q[unsafe_offset=i])
-                i += 1
-        var hash = fold(mix(mix(h, last), UInt64(n)))
+        var hash = str_hash[False](self.nm[].recs.unsafe_get(Int(parent)).hash, q, n)
         var t = Pointer(to=self.nm[].n_table)
         var slot = Int(hash) & t[].mask
         while True:
@@ -600,10 +662,10 @@ struct Store(Movable):
             if id == NONE:
                 break
             if (
-                self.nm[].n_hash.unsafe_get(Int(id)) == hash
-                and self.nm[].n_kind.unsafe_get(Int(id)) == N_STR
-                and self.nm[].n_parent.unsafe_get(Int(id)) == parent
-                and Int(self.nm[].n_len.unsafe_get(Int(id))) == n
+                self.nm[].recs.unsafe_get(Int(id)).hash == hash
+                and self.nm[].recs.unsafe_get(Int(id)).kind == N_STR
+                and self.nm[].recs.unsafe_get(Int(id)).parent == parent
+                and Int(self.nm[].recs.unsafe_get(Int(id)).len) == n
                 and self._name_bytes_eq(id, p, off, n)
             ):
                 return id
@@ -613,28 +675,24 @@ struct Store(Movable):
         if self.nm[].n_table.needs_grow():
             self._grow_names()
             return self.name_str(parent, p, off, n)
-        var nid = UInt32(len(self.nm[].n_kind))
+        var nid = UInt32(len(self.nm[].recs))
         if len(self.nm[].n_bytes) + n > 0xFFFF_FFFF:
             raise Error("name byte pool overflow")
-        self.nm[].n_kind.append(N_STR)
-        self.nm[].n_parent.append(parent)
-        self.nm[].n_off.append(UInt32(len(self.nm[].n_bytes)))
-        self.nm[].n_len.append(UInt32(n))
-        self.nm[].n_hash.append(hash)
+        self.nm[].recs.append(Name(hash, parent, UInt32(len(self.nm[].n_bytes)), UInt32(n), N_STR))
         self.nm[].n_bytes.extend(Span(unsafe_ptr=q, length=n))
         t[].slots.unsafe_set(slot, nid)
         t[].count += 1
         return nid
 
     def _name_bytes_eq(self, id: UInt32, p: BytePtr, off: Int, n: Int) -> Bool:
-        var o = Int(self.nm[].n_off.unsafe_get(Int(id)))
+        var o = Int(self.nm[].recs.unsafe_get(Int(id)).off)
         for i in range(n):
             if self.nm[].n_bytes.unsafe_get(o + i) != p[unsafe_offset=off + i]:
                 return False
         return True
 
     def name_num(mut self, parent: UInt32, v: UInt64) raises -> UInt32:
-        var hash = fold(mix(mix(UInt64(self.nm[].n_hash.unsafe_get(Int(parent))), 2), v))
+        var hash = num_hash(self.nm[].recs.unsafe_get(Int(parent)).hash, v)
         var t = Pointer(to=self.nm[].n_table)
         var slot = Int(hash) & t[].mask
         while True:
@@ -642,9 +700,9 @@ struct Store(Movable):
             if id == NONE:
                 break
             if (
-                self.nm[].n_hash.unsafe_get(Int(id)) == hash
-                and self.nm[].n_kind.unsafe_get(Int(id)) == N_NUM
-                and self.nm[].n_parent.unsafe_get(Int(id)) == parent
+                self.nm[].recs.unsafe_get(Int(id)).hash == hash
+                and self.nm[].recs.unsafe_get(Int(id)).kind == N_NUM
+                and self.nm[].recs.unsafe_get(Int(id)).parent == parent
                 and self.nm[].num(Int(id)) == v
             ):
                 return id
@@ -654,24 +712,20 @@ struct Store(Movable):
         if self.nm[].n_table.needs_grow():
             self._grow_names()
             return self.name_num(parent, v)
-        var nid = UInt32(len(self.nm[].n_kind))
-        self.nm[].n_kind.append(N_NUM)
-        self.nm[].n_parent.append(parent)
-        self.nm[].n_off.append(UInt32(v & 0xFFFF_FFFF))
-        self.nm[].n_len.append(UInt32(v >> 32))
-        self.nm[].n_hash.append(hash)
+        var nid = UInt32(len(self.nm[].recs))
+        self.nm[].recs.append(Name(hash, parent, UInt32(v & 0xFFFF_FFFF), UInt32(v >> 32), N_NUM))
         t[].slots.unsafe_set(slot, nid)
         t[].count += 1
         return nid
 
     def _grow_names(mut self):
         var t = IdTable((self.nm[].n_table.mask + 1))
-        for id in range(1, len(self.nm[].n_kind)):
-            var slot = Int(self.nm[].n_hash.unsafe_get(id)) & t.mask
+        for id in range(1, len(self.nm[].recs)):
+            var slot = Int(self.nm[].recs.unsafe_get(id).hash) & t.mask
             while t.slots.unsafe_get(slot) != NONE:
                 slot = (slot + 1) & t.mask
             t.slots.unsafe_set(slot, UInt32(id))
-        t.count = len(self.nm[].n_kind) - 1
+        t.count = len(self.nm[].recs) - 1
         self.nm[].n_table = t^
 
     def name_to_string(self, id: UInt32) -> String:
@@ -681,18 +735,18 @@ struct Store(Movable):
         var cur = id
         while cur != 0:
             parts.append(cur)
-            cur = self.nm[].n_parent[Int(cur)]
+            cur = self.nm[].recs[Int(cur)].parent
         var out = String()
         var i = len(parts) - 1
         while i >= 0:
             var n = parts[i]
             if i != len(parts) - 1:
                 out += "."
-            if self.nm[].n_kind[Int(n)] == N_NUM:
+            if self.nm[].recs[Int(n)].kind == N_NUM:
                 out += self.nm[].num_text(self.nm[].num(Int(n)))
             else:
-                var o = Int(self.nm[].n_off[Int(n)])
-                var span = Span(self.nm[].n_bytes)[o : o + Int(self.nm[].n_len[Int(n)])]
+                var o = Int(self.nm[].recs[Int(n)].off)
+                var span = Span(self.nm[].n_bytes)[o : o + Int(self.nm[].recs[Int(n)].len)]
                 out += String(unsafe_from_utf8=span)
             i -= 1
         return out
@@ -707,7 +761,7 @@ struct Store(Movable):
         var h = mix(UInt64(kind) + 0x100, 0)
         var has_param: Bool
         if kind == L_PARAM:
-            h = mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(a))))
+            h = mix(h, UInt64(self.nm[].recs.unsafe_get(Int(a)).hash))
             has_param = True
         elif kind == L_SUCC:
             h = mix(h, UInt64(self.l_hash.unsafe_get(Int(a))))
@@ -835,7 +889,7 @@ struct Store(Movable):
     def _release_beside(self):
         """Give back what is kept beside the nodes."""
         if self.cp_log2 > 0:
-            release(Int(self.cp_tab), 24 << self.cp_log2)
+            release(Int(self.cp_tab), copies_bytes(self.cp_log2))
 
     def num_exprs(self) -> Int:
         return node_number(self.count)
@@ -890,7 +944,7 @@ struct Store(Movable):
             var ha = self.hash(n.a)
             h = mix(mix(h, UInt64(ha)), UInt64(self.hash(n.b)))
         elif k == E_CONST:
-            h = mix(mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.a)))), UInt64(self.ll_hash.unsafe_get(Int(n.b))))
+            h = mix(mix(h, UInt64(self.nm[].recs.unsafe_get(Int(n.a)).hash)), UInt64(self.ll_hash.unsafe_get(Int(n.b))))
         elif k == E_BVAR or k == E_FVAR:
             h = mix(h, UInt64(n.a))
         else:
@@ -916,7 +970,7 @@ struct Store(Movable):
                 h = mix(h, UInt64(self.str_bytes[o + i]))
         elif k == E_PROJ:
             var ha = self.hash(n.a)
-            h = mix(h, UInt64(self.nm[].n_hash.unsafe_get(Int(n.b))))
+            h = mix(h, UInt64(self.nm[].recs.unsafe_get(Int(n.b)).hash))
             h = mix(mix(h, UInt64(n.c)), UInt64(ha))
         else:
             var ha = self.hash(n.a)
@@ -952,12 +1006,13 @@ struct Store(Movable):
     def put_const(mut self, e: Int, name: UInt32, list: UInt32, has_param: Bool):
         """set_node and finish for a constant with a level list that has a
         parameter or not."""
-        node_ptr()[unsafe_offset=e] = Node(E_CONST | (F_LPARAM << _FLAG_SHIFT if has_param else 0), name, list, 0)
+        node_ptr()[unsafe_offset=e] = Node(E_CONST | SHARED_INFO | (F_LPARAM << _FLAG_SHIFT if has_param else 0), name, list, 0)
         self.masks[unsafe_offset=e] = 0
 
     @always_inline
     def _info(self, kind: UInt32, flags: UInt32, lbr: UInt32) -> UInt32:
-        return kind | (flags << _FLAG_SHIFT) | (lbr << _LBR_SHIFT)
+        """For what is no application."""
+        return kind | SHARED_INFO | (flags << _FLAG_SHIFT) | (lbr << _LBR_SHIFT)
 
     @always_inline
     def _under(self, e: UInt32) -> UInt32:
@@ -983,6 +1038,7 @@ struct Store(Movable):
             var c = n.c
             var uses = UInt32(0)
             if k != E_APP:
+                uses = SHARED_INFO
                 lb = lb - (1 << _LBR_SHIFT) if lb != 0 else UInt32(0)
             else:
                 c = 1
@@ -1204,12 +1260,14 @@ struct Store(Movable):
         self.count = m.count
         self.sc_gen += 1
         self.sc_count = 0
-        self.nat_off.resize(m.nat_n, 0)
-        self.nat_len.resize(m.nat_n, 0)
-        self.nat_limbs.resize(m.nat_limbs, 0)
-        self.str_off.resize(m.str_n, 0)
-        self.str_len.resize(m.str_n, 0)
-        self.str_bytes.resize(m.str_bytes, 0)
+        if len(self.nat_off) != m.nat_n:
+            self.nat_off.resize(m.nat_n, 0)
+            self.nat_len.resize(m.nat_n, 0)
+            self.nat_limbs.resize(m.nat_limbs, 0)
+        if len(self.str_off) != m.str_n:
+            self.str_off.resize(m.str_n, 0)
+            self.str_len.resize(m.str_n, 0)
+            self.str_bytes.resize(m.str_bytes, 0)
 
     def truncate(mut self, m: ScratchMark):
         """Drop the scratch nodes made since mark m, which may be taken
@@ -1277,7 +1335,7 @@ struct Store(Movable):
     def memory_bytes(self) -> Int:
         var n = 0
         n += self.num_exprs() * NODE_BYTES
-        n += len(self.nm[].n_kind) * 17 + len(self.nm[].n_bytes) + (self.nm[].n_table.mask + 1) * 4
+        n += len(self.nm[].recs) * size_of[Name]() + len(self.nm[].n_bytes) + (self.nm[].n_table.mask + 1) * 4
         n += len(self.l_kind) * 14 + len(self.ll_items) * 4 + len(self.ll_off) * 12
         n += len(self.nat_limbs) * 8 + len(self.str_bytes)
         return n
