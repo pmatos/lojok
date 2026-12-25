@@ -96,8 +96,8 @@ def judge(tree, ref, path, checker, build):
     elif source:
         nd = tree / source
     else:
-        return ref, name, "left out", "a Lean file of a pull request" if lean and not build else
-                "made by a script" if field(yaml, "run") else "large"
+        why = "made by a script" if field(yaml, "run") else "large"
+        return ref, name, "left out", "a Lean file of a pull request" if lean and not build else why
     ours = diff_oracle.run([checker, str(nd)], 60)
     theirs = diff_oracle.run([str(diff_oracle.leanchecker(diff_oracle.oracle_for(nd))), "--from-export", str(nd)], 60)
     if want == "either":
