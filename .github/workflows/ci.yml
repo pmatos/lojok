@@ -25,4 +25,6 @@ jobs:
         with:
           python-version: "3.13"
       - name: Check the repository and fixtures
+        env:
+          JOBS: 4
         run: uvx pre-commit@4.6.2 run --all-files --show-diff-on-failure
