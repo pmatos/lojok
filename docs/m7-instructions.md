@@ -63,6 +63,51 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Records found through their parent on 2026-12-25
+
+Every environment, argument list and closure is unique: its hash is looked up
+in a table before it is made. Most are never looked up again. On p100k that
+holds for 77% of 7.5 M environments, 58% of 3.8 M argument lists and 95% of
+1.6 M closures. Finding out that they are new costs under 3% of the
+instructions.
+
+Leaving them out of the tables, so that equal ones get different ids, costs
+more than it saves, because what the caches know under one id is then lost
+under the other. The environments of function types made that way cost 1.5%
+more on p100k, those of applied lambdas 0.1% more, and closures made p100k 3.3
+times and m2 6 times as expensive, although only one in twenty is found again.
+
+So records stay unique, but the first one made from a parent is found through
+the parent, as values already were through their argument list or closure:
+
+- `ERec.first` is the first environment that adds a value to this one,
+  `VRec.env` the only one with nothing but this value, and `ERec.clo` the first
+  closure with this environment.
+- A look at the parent settles 70% of the environment lookups on p100k without
+  a hash, and about 70% of the new ones never enter `etab`. Starting `etab` and
+  `ctab` at half their size cost 0.1% on mathlib, so they start as before.
+- **What is found through its parent is not in the table, and a parent that has
+  a first record leads to the table for every other one.** Both together keep
+  records unique. Environments that extend the empty one never use its `first`,
+  which is a filler that no value leads to.
+
+Counts by DynamoRIO, each with a profile trained on m2:
+
+| File | before | now | |
+|---|---:|---:|---:|
+| Mathlib | 65.51 G | 64.32 G | −1.8% |
+| p100k | 6.90 G | 6.79 G | −1.6% |
+| m2 | 3.19 G | 3.16 G | −0.9% |
+
+The records are larger, 48 bytes instead of 44 for a value and 36 for an
+environment, so mathlib's peak memory goes from 10.0 to 10.5 GB. The same for
+argument lists, through their last item, saved nothing more on p100k.
+
+Mistakes were planted in the new lookups, one at a time. Two passed all
+fixtures: taking another closure of the same environment, and taking the closure
+of a function's type for that of a function type. `tests/keys/closure_*` (18
+files) catches both.
+
 ### Comparisons, levels and bookkeeping on 2026-12-24
 
 The same reading of machine code as in the next section, for the parts that compare and
@@ -1090,7 +1135,8 @@ Tried and rejected, with the change on m2:
   building the domain: 0.15 to 1.3 G worse. The domain is mostly in the
   cache already, or needed later.
 - Storing the first environment made from another in its record, and
-  instantiating Pi types without `insttab`: both slightly worse.
+  instantiating Pi types without `insttab`: both slightly worse. (The first
+  one pays since 2026-12-25, see "Records found through their parent".)
 - Training the profile on init and m2: 0.4% worse on m2 than on init and
   std.
 

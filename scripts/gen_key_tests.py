@@ -596,3 +596,66 @@ for n in (4, 5, 8, 9):
                 t = f.app(f.const("use"), x, f.app(f.const("h"), y), t)
             f.define("t", p, t)
             f.save("%s_argument_%d%s" % (place, n, "_wrong" if bad else ""), not bad)
+
+
+# Binders whose bodies differ but read the same values, so that they are made
+# in the same environment. The first closure of an environment is found through
+# it, the others by their hash. One argument in the type of `t` is another one
+# than in its value.
+def closures(name, lam, n):
+    def make(given, swap):
+        f = File()
+        f.axiom("A", f.sort(f.lit(1)))
+        A, prop = f.const("A"), f.sort(0)
+        T = f.pi(A, prop) if lam else prop
+        f.axiom("a", A)
+        f.axiom("R", f.pi(A, A, A, A, prop))
+        f.axiom("E", f.pi(*[T] * n, prop))
+        f.axiom("mk", f.pi(*[T] * n, f.app(f.const("E"), *[f.var(n - 1 - i) for i in range(n)])))
+        bind = f.lam if lam else f.pi
+
+        def body(i):
+            """y at place i among the values of another variable x"""
+            return bind(A, f.app(f.const("R"), *[f.var(0 if j == i else 1) for j in range(4)]))
+
+        ts = [body(i) for i in range(n)]
+        want = list(ts)
+        if swap is not None:
+            want[swap] = ts[given]
+        f.define("t", f.pi(A, f.app(f.const("E"), *want)), f.lam(A, f.app(f.const("mk"), *ts)))
+        f.save(name + ("" if swap is None else "_%d_%d_wrong" % (given, swap)), swap is None)
+
+    make(0, None)
+    for given in range(n):
+        for swap in range(n):
+            if given != swap:
+                make(given, swap)
+
+
+closures("closure_pi", False, 3)
+closures("closure_lam", True, 3)
+
+# A function type and a function with the same body in the same environment:
+# the body is a type in the one and gives the type of the function in the
+# other. `first` is what makes the closure for the function first.
+for first in (False, True):
+    for bad in (False, True):
+        f = File()
+        f.axiom("A", f.sort(f.lit(1)))
+        A, prop = f.const("A"), f.sort(0)
+        f.axiom("R", f.pi(A, A, prop))
+        f.axiom("p", prop)
+
+        def body(depth):
+            return f.app(f.const("R"), f.var(0), f.var(depth + 1))
+
+        def let(depth, bad, rest):
+            """a function of the variable depth binders out"""
+            t = f.pi(A, body(depth)) if bad else f.pi(A, prop)
+            return f.let(t, f.lam(A, body(depth)), rest)
+
+        v = let(1 if first else 0, bad, f.const("p"))
+        if first:
+            v = let(0, False, v)
+        f.define("t", f.pi(A, prop), f.lam(A, v))
+        f.save("closure_typed%s%s" % ("_second" if first else "", "_wrong" if bad else ""), not bad)

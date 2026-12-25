@@ -195,9 +195,8 @@ comptime WIDE_VARS = 4096
 # words of wide_bits after which the next declaration starts it anew
 comptime WIDE_WORDS = 1 << 22
 comptime MAX_RECS = (1 << 27) - (1 << 20)
-comptime MAX_ENVS = 1 << 27
-# environments from which etab does not grow any more: a full table has fewer
-# than twice as many, which is what fits
+comptime MAX_ENVS = (1 << 26) + (1 << 20)
+# environments that fit in a session
 comptime ENV_LIMIT = 1 << 26
 # environments that end a session
 comptime SESSION_ENVS = 1 << 25
@@ -1071,6 +1070,8 @@ struct VRec(TrivialRegisterPassable):
     var wh: UInt32
     var unf: UInt32
     var ty: UInt32
+    var env: UInt32
+    """The environment with only this value, or 0 if there is none yet."""
 
     @always_inline
     def ab(self) -> UInt64:
@@ -1138,6 +1139,12 @@ struct ERec(TrivialRegisterPassable):
     var out3: UInt32
     var size: UInt32
     """The size, and VRec.open's state in the low two bits."""
+    var first: UInt32
+    """The first environment made by adding a value to this one, or 0."""
+    var clo: UInt32
+    """The first closure with this environment, or 0."""
+    var unused: UInt32
+    """Fills the record up to three vectors, which is cheaper to write."""
 
     @always_inline
     def head(self) -> UInt32:
@@ -1720,7 +1727,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if self.own_pages and self.n_session_resets == 0:
             self.keep_pages()
         self.vals.clear()
-        self.vals.unsafe_get(0) = VRec(0xFF, 0, 0, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE)
+        self.vals.unsafe_get(0) = VRec(0xFF, 0, 0, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, 0)
         self.vtab.reset()
         self.sps.clear()
         self.sp_items.clear()
@@ -1734,7 +1741,11 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.ztab.reset()
         self.envs.clear()
         self.etab.reset()
-        self.envs.unsafe_get(0) = ERec(NONE, NONE, NONE, NONE, 0, 0, 0, 0, 0)
+        self.envs.unsafe_get(0) = ERec(NONE, NONE, NONE, NONE, 0, 0, 0, 0, 0, FIRST_ENV, FIRST_CLO, 0)
+        # a filler that no value leads to: what extends the empty environment
+        # is found through the value
+        self.envs.append(ERec(NONE, NONE, NONE, NONE, 0, 0, 0, 0, 0, 0, 0, 0))
+        self.clos.append(CRec(NONE, NONE, NONE, 0))
         self.u_poff.clear()
         self.u_n.clear()
         self.u_ll.clear()
@@ -2220,6 +2231,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         rec.wh = NONE
         rec.unf = NONE
         rec.ty = NONE
+        rec.env = 0
         self.vals.end += self.vals.WORDS
         return UInt32(id)
 
@@ -2634,6 +2646,15 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var sub = sub0 if (sub0 == 0 or self.elp(body)) else UInt32(0)
         var st = (sub << 1) | (UInt32(1) if typed else UInt32(0))
         var key = (UInt64(body) << 32) | UInt64(env)
+        # the first closure with an environment is found through that and is
+        # not in ctab
+        var f = self.envs.unsafe_get(Int(env)).clo
+        if f == 0:
+            f = self._new_clo(env, body, st)
+            self.envs.unsafe_get(Int(env)).clo = f
+            return f
+        if self.clos.unsafe_get(Int(f)).body == body and self.clos.unsafe_get(Int(f)).st == st:
+            return f
         var h = _crc(UInt64(st), key)
         comptime if Self.V:
             h &= self.x_hash
@@ -2646,11 +2667,16 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
                 if rec.key() == key and self._sure(rec.st == st):
                     return c
             i = self.ctab.after(i)
+        var id = self._new_clo(env, body, st)
+        self.ctab.fill(i, h, id)
+        return id
+
+    @always_inline
+    def _new_clo(mut self, env: UInt32, body: UInt32, st: UInt32) raises Self.F -> UInt32:
         var id = UInt32(self.clos.end)
         if self.clos.end >= FIRST_CLO + MAX_RECS * self.clos.WORDS:
             raise self.fault("closure limit")
         self.clos.append(CRec(env, body, st, 0))
-        self.ctab.fill(i, h, id)
         return id
 
     def lazy(mut self, env: UInt32, sub0: UInt32, e: UInt32) raises Self.F -> UInt32:
@@ -2683,6 +2709,83 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
 
     @always_inline
     def push(mut self, env: UInt32, v: UInt32) raises Self.F -> UInt32:
+        """env with the value v added. The first environment made from env is
+        found through env and is not in etab."""
+        var f = self.envs.unsafe_get(Int(env)).first
+        if self.envs.unsafe_get(Int(f)).head() == v:
+            return f
+        if f == 0:
+            var r = self._push_first(env, v)
+            comptime if not Self.LEAPS:
+                if r == 0:
+                    raise self._faulted()
+            return r
+        if env == 0:
+            return self.push_only(v)
+        return self._push_other(env, v)
+
+    @always_inline
+    def push_only(mut self, v: UInt32) raises Self.F -> UInt32:
+        """The environment with only the value v. It is found through v and is
+        not in etab."""
+        var x = self.vals.unsafe_get(Int(v)).env
+        if x != 0:
+            return x
+        var r = self._push_only_new(v)
+        comptime if not Self.LEAPS:
+            if r == 0:
+                raise self._faulted()
+        return r
+
+    @no_inline
+    def _push_only_new(mut self, v: UInt32) -> UInt32:
+        """push_only when there is none yet; 0 for a fault, as in _mk_on."""
+        if self.envs.end >= FIRST_ENV + ENV_LIMIT * self.envs.WORDS:
+            return self._no_env()
+        var id = self._new_env(0, v)
+        self.vals.unsafe_get(Int(v)).env = id
+        return id
+
+    @no_inline
+    def _push_first(mut self, env: UInt32, v: UInt32) -> UInt32:
+        """push for an environment that nothing was added to yet; 0 for a
+        fault, as in _mk_on."""
+        if self.envs.end >= FIRST_ENV + ENV_LIMIT * self.envs.WORDS:
+            return self._no_env()
+        var id = self._new_env(Int(env), v)
+        self.envs.unsafe_get(Int(env)).first = id
+        return id
+
+    @no_inline
+    def _no_env(mut self) -> UInt32:
+        """The fault for too many environments, as _mk_on returns it."""
+        try:
+            raise self.fault("environment limit")
+        except:
+            return 0
+
+    @always_inline
+    def _new_env(mut self, env: Int, v: UInt32) -> UInt32:
+        """The new environment with v in front of env. There must be room."""
+        var id = self.envs.end
+        # the empty environment is its own tail
+        var near = self._near(UInt32(env)).shuffle[0, 0, 1, 2]()
+        near[0] = v
+        var out = self._out(UInt32(env)).shuffle[0, 0, 1, 2]()
+        out[0] = UInt32(env)
+        var to = self.envs.ptr().unsafe_offset(id)
+        to.unsafe_store(near)
+        to.unsafe_offset(4).unsafe_store(out)
+        # nothing was added to it yet, and it has no closure
+        var rest = SIMD[DType.uint32, 4](0)
+        rest[0] = (self._esize(UInt32(env)) & ~ENV_FLAGS) + ENV_ONE
+        to.unsafe_offset(8).unsafe_store(rest)
+        self.envs.end = id + self.envs.WORDS
+        return UInt32(id)
+
+    @always_inline
+    def _push_other(mut self, env: UInt32, v: UInt32) raises Self.F -> UInt32:
+        """push for an environment that is in etab, if there is one."""
         var h = _crc(0, (UInt64(v) << 32) | UInt64(env))
         comptime if Self.V:
             h &= self.x_hash
@@ -2734,38 +2837,20 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     @always_inline
     def _push_new(mut self, env: Int, v: UInt32, slot: Pointer[UInt32, MutUntrackedOrigin], h: UInt64) -> UInt32:
         """The new environment with v in front of env, for an empty slot."""
-        var id = self.envs.end
-        # the empty environment is its own tail
-        var near = self._near(UInt32(env)).shuffle[0, 0, 1, 2]()
-        near[0] = v
-        var out = self._out(UInt32(env)).shuffle[0, 0, 1, 2]()
-        out[0] = UInt32(env)
-        var size = (self._esize(UInt32(env)) & ~ENV_FLAGS) + ENV_ONE
+        if self.envs.end >= FIRST_ENV + ENV_LIMIT * self.envs.WORDS:
+            return self._no_env()
+        var id = self._new_env(env, v)
         slot[unsafe_offset=0] = UInt32(h)
-        slot[unsafe_offset=1] = UInt32(id)
-        var to = self.envs.ptr().unsafe_offset(id)
-        to.unsafe_store(near)
-        to.unsafe_offset(4).unsafe_store(out)
-        to[unsafe_offset=8] = size
-        self.envs.end += self.envs.WORDS
+        slot[unsafe_offset=1] = id
         self.etab.room -= 1
         if self.etab.room < 0:
-            return self._grow_envs(UInt32(id), slot)
-        return UInt32(id)
+            return self._grow_envs(id)
+        return id
 
     @no_inline
-    def _grow_envs(mut self, id: UInt32, slot: Pointer[UInt32, MutUntrackedOrigin]) -> UInt32:
-        """Make room after the last environment, id, whose slot is given. That
-        is the result, or 0 for a fault."""
-        if len(self.envs) >= ENV_LIMIT:
-            # the fault may be caught, so take it back
-            slot.unsafe_bitcast[UInt64]()[] = 0
-            self.etab.room += 1
-            self.envs.end -= self.envs.WORDS
-            try:
-                raise self.fault("environment limit")
-            except:
-                return 0
+    def _grow_envs(mut self, id: UInt32) -> UInt32:
+        """Make room after the last environment, id, which is the result, as
+        in _grow_vals."""
         self.etab._grow()
         return id
 
@@ -2923,8 +3008,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             self.stack.unsafe_set(base + Int(count_trailing_zeros(b)), self._near(x, count_trailing_zeros(a)))
             a &= a - 1
             b &= b - 1
-        i = base + n
-        var r = UInt32(0)
+        i = base + n - 1
+        var r = self.push_only(self.stack.unsafe_get(i))
         while i > base:
             i -= 1
             r = self.push(r, self.stack.unsafe_get(i))
@@ -3097,6 +3182,10 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         if whole:
             k = 64 - Int(count_leading_zeros(changed))
             r = self._drop(env, UInt64(k))
+        if r == 0:
+            # n is at least 1, and with k 0 this is env itself
+            k -= 1
+            r = self.push_only(out[unsafe_offset=k])
         while k > 0:
             k -= 1
             r = self.push(r, out[unsafe_offset=k])
@@ -3588,12 +3677,14 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         var low = Int(count_trailing_zeros(m))
         var r = UInt32(0)
         if i != low:
-            r = self.push(r, v2)
+            r = self.push_only(v2)
             i -= 1
             while i > low:
                 r = self.push(r, self.dummy)
                 i -= 1
-        r = self.push(r, v1)
+            r = self.push(r, v1)
+        else:
+            r = self.push_only(v1)
         while i > 0:
             r = self.push(r, self.dummy)
             i -= 1
