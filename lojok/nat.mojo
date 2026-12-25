@@ -76,7 +76,7 @@ def nat_cmp(a: List[UInt64], b: List[UInt64]) -> Int:
 
 
 @always_inline
-def copy_limbs(to: Pointer[UInt64, MutUntrackedOrigin], p: Pointer[UInt64, _], n: Int):
+def copy_limbs[O: MutOrigin](to: Pointer[UInt64, O], p: Pointer[UInt64, _], n: Int):
     """Copy n limbs from p to other memory."""
     var i = 0
     while i + 16 <= n:
@@ -176,7 +176,7 @@ def _add_or_sub[sub: Bool](a: List[UInt64], b: List[UInt64], mut out: List[UInt6
         while i < n and c != 0:
             c = _limb[sub](c, p[unsafe_offset=i], 0, r[unsafe_offset=i])
             i += 1
-    copy_limbs(Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=Int(r.unsafe_offset(i))), p.unsafe_offset(i), n - i)
+    copy_limbs(r.unsafe_offset(i), p.unsafe_offset(i), n - i)
     return c != 0
 
 

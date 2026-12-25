@@ -1333,8 +1333,9 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     part of the keys of evtab and inftab, so no earlier entry is found."""
     var fv_epochs: UInt64
     var fv_seen: Int
-    var fv_declared: Tab[]
-    """The terms of this session that _fv_params looked at, by parameter list."""
+    var fv_declared: ZArr[UInt64]
+    """Terms of this session that _fv_params looked at, each with its list of
+    parameters. A later one takes the place of an earlier one."""
     var fv_name: UInt32
     var fv_redo: Bool
     """Whether the next hit that _fv_use sees is to be computed again."""
@@ -1493,7 +1494,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_epoch = 0
         self.fv_epochs = 0
         self.fv_seen = 0
-        self.fv_declared = Tab[](6)
+        self.fv_declared = ZArr[UInt64](1 << 22 if Self.V else 1)
         self.fv_name = 0
         self.fv_redo = False
         self.fv_locals = List[UInt32]()
@@ -1704,7 +1705,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.pjs.clear()
         self.lpstab.reset()
         comptime if Self.V:
-            self.fv_declared.reset()
+            self.fv_declared.zero()
         self.reltab.reset()
         self.names_gen += 1
         self.rel_masks.clear()
@@ -6410,9 +6411,13 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         todo.append(e)
         while len(todo) != 0:
             var x = todo.pop()
-            if not self.elp(x) or self.fv_declared.get(UInt64(x), list) != NONE:
+            if not self.elp(x):
                 continue
-            self.fv_declared.put(UInt64(x), list, 1)
+            var key = (list << 32) | UInt64(x)
+            ref seen = self.fv_declared.unsafe_get(Int(_h2(key, 0) & ((1 << 22) - 1)))
+            if seen == key:
+                continue
+            seen = key
             var k = self.ek(x)
             var bad = False
             if k == E_SORT:
