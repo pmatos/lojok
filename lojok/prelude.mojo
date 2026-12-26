@@ -43,10 +43,28 @@ comptime MAX_LEVEL_DEPTH = 64
 
 
 def _safe(env: EPtr, name: UInt32) -> UInt32:
+    """The index of the record of a constant that replay adds, or NONE. It
+    leaves out what is unsafe, but the kernel itself makes the constructors
+    that a safe type lists, from their records."""
     var i = env[].lookup(name)
-    if i == NONE or env[].decls[Int(i)].safety != SAFE:
+    if i == NONE:
         return NONE
-    return i
+    var d = env[].decls[Int(i)]
+    if d.safety == SAFE:
+        return i
+    if d.kind != D_CTOR:
+        return NONE
+    var j = Int(i)
+    while j > 0 and env[].decls[j - 1].block == d.block:
+        j -= 1
+    while j < len(env[].decls) and env[].decls[j].block == d.block:
+        var t = env[].decls[j]
+        if t.kind == D_INDUCT and t.safety == SAFE:
+            for k in range(Int(t.list_len)):
+                if env[].ids[Int(t.list_off) + k] == name:
+                    return i
+        j += 1
+    return NONE
 
 
 def _has_type(s: SPtr, env: EPtr, name: UInt32, ty: UInt32, mut at: UInt32) raises -> Bool:

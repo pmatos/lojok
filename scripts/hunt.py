@@ -16,7 +16,8 @@ file in DIR (default: build/hunt), with a line that says how to make it again.
 Each --variant checks a share of the files a second time in another way, such
 as `--variant "threads -j 4"` or `--variant "small build/lojok-small"`.
 
-Exits 1 if there is a difference that docs/m8-hunting.md does not explain."""
+Exits 1 if there is a difference that docs/m8-hunting.md does not explain, or a
+fault in the hunt itself."""
 import argparse
 import collections
 import ctypes
@@ -24,6 +25,7 @@ import json
 import multiprocessing
 import os
 import pathlib
+import queue
 import random
 import re
 import select
@@ -32,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 import hunt_nets
 from hunt_model import Style, Unreadable, parse, write
@@ -42,6 +45,7 @@ import diff_oracle
 
 STATUS = {0: "accepted", 1: "rejected", 2: "declined"}
 LARGEST = 48000     # bytes of a seed
+STUCK = 300         # seconds after the end in which a worker must finish its file
 SLOW = 10           # seconds that lojok has for a file that Lean judges in one
 # Differences that docs/m8-hunting.md explains: lojok's verdict, its message
 EXPLAINED = (
@@ -49,6 +53,10 @@ EXPLAINED = (
     ("declined", r"metadata in an inductive type", "metadata"),
     ("declined", r"may nest one type under binders with different names", "binder names"),
     ("declined", r"generated constant|quotient constant the export lacks", "missing"),
+    ("declined", r"export format \S+ is newer than", "newer format"),
+    ("declined", r"literal before the constants", "early literal"),
+    ("declined", r"constructor's type has loose bound variables", "loose variables"),
+    ("declined", r"quotient declaration with an unexpected name", "quotient names"),
     ("rejected", r"\b(literal|prelude|built-in|native)", "own names"),
 )
 
@@ -168,7 +176,12 @@ class Seeds:
             except Unreadable:
                 self.models[f] = None
         m = self.models[f]
-        return m.copy() if m else None
+        if m is None:
+            return None
+        m = m.copy()
+        if rng.random() < .08:
+            hunt_nets.leave_order(m, rng)
+        return m
 
 
 class Way:
@@ -240,7 +253,7 @@ class Hunter:
                 pass
         if ours == "timeout":
             return self.why_slow(text, lean, way, why)
-        reason = next((why for o, m, why in EXPLAINED if o == ours and re.search(m, message)), None)
+        reason = self.known(ours, message)
         if reason is None:
             # Lean computes by name, lojok only if the definition is Lean's.
             # So Lean must agree with lojok once these names are others.
@@ -284,7 +297,16 @@ class Hunter:
         except (Unreadable, RecursionError):
             pass
         # it may also have been killed for lack of memory, see judge
-        return "slow" if any(way.run(path, 6 * SLOW)[0] == lean for _ in range(2)) else None
+        for _ in range(2):
+            ours, message = way.run(path, 6 * SLOW)
+            if ours == lean:
+                return "slow"
+            if ours == "declined":
+                return self.known(ours, message)
+        return None
+
+    def known(self, ours, message):
+        return next((why for o, m, why in EXPLAINED if o == ours and re.search(m, message)), None)
 
     def lean(self, text):
         path = self.work / "other.ndjson"
@@ -329,38 +351,48 @@ def work(k, a, ways, oracles, files, out, results):
         hunt(k, a, ways, Hunter(a, ways, oracles, files, pathlib.Path(w)), results)
 
 
+def one_case(case, a, ways, h, count, start, results):
+    net = a.net[case % len(a.net)]
+    text = h.make(net, a.seed, case)
+    if text is None:
+        count[net, "none"] += 1
+        return
+    used = [ways[0]] + ([ways[1 + case // len(a.net) % (len(ways) - 1)]] if len(ways) > 1 and case % 5 == 0 else [])
+    for way in used:
+        r = h.judge(text, way)
+        if r is None:
+            count[net, "unjudged"] += 1
+            break
+        lean, ours, why, message = r
+        count[net, lean] += way is ways[0]
+        if lean == ours:
+            continue
+        seeds = [str(f) for f in h.seeds.used]
+        reason = h.explained(text, lean, ours, way, why, message)
+        if reason == "seed":
+            count[net, "as its seed"] += 1
+            continue
+        # lojok gives no reason when it accepts, Lean does
+        about = message if ours != "accepted" else re.split(r" has type|\s{3}| for ", re.sub(r"^while replaying.*?: \(kernel\) ", "", why))[0]
+        key = (lean, ours, shape(about), reason or "")
+        results.put(("found", key, dict(net=net, number=case, way=way.name, lean=lean, ours=ours, why=why, message=message, after=time.monotonic() - start,
+                                        reason=reason, seeds=seeds, text=text)))
+        break
+
+
 def hunt(k, a, ways, h, results):
     count = collections.Counter()
     start = time.monotonic()
     end, number, limit = start + a.seconds, k, a.count or 1 << 60
     while time.monotonic() < end and number < limit:
-        net = a.net[number % len(a.net)]
-        text = h.make(net, a.seed, number)
         case, number = number, number + a.jobs
-        if text is None:
-            count[net, "none"] += 1
-            continue
-        used = [ways[0]] + ([ways[1 + case // len(a.net) % (len(ways) - 1)]] if len(ways) > 1 and case % 5 == 0 else [])
-        for way in used:
-            r = h.judge(text, way)
-            if r is None:
-                count[net, "unjudged"] += 1
-                break
-            lean, ours, why, message = r
-            count[net, lean] += way is ways[0]
-            if lean == ours:
-                continue
-            seeds = [str(f) for f in h.seeds.used]
-            reason = h.explained(text, lean, ours, way, why, message)
-            if reason == "seed":
-                count[net, "as its seed"] += 1
-                continue
-            # lojok gives no reason when it accepts, Lean does
-            about = message if ours != "accepted" else re.split(r" has type|\s{3}| for ", re.sub(r"^while replaying.*?: \(kernel\) ", "", why))[0]
-            key = (lean, ours, shape(about), reason or "")
-            results.put(("found", key, dict(net=net, number=case, way=way.name, lean=lean, ours=ours, why=why, message=message, after=time.monotonic() - start,
-                                            reason=reason, seeds=seeds, text=text)))
-            break
+        try:
+            one_case(case, a, ways, h, count, start, results)
+        except Exception:
+            # a fault of the hunt itself must not end it, nor go unseen
+            results.put(("broken", "%s:%s:%d" % (a.net[case % len(a.net)], a.seed, case), traceback.format_exc()))
+            for o in h.oracles.values():
+                o.close()
     for o in h.oracles.values():
         o.close()
     results.put(("done", k, count))
@@ -413,15 +445,27 @@ def main():
     for p in pool:
         p.start()
     count, kinds, left = collections.Counter(), collections.defaultdict(list), len(pool)
+    broken = []
     while left:
-        what, key, x = results.get()
+        try:
+            what, key, x = results.get(timeout=5)
+        except queue.Empty:
+            # a worker that was killed says nothing, and one can be stuck
+            if sum(bool(p.exitcode) for p in pool) >= left or time.monotonic() > start + a.seconds + STUCK:
+                broken.append(("a worker", "%s\n" % [p.exitcode for p in pool]))
+                break
+            continue
         if what == "done":
             count += x
             left -= 1
+        elif what == "broken":
+            broken.append((key, x))
         else:
             kinds[key].append(x)
     took = time.monotonic() - start
     for p in pool:
+        if left:
+            p.terminate()
         p.join()
     for net in a.net:
         c = {k[1]: v for k, v in count.items() if k[0] == net}
@@ -431,7 +475,9 @@ def main():
     total = sum(v for k, v in count.items() if k[1] in ("accepted", "rejected"))
     print("%d files in %.0f s, %d kinds of differences" % (total, took, len(kinds)), flush=True)
     bad = report(a, ways, oracles, files, kinds)
-    sys.exit(1 if bad else 0)
+    if broken:
+        print("\nTHE HUNT ITSELF FAILED, %d times: %s\n%s" % (len(broken), " ".join(where for where, _ in broken[:10]), broken[0][1]))
+    sys.exit(1 if bad or broken else 0)
 
 
 def report(a, ways, oracles, files, kinds):
@@ -453,6 +499,8 @@ def report(a, ways, oracles, files, kinds):
                     official, c["why"], ours, c["message"], c["way"], c["net"], a.seed, c["number"], " ".join(c["seeds"])))
             print("  %s (%d lines), %s:%s:%d as %s; leanchecker itself: %s; %s" % (
                 path, text.count(b"\n"), c["net"], a.seed, c["number"], c["way"], official, c["why"][:160]))
+            if not reason and len(text) < 4000:
+                print("\n".join("    " + l for l in text.decode(errors="backslashreplace").splitlines()))
             sys.stdout.flush()
     return bad
 

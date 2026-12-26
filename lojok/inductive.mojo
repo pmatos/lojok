@@ -1552,6 +1552,14 @@ def add_inductive(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], nparam
                 loose = loose or has_loose_bvars(s, t)
             if loose:
                 raise _kerr("declaration '" + s[].name_to_string(d.names[i]) + "' has loose bound variables")
+    elif tc.replaying:
+        # v4.36.0 binds such variables anew when it puts the parameters back.
+        # The constructor then differs from its record, but only a safe record
+        # is compared.
+        for types in d.c_types:
+            for t in types:
+                if has_loose_bvars(s, t):
+                    tc.unsupported("a constructor's type has loose bound variables")
     for i in range(len(d.names)):
         if not tc.nested_in_export:
             break

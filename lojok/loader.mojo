@@ -3684,7 +3684,11 @@ def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) r
             var meta = doc.field(0, "meta")
             if meta < 0:
                 return
-            sure = doc.count(meta, "format") == 1 and doc.count(doc.field(meta, "format"), "version") == 1
+            var formats = doc.count(meta, "format")
+            var versions = doc.count(doc.field(meta, "format"), "version") if formats == 1 else formats
+            if versions == 0:
+                return
+            sure = versions == 1
         except:
             pass
         if not sure:
@@ -3712,6 +3716,9 @@ def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) r
         major = Int(String(parts[0]))
         minor = Int(String(parts[1]))
     except:
+        return
+    if not version.startswith(String(major) + "." + String(minor)):
+        # Int also reads " 3" and "03"
         return
     if major > 3 or (major == 3 and minor > 2):
         raise Error("decline: export format " + version + " is newer than 3.2")

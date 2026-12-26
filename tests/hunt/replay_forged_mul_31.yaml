@@ -1,0 +1,2 @@
+outcome: reject
+# a proof of False from a Nat.mul of its own, with Nat.succ marked unsafe; Lean goes by the name alone
