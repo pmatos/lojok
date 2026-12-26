@@ -555,13 +555,13 @@ struct TypeChecker(Movable):
                     continue
                 seen[e] = True
                 var k = self.s[].kind(e)
-                if k == E_CONST or k == E_PROJ:
-                    var j = env[].lookup(self.s[].a(e) if k == E_CONST else self.s[].b(e))
+                if k == E_CONST:
+                    var j = env[].lookup(self.s[].a(e))
                     if j != NONE and Int(j) < env[].n_file:
                         var r = env[].decls[Int(j)]
                         if r.safety == SAFE and r.block != NONE:
                             self.uses_blocks.append(r.block)
-                if k == E_APP or k == E_LAM or k == E_PI:
+                elif k == E_APP or k == E_LAM or k == E_PI:
                     stack.append(self.s[].a(e))
                     stack.append(self.s[].b(e))
                 elif k == E_LET:
