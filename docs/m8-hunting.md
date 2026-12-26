@@ -56,7 +56,8 @@ the build with tiny caches, four threads, the order of names, short hashes with
 `.github/workflows/hunt.yml` runs all three for 45 minutes each night with a new
 seed, and for 6 minutes on a pull request that changes the checker. A difference
 fails the run. The summary names it, and the artifact `differences` has the
-files, cut down.
+files, cut down. A fault in the hunt itself fails the run too, but does not end
+it: the summary has its traceback under "THE HUNT ITSELF FAILED".
 
 When a run fails:
 

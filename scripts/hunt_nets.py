@@ -929,6 +929,8 @@ def net_text(rng, seeds):
                         spots.append((x, k))
                         if isinstance(x[k], (dict, list)):
                             walk(x[k])
+                if not isinstance(o, (dict, list)):
+                    continue
                 walk(o)
                 x, k = rng.choice(spots)
             except (ValueError, IndexError, TypeError):
