@@ -43,7 +43,7 @@ def oracle_for(path):
         line = f.readline(4096)
     version = format_of(line)
     if version is not None:
-        return ORACLE_32 if version.startswith("3.2.") else ORACLE_31
+        return ORACLE_32 if re.match(r"3\.2(\.|$)", version) else ORACLE_31
     return ORACLE_32 if FORMAT_32.search(line) else ORACLE_31
 
 

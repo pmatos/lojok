@@ -1,0 +1,2 @@
+outcome: reject
+# a repeated key in a header without a format version, so format 3.1

@@ -53,6 +53,7 @@ EXPLAINED = (
     ("declined", r"metadata in an inductive type", "metadata"),
     ("declined", r"may nest one type under binders with different names", "binder names"),
     ("declined", r"generated constant|quotient constant the export lacks", "missing"),
+    ("declined", r"quotient declaration with an unexpected name", "quotient names"),
     ("rejected", r"\b(literal|prelude|built-in|native)", "own names"),
 )
 

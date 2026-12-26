@@ -80,6 +80,7 @@ When a run fails:
 | wide counts | rejects a file with a count of 2^32 or more | v4.36.0 keeps such a count modulo 2^32. lojok does not copy that, see [m1-loader.md](m1-loader.md). |
 | metadata | declines `mdata` inside an inductive type | Lean compares such types with the metadata, and rejects some. lojok drops metadata when it reads the file. |
 | binder names | declines a nested type that occurs twice under binders with other names | The loader drops binder names, and Lean compares them there. |
+| quotient names | format 3.1: declines a `quot` record whose name is not `Quot` or whose kind is another | v4.36.0 adds all four constants for any such record, whatever it says. No exporter writes one. |
 | own names | goes by the definition in a file that gives `Nat.add` and the like another meaning, and rejects literals there | Lean goes by the name alone. See "Trusted names" in [m3-inductive.md](m3-inductive.md). The hunt gives this reason only if Lean's kernel agrees with lojok about the same file with these names changed. So an accepted proof here is one that Lean accepts too when it has to go by the definitions. |
 | slow | gives the right verdict after more than 10 seconds | Some comparisons of huge powers run to the fast engine's limit before the reference engine decides. |
 | slow in Lean too | gets no verdict in time, like Lean | |
@@ -121,9 +122,14 @@ On main 87f448c, which passed all 502 tests of the arena:
 | Definitions that use each other in a circle | did not end | rejects |
 | Format 3.1: a block whose types disagree on their parameters | needless decline | decided |
 
-The first runs on GitHub, on 2026-12-26, found one more: in format 3.1, an
-unsafe or partial declaration named `Quot`. LeanChecker v4.36.0 rejects such a
-file, because it looks for `Quot` among the declarations it added. lojok accepted
-it, which is harmless, as nothing can use such a declaration.
+The first runs on GitHub, on 2026-12-26, found these:
+
+| Difference | Kind | Now |
+|---|---|---|
+| Format 3.1: an unsafe or partial declaration named `Quot`, which LeanChecker v4.36.0 looks for among the declarations it added | wrong accept, harmless: nothing can use it | rejects |
+| Arithmetic in a file whose inductive types need the replay plan, for example one with an unsafe constructor in a safe type | no verdict, out of memory: `2 ^ 20` was computed step by step | natively, as in other files |
+| The same files with powers over Lean's limit | wrong accept, harmless: the statements are true | rejects |
+| A format version such as `" 3.2.0"`, with a space | read as 3.2 by lojok, as 3.1 by the hunt | 3.1, like any line without a proper version |
+| A repeated key in a header without a format version | needless decline | 3.1 |
 
 The cases are in `tests/hunt`.
