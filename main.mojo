@@ -3,7 +3,7 @@ from std.sys import argv, exit
 from lojok.dump import dump_decls
 from lojok.check import CheckResult, check_env
 from lojok.exit_codes import ACCEPT, REJECT, DECLINE, ERROR
-from lojok.fast import FastChecker, SMALL
+from lojok.fast import FastChecker
 from lojok.io import MappedFile, max_rss_bytes, monotonic_ns, restart
 from lojok.env import Env
 from lojok.loader import Parser
@@ -17,9 +17,6 @@ from lojok.threads import Pool, CHECKER_STACK_BYTES
 # Room for terms built while checking, above the loaded ones. It is
 # reserved address space; only the pages used cost memory.
 comptime SCRATCH_NODES = 1 << 28
-comptime NAME_ROOM = SCRATCH_NODES if SMALL == 0 else 0
-"""Test builds start with a small table of names, which takes most of the time
-on a small file."""
 
 
 def _capacity(size: Int, workers: Int) -> Int:
@@ -154,7 +151,7 @@ def main():
         exit(ERROR)
     var store: Store
     try:
-        store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + NAME_ROOM)
+        store = Store(_capacity(file.size, workers), file.size // 16 + 1024)
         # needed with threads too: they may leave the file to one checker
         if verify:
             FastChecker[True, True].claim()
@@ -180,7 +177,7 @@ def main():
         _ = search^
         store.leave_nodes()
         try:
-            store = Store(_capacity(file.size, workers), file.size // 16 + 1024 + NAME_ROOM, nodes_ready=True)
+            store = Store(_capacity(file.size, workers), file.size // 16 + 1024, nodes_ready=True)
         except e:
             print("error:", e)
             exit(ERROR)

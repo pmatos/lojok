@@ -527,7 +527,8 @@ def firing(name, theorems, bad=False):
 
     t = f.const("hp")
     for i, x in enumerate(xs):
-        y = xs[i - 1] if bad and i == len(xs) - 1 else x
+        # the last use that the checker meets, which is after the rule is made
+        y = xs[1] if bad and i == 0 else x
         t = f.app(f.const("hd"), x, f.app(f.const("mk"), body(y, y)), t)
     many, few = bound(370) if theorems > 1 else 0, bound(12)
     for j in range(theorems):
@@ -543,6 +544,48 @@ def firing(name, theorems, bad=False):
 firing("rule_numbers", 40)
 firing("rule", 1)
 firing("rule_wrong", 1, True)
+
+
+def firing_wide(n, bad=None):
+    """A rule for a definition of n variables with binders that read them all.
+    With `bad`, the last use has other values there."""
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, prop = f.const("A"), f.sort(0)
+    f.axiom("a", A)
+    f.axiom("g", f.pi(A, A))
+    f.axiom("C", f.pi(*[A] * (n + 1), A))
+    f.axiom("F", f.pi(f.pi(A, A), A))
+    f.axiom("P", f.pi(A, prop))
+    f.axiom("p", prop)
+    f.axiom("hp", f.const("p"))
+    P, p, F, C = (f.const(x) for x in ("P", "p", "F", "C"))
+    f.axiom("mk", f.pi(A, f.app(P, f.var(0))))
+    body = lambda xs: f.app(F, f.lam(A, f.app(C, *xs, f.var(0))))
+    f.define("d", f.pi(*[A] * n, prop), f.lam(*[A] * n, f.pi(f.app(P, body([f.var(n - i) for i in range(n)])), p, p)))
+    f.axiom("hd", f.pi(*[A] * n, f.app(f.const("d"), *[f.var(n - 1 - i) for i in range(n)])))
+    xs = [f.const("a")]
+    for _ in range(39 + n):
+        xs.append(f.app(f.const("g"), xs[-1]))
+    t = f.const("hp")
+    for i in range(40):
+        args = xs[i : i + n]
+        given = list(args)
+        # the checker meets the uses from the last to the first, and the rule
+        # after 32 of them
+        if bad == "reversed" and i < 8:
+            given.reverse()
+        elif bad is not None and i == 0:
+            given[bad] = args[bad - 1]
+        t = f.app(f.const("hd"), *args, f.app(f.const("mk"), body(given)), t)
+    f.define("t", p, t)
+    f.save("rule_wide_%d%s" % (n, "" if bad is None else "_%s_wrong" % bad), bad is None)
+
+
+for n in (2, 5, 15):
+    firing_wide(n)
+    for bad in ("reversed", *range(0, n, 1 if n < 15 else 7)):
+        firing_wide(n, bad)
 
 
 # The type of an open term with a universe parameter is remembered for the
@@ -765,3 +808,256 @@ for name in ("closed", "open", "let", "level"):
         f.axiom("h", to(A))
         f.define("t", to(B if bad else A), f.const("h"))
         f.save("domain_first_%s%s" % (name, "_wrong" if bad else ""), not bad)
+
+
+# Environments of more than 16 values are in groups of 16. Here binders close
+# over many variables, and one of the values that they read is another one in
+# the second use.
+def closing(kind, size, slots, i, j=-1, first=None):
+    """The body of D is a binder that reads the slots of `size` more. In the
+    second use of D the i-th of them has another value, or for i < 0 only one
+    that is not read. With j, the i-th and the j-th value are swapped. With
+    `first`, an earlier declaration has a copy that reads these slots."""
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, prop, n = f.const("A"), f.sort(0), len(slots)
+    lam = kind == "lam"
+    to = A if lam else prop
+    T = f.pi(A, A) if lam else prop
+    f.axiom("a", A)
+    f.axiom("b", A)
+    f.axiom("C", f.pi(*[A] * (n + 1), to))
+    f.axiom("P", f.pi(T, prop))
+    term = lambda ss: (f.lam if lam else f.pi)(A, f.app(f.const("C"), *[f.var(s + 1) for s in ss], f.var(0)))
+    if first:
+        f.define("seed", f.pi(*[A] * size, T), f.lam(*[A] * size, term(first)))
+    f.define("D", f.pi(*[A] * size, T), f.lam(*[A] * size, term(slots)))
+    use = lambda xs: f.app(f.const("P"), f.app(f.const("D"), *xs))
+    xs = [f.const("a")] * size
+    if j >= 0:
+        xs[size - 1 - slots[j]] = f.const("b")
+    f.axiom("h", use(xs))
+    if j >= 0:
+        xs[size - 1 - slots[j]] = f.const("a")
+    unread = [s for s in range(size) if s not in slots][-1]
+    xs[size - 1 - (slots[i] if i >= 0 else unread)] = f.const("b")
+    f.define("t", use(xs), f.const("h"))
+    return f
+
+
+def opening(kind, size, slots, wrong, own=False):
+    """A function or a function type with the slots of `size` binders in its
+    environment gets an argument. `wrong` has the slots that are claimed. With
+    `own`, the type claims its own variable instead of the argument."""
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, n = f.const("A"), len(slots)
+    f.axiom("c", A)
+    f.axiom("d", A)
+    c, d = f.const("c"), f.const("d")
+    at = lambda name, ss, k, *more: f.app(f.const(name), *[f.var(s + k) for s in ss], *more)
+    if kind == "apply":
+        f.axiom("C", f.pi(*[A] * (n + 2), A))
+        f.axiom("Q", f.pi(A, f.sort(0)))
+        f.axiom("mk", f.pi(A, f.app(f.const("Q"), f.var(0))))
+        fun = f.lam(A, A, at("C", slots, 2, f.var(1), f.var(0)))
+        got = f.app(f.lam(f.pi(A, A, A), f.app(f.var(0), c, d)), fun)
+        f.define("t", f.pi(*[A] * size, f.app(f.const("Q"), got)), f.lam(*[A] * size, f.app(f.const("mk"), at("C", wrong, 0, c, d))))
+    elif kind == "walk":
+        # h c d for a variable h of a function type
+        f.axiom("F", f.pi(*[A] * (n + 2), f.sort(0)))
+        H = f.pi(A, A, at("F", slots, 2, f.var(1), f.var(0)))
+        f.define("t", f.pi(*[A] * size, H, at("F", wrong, 1, c, d)), f.lam(*[A] * size, H, f.app(f.var(0), c, d)))
+    else:
+        # (fun x => k x ...) c, with x first or last among the arguments of k,
+        # and in redex_old with constants for the others
+        f.axiom("F", f.pi(*[A] * (n + 2), f.sort(f.lit(1))))
+        f.axiom("k", f.pi(*[A] * (n + 1), f.pi(A, f.app(f.const("F"), *[f.var(n + 1 - i) for i in range(n + 2)]))))
+        put = lambda x, xs: [*xs, x] if kind == "redex_last" else [x, *xs]
+        at = lambda ss: [d if kind == "redex_old" else f.var(s + 1) for s in ss]
+        value = f.app(f.lam(A, f.app(f.const("k"), *put(f.var(0), at(slots)))), c)
+        # the variables, or c, that the type has under its own binder
+        claim = f.app(f.const("F"), *put(f.var(0) if own else c, at(wrong)), f.var(0))
+        f.define("t", f.pi(*[A] * size, f.pi(A, claim)), f.lam(*[A] * size, value))
+    return f
+
+
+wide = {
+    "16": (17, list(range(16))), "17": (18, list(range(17))), "gaps": (20, [0, 3, 15, 16, 18]),
+    "dense": (36, list(range(34))), "33": (40, [2, 16, 31, 32, 33, 38]), "50": (62, spread),
+    "far": (90, [0, 5, 17, 40, 62, 63, 64, 79, 80, 88])}
+for kind in ("lam", "pi"):
+    for name, (size, slots) in wide.items():
+        some = range(len(slots)) if len(slots) < 11 else [i for i in (0, 1, 14, 15, 16, 17, 31, 32, 33) if i < len(slots)]
+        for i in (-1, *some):
+            closing(kind, size, slots, i).save("wide_%s_%s%s" % (kind, name, "" if i < 0 else "_%d_wrong" % i), i < 0)
+    for i, j in ((0, 3), (1, 4), (2, 5), (3, 6), (3, 8), (6, 8), (7, 9)):
+        closing(kind, 62, spread, i, j).save("wide_%s_50_%d_%d_wrong" % (kind, i, j), False)
+    # after a copy that reads other slots: both near, or one or both not
+    for first, slots in (([0, 1, 5], [0, 2, 5]), ([0, 1, 2], [3, 4, 5]), ([0, 1, 2], [0, 17, 20]), ([0, 17, 20], [0, 1, 2]),
+                         ([1, 18, 40], [2, 18, 33]), ([1, 20, 33], [3, 22, 35])):
+        for i in range(-1, 3):
+            name = "wide_%s_copy_%s_%s" % (kind, "_".join(map(str, first)), "_".join(map(str, slots)))
+            closing(kind, 45, slots, i, first=first).save(name + ("" if i < 0 else "_%d_wrong" % i), i < 0)
+for kind in ("apply", "walk", "redex_first", "redex_last", "redex_old"):
+    for name, n in (("15", 15), ("16", 16), ("17", 17), ("31", 31), ("33", 33)):
+        size, slots = n + 2, list(range(n))
+        opening(kind, size, slots, slots).save("wide_%s_%s" % (kind, name), True)
+        if kind[:5] == "redex":
+            opening(kind, size, slots, slots, True).save("wide_%s_%s_own_wrong" % (kind, name), False)
+        for i in sorted({0, 1, 13, 14, 15, 16, n - 1}):
+            if i < n and kind != "redex_old":
+                wrong = slots[:i] + [n] + slots[i + 1:]
+                opening(kind, size, slots, wrong).save("wide_%s_%s_%d_wrong" % (kind, name, i), False)
+
+
+def copying(kind, size, first, slots, wrong):
+    """Two binders in one environment, the second a copy of the first that
+    reads other slots of the `size` binders. `wrong` has the slots that the
+    type claims for it."""
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, prop, n = f.const("A"), f.sort(0), len(slots)
+    lam = kind == "lam"
+    T = f.pi(A, A) if lam else prop
+    f.axiom("C", f.pi(*[A] * (n + 1), A if lam else prop))
+    f.axiom("E", f.pi(T, T, prop))
+    f.axiom("mk", f.pi(T, T, f.app(f.const("E"), f.var(1), f.var(0))))
+    term = lambda ss: (f.lam if lam else f.pi)(A, f.app(f.const("C"), *[f.var(s + 1) for s in ss], f.var(0)))
+    f.define("t", f.pi(*[A] * size, f.app(f.const("E"), term(first), term(wrong))),
+             f.lam(*[A] * size, f.app(f.const("mk"), term(first), term(slots))))
+    return f
+
+
+for kind in ("lam", "pi"):
+    for size, first, slots, other in ((6, [0, 1, 5], [0, 2, 5], 3), (6, [0, 2, 5], [0, 1, 5], 3), (24, [0, 1, 5], [0, 17, 20], 18),
+                                      (24, [0, 17, 20], [0, 1, 2], 3), (45, [1, 18, 40], [2, 18, 33], 34),
+                                      (44, list(range(20)), list(range(1, 21)), 30), (44, list(range(4, 40, 2)), list(range(5, 41, 2)), 4),
+                                      (90, [1, 64, 80], [2, 66, 81], 82)):
+        name = "wide_%s_env_%d_%s" % (kind, size, "_".join(map(str, [*first[:3], *slots[:3]])))
+        copying(kind, size, first, slots, slots).save(name, True)
+        for i in range(len(slots)):
+            if i < 3 or i > 14:
+                copying(kind, size, first, slots, slots[:i] + [other] + slots[i + 1:]).save("%s_%d_wrong" % (name, i), False)
+    # more than 12 variables, in groups that read different places
+    for name, size, slots in (("20", 20, [*range(4, 14), 16, 17, 18]), ("60", 60, [*range(6, 12), 17, *range(36, 46), 50, 55]),
+                              ("80", 80, [*range(6, 12), 20, 21, *range(66, 76)])):
+        closing(kind, size, slots, -1).save("wide_%s_groups_%s" % (kind, name), True)
+        for i in range(len(slots)):
+            closing(kind, size, slots, i).save("wide_%s_groups_%s_%d_wrong" % (kind, name, slots[i]), False)
+    # Copies of 13 variables or more. The claimed binder is one as well, and
+    # has other values only in slots that the first one doesn't read.
+    for size, no, first, slots, wrong in ((18, (12,), (5, 9), (3, 9), (3, 5)), (18, (12,), (3, 5), (5, 9), (3, 9)), (18, (), (13, 14), (4, 14), (4, 13)),
+                                          (22, (1, 2), (6, 18), (4, 18), (4, 6)), (22, (1, 2), (4, 6), (6, 18), (4, 18)),
+                                          (40, range(8, 24), (30, 35), (3, 35), (3, 30)), (40, range(8, 24), (3, 30), (30, 35), (3, 35)),
+                                          (62, range(14, 45), (3, 5), (5, 50), (3, 50)), (62, range(12, 45), (50, 58), (47, 58), (47, 50))):
+        read = [[i for i in range(size - 2) if i not in no and i not in out] for out in (first, slots, wrong)]
+        name = "wide_%s_env_%d_without_%d_%d_%d_%d" % (kind, size, *first, *slots)
+        copying(kind, size, read[0], read[1], read[1]).save(name, True)
+        copying(kind, size, *read).save(name + "_wrong", False)
+        # the same as the body of a function, whose type is known when it is
+        # evaluated
+        name = name.replace("env", "body")
+        closing(kind, size, read[1], -1, first=read[0]).save(name, True)
+        for i, s in enumerate(read[1]):
+            if s in first:
+                closing(kind, size, read[1], i, first=read[0]).save("%s_%d_wrong" % (name, s), False)
+
+
+# A field of a structure that a definition of n variables makes, evaluated
+# without the other field. The wrong claims have two of the values swapped.
+def field(n, swap=None, lets=False):
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, prop, S = f.const("A"), f.sort(0), None
+    block(f, [("S", f.sort(f.lit(1)), [("S.mk", f.pi(A, A, f.const("S")), 2)])], hasEta=True, hasProjections=True)
+    S = f.const("S")
+    f.axiom("C", f.pi(*[A] * n, A))
+    f.axiom("P", f.pi(A, prop))
+    f.axiom("mk", f.pi(A, f.app(f.const("P"), f.var(0))))
+    xs = [f.const("x%d" % i) for i in range(n)]
+    for i in range(n):
+        f.axiom("x%d" % i, A)
+    C = lambda ys: f.app(f.const("C"), *ys)
+    k = 1 if lets else 0
+    made = f.app(f.const("S.mk"), f.var(n - 1 + k), C([f.var(n - 1 - i + k) for i in range(n)]))
+    f.define("s", f.pi(*[A] * n, S), f.lam(*[A] * n, f.let(A, f.var(0), made) if lets else made))
+    ys = list(xs)
+    if swap:
+        i, j = swap
+        ys[i], ys[j] = xs[j], xs[i]
+    f.define("t", f.app(f.const("P"), f.proj("S", 1, f.app(f.const("s"), *xs))), f.app(f.const("mk"), C(ys)))
+    f.save("field_%d%s%s" % (n, "_let" if lets else "", "_%d_%d_wrong" % swap if swap else ""), not swap)
+
+
+for lets in (False, True):
+    for n in (2, 3, 13, 18):
+        field(n, None, lets)
+        for swap in {(0, 1), (0, n - 1), (n - 2, n - 1)}:
+            field(n, swap, lets)
+
+
+# The type of a value, an application that a let has given a name. It is made
+# from the arguments and the function's type. A wrong claim has the argument
+# before the right one, in one place or in all, or one from another place.
+def valued(n, wrong=None):
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A = f.const("A")
+    xs = [f.const("x%d" % i) for i in range(n)]
+    for i in range(n):
+        f.axiom("x%d" % i, A)
+    f.axiom("F", f.pi(*[A] * n, f.sort(f.lit(1))))
+    F = lambda ys: f.app(f.const("F"), *ys)
+    f.axiom("h", f.pi(*[A] * n, F([f.var(n - 1 - i) for i in range(n)])))
+    ys = list(xs)
+    if wrong == "all":
+        ys = xs[:1] + xs[:-1]
+    elif wrong:
+        ys[wrong[0]] = xs[wrong[1]]
+    f.define("t", F(ys), f.let(F(xs), f.app(f.const("h"), *xs), f.var(0)))
+    f.save("value_type_%d%s" % (n, "_all_wrong" if wrong == "all" else "_%d_%d_wrong" % wrong if wrong else ""), not wrong)
+
+
+for n in (2, 3, 16, 19):
+    valued(n)
+    valued(n, "all")
+    for wrong in sorted({(1, 0), (0, 1), (n - 1, n - 2), (n - 1, 0), (0, n - 1), (n // 2, n // 2 - 1)}):
+        valued(n, wrong)
+
+
+# Many environments that get the same value added, each of them as the second
+# one. An environment and a value are found by a short hash with
+# LOJOK_X_HASH=6, which the last environment shares with one of the others.
+for bad in (False, True):
+    f = File()
+    f.axiom("A", f.sort(f.lit(1)))
+    A, prop = f.const("A"), f.sort(0)
+    for x in ["a", "b", "c", "d"] + ["c%d" % i for i in range(200)]:
+        f.axiom(x, A)
+    a, b, c, d = (f.const(x) for x in "abcd")
+    f.axiom("p", prop)
+    f.axiom("hp", f.const("p"))
+    p = f.const("p")
+    f.axiom("F", f.pi(A, A, f.sort(f.lit(1))))
+    F = lambda x, y: f.app(f.const("F"), x, y)
+    f.axiom("h", f.pi(A, A, A, F(f.var(2), f.var(0))))
+    f.axiom("use", f.pi(A, F(f.var(0), d), F(f.var(1), c), p, p))
+    f.axiom("keep", f.pi(p, p, p))
+
+    def added(z, y, claim):
+        """y and z, and then two values more, one after the other"""
+        two = [f.let(A, w, f.app(f.const("h"), f.var(1), f.var(2), f.var(0))) for w in (d, c)]
+        first = two[0] if claim == z else f.app(f.const("h"), claim, claim, d)
+        use = f.app(f.const("use"), claim, first, two[1], f.const("hp"))
+        if claim != z:
+            # the first value after y and z in any case
+            use = f.app(f.const("use"), z, two[0], f.app(f.const("h"), z, z, c), use)
+        return f.app(f.const("keep"), f.let(A, y, f.let(A, z, use)))
+
+    # the last use is the innermost one
+    t = f.app(added(b, c, a if bad else b), f.const("hp"))
+    for i in range(200):
+        t = f.app(added(a, f.const("c%d" % i), a), t)
+    f.define("t", p, t)
+    f.save("push_second" + ("_wrong" if bad else ""), not bad)

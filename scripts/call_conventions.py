@@ -14,11 +14,12 @@ import re
 import sys
 
 NAMES = """
-_abstract _arg_other _const_line _eq _eval _eval_app _eval_binder _eval_miss
-_hash_lazy _infer_app _infer_call _infer_const _infer_miss _infer_pi _inst
-_inst_ll_miss _lam_walk _level_list _mentions _proj_end _trim_build _try_probe
-_type_of_miss _unfold_new _value _whnf_core_miss _whnf_miss apply_at fire
-has_undef_param instantiate_at neu_append_at sub unfold_step
+_abstract _app_on _arg_other _const_line _eq _eval _eval_app _eval_binder
+_eval_miss _hash_lazy _infer_app _infer_call _infer_const _infer_miss
+_infer_pi _inst _inst_ll_miss _lam_walk _level_list _mentions _proj_end
+_rest_on _try_probe _type_of_miss _unfold_new _value _whnf_core_miss
+_whnf_miss _wide_on apply_at fire has_undef_param infer_redex inst
+instantiate_at neu_append_at sub unfold_step zeta
 """.split()
 
 # Rare calls in the loader's hottest loop. Its vectors have no register that a

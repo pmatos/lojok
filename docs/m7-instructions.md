@@ -63,6 +63,97 @@ An arena-style LLVM 23 CSPGO build with the JSON-key and irregular-replay
 fixes accepted mathlib in 365.37 G hardware-counted instructions at
 `-j 1`. The branch before those fixes used 365.35 G.
 
+### Values on the stack and environments as blocks on 2026-12-25
+
+Two changes to where the values of variables are kept, on top of the
+sections below. By DynamoRIO with retrained profiles, the slices in the order of names:
+
+| File | before (87f448c) | with AVX-512 | | before | for x86-64-v3 | |
+|---|---:|---:|---:|---:|---:|---:|
+| Mathlib | 53.98 G | 51.31 G | −4.9% | 60.33 G | 58.36 G | −3.3% |
+| p100k, its first 100,000 declarations | 5.746 G | 5.537 G | −3.6% | 6.362 G | 6.235 G | −2.0% |
+| m2, a slice of mathlib | 2.656 G | 2.554 G | −3.8% | 2.958 G | 2.915 G | −1.5% |
+
+Peak memory on mathlib goes from 11.1 GB to 10.4 GB with AVX-512, and from
+10.4 GB to 10.7 GB without. About 0.15 GB of that is the table of names, which
+also had room for the terms made while checking. The savings below are those on
+mathlib with AVX-512.
+
+**A function's type is evaluated with its values on the argument stack.** To
+infer the type of `f a b`, the checker evaluates parts of f's type: each
+domain, and the codomain at the end. Every argument used to be added to an
+environment for that, although most such environments served one evaluation and
+were never seen again. Now the values of the closure's environment are copied
+to the stack once (`_frame`), the arguments go in front of them (`_add_on`),
+and `_ev_on` evaluates the term with its variables there. `_app_on` and
+`_rest_on` are `_eval_app` and `_eval_binder` for that. The caches find a term
+by the values it reads, so it does not matter to them where those lie. The
+same is done where an argument is put into a function's body (`apply_at`,
+`inst`, `pi_result`) and for the types of a structure's fields. (−1.9%)
+
+- A closure or a term of more than 12 variables (four without AVX-512) still needs an environment, and
+  gets one made of just what it reads (`_env_from`) or of all the values
+  (`_wide_on`).
+- An environment of more than 16 values is not copied. `_walk_env` adds the
+  arguments to it as before.
+
+**An environment is a block of 16 values and the environment of the older
+ones** (`ERec`). There were links to the environments one to four steps out,
+so that every environment kept all those that it was made from. The new record
+has 80 bytes instead of 96, and one that is cut down to what a term reads takes
+one or two stores where it took a chain of them. (−1.6%, and 0.7 GB less)
+
+- **Environments of closures are found by their values** (`gtab`). They have
+  the mark `ENV_KNOWN`, there is only one with the same values, and `rest` is
+  always one of them. All others come from adding a value to an environment
+  and are found from there, as before. Closures may have marked ones only,
+  which the verify modes check.
+- An earlier version of this was 0.5% worse (see "Sixteen words at a time").
+  Then every environment was looked up like that, and with the types on the
+  stack there are half as many.
+- Values past the 16th are in blocks of their own, so cutting down an
+  environment of n values takes n / 16 records.
+- **Without AVX-512** the environments have 16 values as well, where there were
+  four. The values that a term reads are collected with `pdep`, `pext` and
+  `vpgatherdd` (`_gather`).
+
+**Sessions are longer**, as they need fewer and smaller records: they end at
+6 << 24 words of argument lists (`LOJOK_X_ITEMS`) instead of 5 << 24. The tables
+of values and spines start twice as large, and the one of spines fills up to
+11/16, so that it no longer grows once in the middle of a session. (−1.3%, and
+0.7 GB more)
+
+**28 mistakes were planted in the new code, one at a time.** Seven accepted a
+wrong proof or could have, and passed every file there was: an environment for
+a copy with the values in the first term's slots or in its own (two places), an
+older variable or the newest one left out when the argument of a redex takes
+the place of its variable, a block of older values taken for closed, the
+arguments of a definition in the wrong order when only one field of its
+structure is evaluated, and an argument too few in the type of an application's
+value. The same mistake in a compiled rule passed as well, since the old
+`rule_wrong` had its wrong use before the rule was made. `wide_*`, `field_*`,
+`value_type_*` and `rule_wide_*` in `tests/keys` catch them now. The mistakes in
+the comparisons for `gtab` and `etab` need two equal hashes. The run with short
+hashes catches them, the latter with `push_second_wrong`, and the ones in `_trim_wide` with `LOJOK_X_WIDE=0`, which
+`scripts/check_fixtures.sh` uses for `tests/keys` too now. One can't change a
+verdict: a trimmed environment that keeps more values than it has to.
+
+Tried without a gain:
+
+- The type and the value of an argument in one pass over it: 0.7% and 0.8% more
+  in two versions. The value costs little once the type is known, because the
+  caches have its parts.
+- Terms of more than 12 variables evaluated on the stack without a cache for
+  them: 6% more without AVX-512, where that starts at five variables.
+- The domain of a function type evaluated on the stack before its closure is
+  made: no difference.
+- No look at `wtab` for an application that has no copy: 4 to 6% of those looks
+  find something, but what they find saves more than the others cost (0.4%
+  worse, without the marks that this would need).
+- Sessions of 8 << 24 words: 0.2% more instructions than 6 << 24, and 1 GB more.
+- `wtab` or `evtab` twice as large doesn't fit below 2^31, where the addresses
+  of the caches have to be.
+
 ### Vectors, first records and fewer steps together on 2026-12-25
 
 The sections on records found through their parent, tests that never fire,
@@ -92,6 +183,9 @@ What stayed are their tests: `tests/reuse` evaluates one term at 256 values and
 then uses it at other values and universe levels.
 
 ### Records found through their parent on 2026-12-25
+
+Environments have another layout since "Values on the stack" above; the way to
+the first one added to another is the same.
 
 Every environment, argument list and closure is unique: its hash is looked up
 in a table before it is made. Most are never looked up again. On p100k that
@@ -313,7 +407,8 @@ steps then. `scripts/pgo.sh` builds for the processor it runs on, and each
 build has its profile in `pgo/`. The checker has no test for the processor
 while it runs.
 
-An environment has 96 bytes with AVX-512, and 48 without, instead of 36. So
+The next paragraphs describe environments as they were before "Values on the
+stack" above. An environment has 96 bytes with AVX-512, and 48 without, instead of 36. So
 that a session doesn't grow with it, it ends at 24 << 20 environments. Counts
 for all of mathlib, with the changes in the sections around this one:
 

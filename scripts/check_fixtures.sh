@@ -13,7 +13,7 @@ caches="tests/blocks tests/compare tests/deep tests/inductive tests/keys tests/l
 python3 scripts/run_tests.py --jobs "$jobs" $caches \
   tests/copies tests/hunt tests/limits tests/loader tests/order tests/parallel tests/prelude tests/reader tests/v436 tests/v438
 # the trimming that otherwise starts only in long declarations
-LOJOK_X_WIDE=0 python3 scripts/run_tests.py --jobs "$jobs" tests/deep
+LOJOK_X_WIDE=0 python3 scripts/run_tests.py --jobs "$jobs" tests/deep tests/keys
 # shellcheck disable=SC2086
 python3 scripts/compare_orders.py --jobs "$jobs" $caches tests/copies tests/hunt tests/order tests/parallel tests/prelude
 # shellcheck disable=SC2086
