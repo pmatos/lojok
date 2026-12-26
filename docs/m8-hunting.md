@@ -51,6 +51,11 @@ Two more programs cover what small strange files do not:
 the build with tiny caches, four threads, the order of names, short hashes with
 `--verify-shallow`, `--verify-fresh`.
 
+In one file of 12, a constructor is marked unsafe as well. For format 3.1 this
+means nothing, as Lean makes the constructors itself, but lojok then checks the
+declarations in Lean's own order ([replay.mojo](../lojok/replay.mojo)), which no
+ordinary file needs. The first runs on GitHub found four faults there.
+
 ## Every night
 
 `.github/workflows/hunt.yml` runs all three for 45 minutes each night with a new
@@ -81,6 +86,9 @@ When a run fails:
 | metadata | declines `mdata` inside an inductive type | Lean compares such types with the metadata, and rejects some. lojok drops metadata when it reads the file. |
 | binder names | declines a nested type that occurs twice under binders with other names | The loader drops binder names, and Lean compares them there. |
 | quotient names | format 3.1: declines a `quot` record whose name is not `Quot` or whose kind is another | v4.36.0 adds all four constants for any such record, whatever it says. No exporter writes one. |
+| early literal | declines a string literal that Lean's order reaches before `String.ofList` and the like | Lean goes by the names. lojok first wants to see their types checked. Only files that need Lean's own order have this. |
+| newer format | declines a format version after 3.2 | lojok does not know its rules. The hunt asks v4.36.0 about such a file, as it asks for any version but 3.2. |
+| loose variables | format 3.1: declines a constructor whose type has a variable that nothing binds, if its record is unsafe | v4.36.0 binds the variable anew without a word, and does not compare the result with an unsafe record. If the record is safe, both reject. |
 | own names | goes by the definition in a file that gives `Nat.add` and the like another meaning, and rejects literals there | Lean goes by the name alone. See "Trusted names" in [m3-inductive.md](m3-inductive.md). The hunt gives this reason only if Lean's kernel agrees with lojok about the same file with these names changed. So an accepted proof here is one that Lean accepts too when it has to go by the definitions. |
 | slow | gives the right verdict after more than 10 seconds | Some comparisons of huge powers run to the fast engine's limit before the reference engine decides. |
 | slow in Lean too | gets no verdict in time, like Lean | |
@@ -129,6 +137,9 @@ The first runs on GitHub, on 2026-12-26, found these:
 | Format 3.1: an unsafe or partial declaration named `Quot`, which LeanChecker v4.36.0 looks for among the declarations it added | wrong accept, harmless: nothing can use it | rejects |
 | Arithmetic in a file whose inductive types need the replay plan, for example one with an unsafe constructor in a safe type | no verdict, out of memory: `2 ^ 20` was computed step by step | natively, as in other files |
 | The same files with powers over Lean's limit | wrong accept, harmless: the statements are true | rejects |
+| The same files, with a projection out of a type that nothing names before | wrong reject | Lean's order counts the type's name |
+| The same files, with a string literal before `String.ofList` | wrong reject | declines |
+| The same files, with a variable in a constructor's type that nothing binds | wrong reject | declines |
 | A format version such as `" 3.2.0"`, with a space | read as 3.2 by lojok, as 3.1 by the hunt | 3.1, like any line without a proper version |
 | A repeated key in a header without a format version | needless decline | 3.1 |
 

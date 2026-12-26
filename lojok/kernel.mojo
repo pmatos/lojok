@@ -555,13 +555,13 @@ struct TypeChecker(Movable):
                     continue
                 seen[e] = True
                 var k = self.s[].kind(e)
-                if k == E_CONST:
-                    var j = env[].lookup(self.s[].a(e))
+                if k == E_CONST or k == E_PROJ:
+                    var j = env[].lookup(self.s[].a(e) if k == E_CONST else self.s[].b(e))
                     if j != NONE and Int(j) < env[].n_file:
                         var r = env[].decls[Int(j)]
                         if r.safety == SAFE and r.block != NONE:
                             self.uses_blocks.append(r.block)
-                elif k == E_APP or k == E_LAM or k == E_PI:
+                if k == E_APP or k == E_LAM or k == E_PI:
                     stack.append(self.s[].a(e))
                     stack.append(self.s[].b(e))
                 elif k == E_LET:
@@ -1168,6 +1168,9 @@ struct TypeChecker(Movable):
             what = "byte array"
         for n in names:
             if self.find_const(n) == NONE:
+                if self.replaying and ok:
+                    # Lean goes by the name, and has not added it yet
+                    self.unsupported("a " + what + " literal before the constants it abbreviates")
                 raise Error("kernel: a " + what + " literal needs the unknown constant '" + self.s[].name_to_string(n) + "'")
         if not ok:
             raise Error("kernel: a " + what + " literal needs the standard types of the constants it abbreviates")

@@ -653,6 +653,14 @@ def change_kind(m, i, rng):
     m.decls[i] = (new, base)
 
 
+def leave_order(m, rng):
+    """Mark a constructor of a safe type unsafe. In format 3.1 its meaning is
+    the same, but lojok then follows Lean's own order through the file."""
+    blocks = [d for kind, d in m.decls if kind == "inductive" and d["ctors"]]
+    if blocks and "'3.1" in str(m.meta):
+        rng.choice(rng.choice(blocks)["ctors"])["isUnsafe"] = True
+
+
 def leaves(o, way=()):
     """Every field of a record that is no record itself, with the way there."""
     for k, v in o.items():

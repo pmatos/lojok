@@ -1,0 +1,2 @@
+outcome: accept
+# an unsafe constructor whose type has a loose bound variable, which Lean v4.36.0 binds anew; lojok declines

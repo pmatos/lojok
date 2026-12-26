@@ -2881,3 +2881,4 @@ tests/hunt/replay_literal_31.ndjson
 tests/hunt/replay_forged_mul_31.ndjson
 tests/hunt/version_space.ndjson
 tests/hunt/version_missing_repeat.ndjson
+tests/hunt/replay_projection_31.ndjson

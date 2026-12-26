@@ -53,6 +53,9 @@ EXPLAINED = (
     ("declined", r"metadata in an inductive type", "metadata"),
     ("declined", r"may nest one type under binders with different names", "binder names"),
     ("declined", r"generated constant|quotient constant the export lacks", "missing"),
+    ("declined", r"export format \S+ is newer than", "newer format"),
+    ("declined", r"literal before the constants", "early literal"),
+    ("declined", r"constructor's type has loose bound variables", "loose variables"),
     ("declined", r"quotient declaration with an unexpected name", "quotient names"),
     ("rejected", r"\b(literal|prelude|built-in|native)", "own names"),
 )
@@ -173,7 +176,12 @@ class Seeds:
             except Unreadable:
                 self.models[f] = None
         m = self.models[f]
-        return m.copy() if m else None
+        if m is None:
+            return None
+        m = m.copy()
+        if rng.random() < .08:
+            hunt_nets.leave_order(m, rng)
+        return m
 
 
 class Way:
