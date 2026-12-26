@@ -1,0 +1,2 @@
+outcome: accept
+# uses T.rec, which the file lacks and Lean generates; T comes later

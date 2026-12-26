@@ -40,7 +40,12 @@ comes after all it uses (see "The order of names" in
 - A constant declared later in the file is present, because replay would
   have checked it first. lojok has not checked it yet, so the reference
   makes the outcome unknown. lean4export writes declarations in dependency
-  order: init, std and the other corpora have no such references.
+  order: init, std and the other corpora have no such references. The same
+  holds for the recursor `T.rec` of a type that comes later or is itself
+  unknown, even if the file lacks it, because Lean generates it.
+- Declarations that use each other in a circle are an error in replay. When a
+  reference to a later declaration makes an item unknown, lojok looks for
+  such a circle once and rejects the file if there is one.
 
 Every declaration that replay checks ends in one of three states:
 

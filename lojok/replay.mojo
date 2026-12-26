@@ -9,7 +9,7 @@ separates traversal of export records from checking them in the kernel
 environment as it exists at each step.
 """
 
-from lojok.env import D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE
+from lojok.env import D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE
 from lojok.expr import mk_const
 from lojok.inductive import IndDecl, IndFlags
 from lojok.kernel import TypeChecker, EPtr
@@ -239,6 +239,12 @@ struct _Replay:
             return NONE
         return self.env[].lookup(n)
 
+    def is_plain(self, i: UInt32) -> Bool:
+        """Replay adds record i as it is, right after the constants it uses."""
+        var d = self.env[].decls[Int(i)]
+        var plain = d.kind == D_AXIOM or d.kind == D_DEF or d.kind == D_THM or d.kind == D_OPAQUE
+        return plain and d.safety == SAFE and self.lookup(d.name) == i
+
     def _name(mut self, n: UInt32, mut out: List[UInt32]):
         if self.nstamp[Int(n)] != self.epoch:
             self.nstamp[Int(n)] = self.epoch
@@ -405,6 +411,11 @@ def needs_replay(s: SPtr, env: EPtr, tc: TypeChecker) -> Bool:
             continue
         if Int(d.all_len) != len(line):
             return True
+        if not tc.v438 and i > 0 and env[].decls[i - 1].kind == D_INDUCT and env[].decls[i - 1].block == d.block:
+            # the type that replay reaches first gives the parameters
+            var before = env[].decls[i - 1]
+            if d.n0 != before.n0 or tc.decl_lparams(d) != tc.decl_lparams(before):
+                return True
         for k in range(len(line)):
             if env[].ids[Int(d.all_off) + k] != line[k]:
                 return True
@@ -417,6 +428,37 @@ def needs_replay(s: SPtr, env: EPtr, tc: TypeChecker) -> Bool:
             elif not tc.v438 and env[].lookup(tc.n_inhabited_dummy) != NONE:
                 return True
     return False
+
+
+def used_in_a_circle(s: SPtr, env: EPtr, tc: TypeChecker) raises -> UInt32:
+    """A definition, theorem, axiom or opaque constant that depends on itself
+    through others of these, or NONE. Replay always rejects a file with such
+    a circle: it adds one of the constants before one that it names."""
+    var r = _Replay(s, env, tc)
+    var n = len(env[].decls)
+    var state = List[UInt8](length=n, fill=0)  # 1: on the path, 2: done
+    var path = List[UInt32]()
+    var uses = List[List[UInt32]]()
+    for first in range(n):
+        if state[first] != 0 or not r.is_plain(UInt32(first)):
+            continue
+        path.append(UInt32(first))
+        uses.append(r.used(UInt32(first)))
+        state[first] = 1
+        while len(path) > 0:
+            if len(uses[len(uses) - 1]) == 0:
+                state[Int(path.pop())] = 2
+                _ = uses.pop()
+                continue
+            var i = r.lookup(uses[len(uses) - 1].pop())
+            if i == NONE or not r.is_plain(i) or state[Int(i)] == 2:
+                continue
+            if state[Int(i)] == 1:
+                return i
+            state[Int(i)] = 1
+            path.append(i)
+            uses.append(r.used(i))
+    return NONE
 
 
 def replay_plan(s: SPtr, env: EPtr, tc: TypeChecker) raises -> ReplayPlan:

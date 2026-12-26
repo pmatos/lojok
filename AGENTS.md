@@ -45,6 +45,7 @@ work, and we set out to achieve what looks impossible. In practice:
 | [docs/m5-scale.md](docs/m5-scale.md) | Speed tiers 1 and 2 on every corpus, allocation work, fresh cache verification |
 | [docs/m6-parallel.md](docs/m6-parallel.md) | Parallel checking: the block frontier, cancellation, worker stores, D4 |
 | [docs/m7-instructions.md](docs/m7-instructions.md) | The fast engine, mathlib instruction counts against nano-lean, PGO, open decisions |
+| [docs/m8-hunting.md](docs/m8-hunting.md) | Looking for wrong verdicts every night: the nets, what to do with a finding, differences that stay |
 | [docs/lean-kernel-challenge.md](docs/lean-kernel-challenge.md) | The Lean Kernel Challenge problems as benchmarks, and how the 4.37.0 kernel differs from 4.36.0 |
 | `scripts/arena_baseline.py` | Prints the current arena numbers we compete against |
 
@@ -138,6 +139,9 @@ scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecke
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included
 scripts/compare_orders.py [PATH...] # the order of names vs file order: verdicts and messages
 LOJOK_ORDER=file build/lojok FILE   # check in file order; `names` forces the order of names on small files
+scripts/hunt.py --seconds 60 --seed N  # new files on which lojok and Lean disagree, cut down; docs/m8-hunting.md
+scripts/hunt_proofs.py --seconds 60 # the same with changed theorems of Lean's library
+scripts/hunt_arena.py               # the arena's small tests as they are today, open pull requests included
 scripts/ref_loader.py FILE          # independent Python loader; diff with `lojok --dump`
 scripts/cleanroom.sh [ARENA_REV]    # build HEAD in Ubuntu 22.04 + the arena's nix shell
 scripts/arena_baseline.py           # the arena numbers we compete against

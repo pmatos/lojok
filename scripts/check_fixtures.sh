@@ -11,11 +11,11 @@ jobs=${JOBS:-2}
 caches="tests/blocks tests/compare tests/deep tests/inductive tests/keys tests/levels tests/numbers tests/opaque tests/recursors tests/reuse"
 # shellcheck disable=SC2086
 python3 scripts/run_tests.py --jobs "$jobs" $caches \
-  tests/copies tests/limits tests/loader tests/order tests/parallel tests/prelude tests/reader tests/v436 tests/v438
+  tests/copies tests/hunt tests/limits tests/loader tests/order tests/parallel tests/prelude tests/reader tests/v436 tests/v438
 # the trimming that otherwise starts only in long declarations
 LOJOK_X_WIDE=0 python3 scripts/run_tests.py --jobs "$jobs" tests/deep
 # shellcheck disable=SC2086
-python3 scripts/compare_orders.py --jobs "$jobs" $caches tests/copies tests/order tests/parallel tests/prelude
+python3 scripts/compare_orders.py --jobs "$jobs" $caches tests/copies tests/hunt tests/order tests/parallel tests/prelude
 # shellcheck disable=SC2086
 LOJOK_X_HASH=6 LOJOK_X_SESSION=6 python3 scripts/run_tests.py --jobs "$jobs" --args "--verify-shallow 1" $caches
 MOJO_FLAGS="-D LOJOK_SMALL=13" scripts/build.sh build/lojok-small

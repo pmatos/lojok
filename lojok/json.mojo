@@ -623,6 +623,43 @@ struct JsonDoc(Movable):
             v = v * 10 + d
         return v
 
+    @inline(.never)
+    def digits(self, tok: Int) raises -> String:
+        """The canonical decimal digits of a natural number, which the
+        loader has accepted (see Parser._num)."""
+        var p = self.p
+        var s = self.start(tok)
+        var e = self.end(tok)
+        if p[unsafe_offset=s] == 45:
+            s += 1
+        var out = String()
+        var decimals = 0
+        var i = s
+        var frac = False
+        while i < e and p[unsafe_offset=i] != 101 and p[unsafe_offset=i] != 69:
+            var c = p[unsafe_offset=i]
+            if c == 46:
+                frac = True
+            else:
+                if frac:
+                    decimals += 1
+                if out.byte_length() > 0 or c != 48:
+                    out += chr(Int(c))
+            i += 1
+        var shift = 0
+        if i < e:
+            i += 1
+            if p[unsafe_offset=i] == 43 or p[unsafe_offset=i] == 45:
+                i += 1
+            while i < e:
+                shift = shift * 10 + Int(p[unsafe_offset=i]) - 48
+                i += 1
+        if out.byte_length() == 0:
+            return String("0")
+        for _ in range(shift - decimals):
+            out += "0"
+        return out^
+
     def boolean(self, tok: Int) raises -> Bool:
         if self.kind(tok) == T_TRUE:
             return True

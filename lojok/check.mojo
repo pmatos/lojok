@@ -35,7 +35,7 @@ from lojok.order import IN_FILE_ORDER, names_order
 from lojok.prelude import inspect
 from lojok.quick import quick_block
 from lojok.quot import add_quot, check_quot
-from lojok.replay import needs_replay, replay_plan
+from lojok.replay import needs_replay, replay_plan, used_in_a_circle
 from lojok.store import Store, NODE_STEP, NONE
 from lojok.threads import Pool, CHECKER_STACK_BYTES, nap_us
 
@@ -629,6 +629,28 @@ def _check_decl_fast(mut tc: TypeChecker, d: Decl, i: Int) raises -> Int:
     return FAST_FELL_BACK
 
 
+@inline(.never)
+def _review(mut tc: TypeChecker, mut status: Int, mut err: String, forward: Bool) raises:
+    """Correct the outcome of an item that did not pass, where the file has
+    declarations in an order or with a gap that Lean fills."""
+    var env = tc.env
+    if status == FAILED:
+        if err.startswith("kernel: unknown constant") and tc.absent != NONE and tc.may_be_generated(tc.absent):
+            status = UNKNOWN
+            tc.reason = "reference to a generated constant of an undecided type, which the export lacks"
+        return
+    if not forward or len(env[].done) != 0:
+        return
+    # what follows may unfold a circle of definitions without end
+    if not tc.circle_known:
+        tc.circle = used_in_a_circle(tc.s, env, tc)
+        tc.circle_known = True
+    if tc.circle != NONE:
+        status = FAILED
+        tc.unknown = False
+        err = "kernel: '" + tc.s[].name_to_string(env[].decls[Int(tc.circle)].name) + "' depends on itself"
+
+
 def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Bool) raises -> Outcome:
     """Check the item at record i: a block [i, next), the quotient or a
     declaration. Resource and internal errors become ERROR. With shared_env,
@@ -678,6 +700,8 @@ def _check_item(mut tc: TypeChecker, i: Int, next: Int, d: Decl, shared_env: Boo
         elif status == FAILED and tc.read_unverified:
             status = UNKNOWN
             tc.reason = "failure depends on unverified inductive metadata"
+    if status == UNKNOWN or status == FAILED:
+        _review(tc, status, err, tc.forward_refs != fw0)
     var o = Outcome(status)
     o.fast = fast
     o.err = err^

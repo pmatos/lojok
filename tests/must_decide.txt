@@ -2194,3 +2194,15 @@ tests/deep/redex_small_shared_differs.ndjson
 tests/deep/redex_small_shared_differs_31.ndjson
 tests/deep/redex_small_shared_same.ndjson
 tests/deep/redex_small_shared_same_31.ndjson
+# Found by scripts/hunt.py (docs/m8-hunting.md)
+tests/hunt/circle_unfolded.ndjson
+tests/hunt/nested_in_a_numbered_type.ndjson
+tests/hunt/number_31_escape.ndjson
+tests/hunt/number_31_escape_other_digit.ndjson
+tests/hunt/number_31_underscore.ndjson
+tests/hunt/number_31_underscore_double.ndjson
+tests/hunt/number_31_underscore_first.ndjson
+tests/hunt/number_32_escape.ndjson
+tests/order/proofs_by_each_other.ndjson
+tests/hunt/parameters_disagree_31.ndjson
+tests/hunt/parameters_disagree_31_bad.ndjson
