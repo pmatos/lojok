@@ -51,6 +51,7 @@ from lojok.store import (
     Store, ScratchMark, NONE, KIND_BITS, E_BVAR, E_SORT, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT,
     E_STR, E_BYTES, E_PROJ, E_FVAR, N_NUM,
 )
+from lojok.threads import CHECKER_STACK_BYTES
 
 comptime EPtr = Pointer[Env, MutUntrackedOrigin]
 
@@ -94,6 +95,12 @@ def nat_op_names() -> List[String]:
     ]
 
 
+def stack_limit() -> Int:
+    """The lowest address for this thread's recursion: half of its stack."""
+    var here = 0
+    return Int(Pointer(to=here)) - CHECKER_STACK_BYTES // 2
+
+
 struct TypeChecker(Movable):
     var s: SPtr
     var env: EPtr
@@ -126,6 +133,8 @@ struct TypeChecker(Movable):
     var cancel_at: Int
     """Address of the shared stop index, or 0. A check of an item after it
     is abandoned: the sequential checker would never have started it."""
+    var stack_low: Int
+    """The address that this engine's recursion may not pass."""
     var poll_n: Int
     """Constants the official kernel generated for a checked block that the
     export does not contain. A reference to one is undecidable here."""
@@ -291,6 +300,7 @@ struct TypeChecker(Movable):
         self.slow_tick = False
         self.cancel_at = 0
         self.poll_n = 0
+        self.stack_low = stack_limit()
         self.order_clashes = 0
         self.replaying = False
         self.unknown = False
@@ -884,6 +894,11 @@ struct TypeChecker(Movable):
 
     @always_inline
     def _tick(mut self) raises:
+        var here = 0
+        if Int(Pointer(to=here)) < self.stack_low:
+            # A definition that is undecided, as it uses a later one, may
+            # reduce without end once another declaration unfolds it.
+            self.unsupported("the terms reduce too deeply")
         if self.slow_tick:
             self.poll_n -= 1
             if self.poll_n <= 0:

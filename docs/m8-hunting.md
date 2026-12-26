@@ -140,6 +140,7 @@ The first runs on GitHub, on 2026-12-26, found these:
 | The same files, with a projection out of a type that nothing names before | wrong reject | Lean's order counts the type's name |
 | The same files, with a string literal before `String.ofList` | wrong reject | declines |
 | The same files, with a variable in a constructor's type that nothing binds | wrong reject | declines |
+| An ill-typed definition such as `(fun x => x x) (fun x => x x)` before a type it uses, and a theorem that unfolds it | crash: the recursion had no end | declines once half of the stack is used |
 | A format version such as `" 3.2.0"`, with a space | read as 3.2 by lojok, as 3.1 by the hunt | 3.1, like any line without a proper version |
 | A repeated key in a header without a format version | needless decline | 3.1 |
 

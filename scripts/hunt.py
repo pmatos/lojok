@@ -253,7 +253,7 @@ class Hunter:
                 pass
         if ours == "timeout":
             return self.why_slow(text, lean, way, why)
-        reason = next((why for o, m, why in EXPLAINED if o == ours and re.search(m, message)), None)
+        reason = self.known(ours, message)
         if reason is None:
             # Lean computes by name, lojok only if the definition is Lean's.
             # So Lean must agree with lojok once these names are others.
@@ -297,7 +297,16 @@ class Hunter:
         except (Unreadable, RecursionError):
             pass
         # it may also have been killed for lack of memory, see judge
-        return "slow" if any(way.run(path, 6 * SLOW)[0] == lean for _ in range(2)) else None
+        for _ in range(2):
+            ours, message = way.run(path, 6 * SLOW)
+            if ours == lean:
+                return "slow"
+            if ours == "declined":
+                return self.known(ours, message)
+        return None
+
+    def known(self, ours, message):
+        return next((why for o, m, why in EXPLAINED if o == ours and re.search(m, message)), None)
 
     def lean(self, text):
         path = self.work / "other.ndjson"

@@ -29,7 +29,7 @@ from lojok.fast import FastChecker, TPtr, env_int, fast_check_decl, fast_check_t
 from lojok.memo import Memo
 from lojok.io import monotonic_ns, restart, thread_cpu_ns
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
-from lojok.kernel import TypeChecker, EPtr
+from lojok.kernel import TypeChecker, EPtr, stack_limit
 from lojok.level import SPtr
 from lojok.order import IN_FILE_ORDER, names_order
 from lojok.prelude import inspect
@@ -921,6 +921,7 @@ def _par_worker(ctx: Int, t: Int):
     var copied = I64Ptr(unsafe_from_address=job[].copied)
     var tops = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=job[].tops)
     var base = tc[].s[].count
+    tc[].stack_low = stack_limit()
     var k = 0
     var end = 0
     var waited = 0
