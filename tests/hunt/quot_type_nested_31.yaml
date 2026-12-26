@@ -1,0 +1,2 @@
+outcome: reject
+# Lean 4.36 compares every field of a type named `Quot`, here a wrong numNested

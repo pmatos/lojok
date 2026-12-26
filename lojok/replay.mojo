@@ -270,6 +270,7 @@ struct _Replay:
                 stack.append(self.s[].b(e))
                 stack.append(self.s[].c(e))
             elif k == E_PROJ:
+                self._name(self.s[].b(e), out)
                 stack.append(self.s[].a(e))
 
     def _begin(mut self):

@@ -1,0 +1,2 @@
+outcome: reject
+# 2 ^ 20 against 3 ^ 20, where the constructor of Pow is marked unsafe; Lean makes it anyway

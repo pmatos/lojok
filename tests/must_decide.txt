@@ -2868,3 +2868,17 @@ tests/keys/wide_walk_33_15_wrong.ndjson
 tests/keys/wide_walk_33_16_wrong.ndjson
 tests/keys/wide_walk_33_1_wrong.ndjson
 tests/keys/wide_walk_33_32_wrong.ndjson
+tests/hunt/quot_unsafe_31.ndjson
+tests/hunt/quot_partial_31.ndjson
+tests/hunt/quot_unsafe_axiom_31.ndjson
+tests/hunt/quot_unsafe_32.ndjson
+tests/hunt/quot_own_31.ndjson
+tests/hunt/quot_type_nested_31.ndjson
+tests/hunt/quot_unsafe_type_31.ndjson
+tests/hunt/replay_pow_31.ndjson
+tests/hunt/replay_limit_31.ndjson
+tests/hunt/replay_literal_31.ndjson
+tests/hunt/replay_forged_mul_31.ndjson
+tests/hunt/version_space.ndjson
+tests/hunt/version_missing_repeat.ndjson
+tests/hunt/replay_projection_31.ndjson

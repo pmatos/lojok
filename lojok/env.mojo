@@ -113,8 +113,12 @@ struct Prelude(Copyable, Movable):
         self.bytes_get = False
 
     def types_only(self) -> Self:
-        """For an environment built up in another order: only the types."""
+        """For an environment built up in another order: the types, and the
+        operations on numerals. Those are Lean's by the digests of the
+        export's records, and no file is accepted if one of them is missing
+        from that environment or differs in it."""
         var p = Self()
+        p.ops = self.ops.copy()
         p.nat_ok = self.nat_ok
         p.str_ok = self.str_ok
         p.bytes_ok = self.bytes_ok
