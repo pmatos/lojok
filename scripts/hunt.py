@@ -481,6 +481,8 @@ def report(a, ways, oracles, files, kinds):
                     official, c["why"], ours, c["message"], c["way"], c["net"], a.seed, c["number"], " ".join(c["seeds"])))
             print("  %s (%d lines), %s:%s:%d as %s; leanchecker itself: %s; %s" % (
                 path, text.count(b"\n"), c["net"], a.seed, c["number"], c["way"], official, c["why"][:160]))
+            if not reason and len(text) < 4000:
+                print("\n".join("    " + l for l in text.decode(errors="backslashreplace").splitlines()))
             sys.stdout.flush()
     return bad
 

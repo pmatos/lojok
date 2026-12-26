@@ -420,7 +420,7 @@ def _generate_block(mut tc: TypeChecker, d: IndDecl, lparams: List[UInt32], npar
     for i in range(len(gen)):
         var g = gen[i]
         if g.kind == D_INDUCT:
-            if tc.v438 and not _same_inductive(tc, g, env[].decls[Int(env[].lookup(g.name))]):
+            if (tc.v438 or g.name == tc.n_quot) and not _same_inductive(tc, g, env[].decls[Int(env[].lookup(g.name))]):
                 _differs(tc, "Invalid inductive type " + s[].name_to_string(g.name))
             continue
         var j = env[].lookup(g.name)
@@ -1223,6 +1223,10 @@ def _finish(
                 # whatever its kind or safety, it must equal the kernel's
                 if quot_status == UNKNOWN and (not tc.v438 or tc.is_quot_name(d.name)):
                     continue
+            elif not tc.v438 and d.name == tc.n_quot and d.safety != SAFE:
+                # LeanChecker v4.36.0 looks for `Quot` too, and replay leaves
+                # out what is unsafe or partial
+                pass
             else:
                 if (d.kind != D_CTOR and d.kind != D_REC) or d.safety != SAFE:
                     continue

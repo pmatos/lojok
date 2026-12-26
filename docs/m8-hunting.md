@@ -56,7 +56,7 @@ the build with tiny caches, four threads, the order of names, short hashes with
 `.github/workflows/hunt.yml` runs all three for 45 minutes each night with a new
 seed, and for 6 minutes on a pull request that changes the checker. A difference
 fails the run. The summary names it, and the artifact `differences` has the
-files, cut down. A fault in the hunt itself fails the run too, but does not end
+files, cut down; the summary shows those under 4 kB. A fault in the hunt itself fails the run too, but does not end
 it: the summary has its traceback under "THE HUNT ITSELF FAILED".
 
 When a run fails:
@@ -120,5 +120,10 @@ On main 87f448c, which passed all 502 tests of the arena:
 | `mdata` inside an inductive type, where Lean compares it | wrong accept, harmless: without its metadata the type is sound | declines |
 | Definitions that use each other in a circle | did not end | rejects |
 | Format 3.1: a block whose types disagree on their parameters | needless decline | decided |
+
+The first runs on GitHub, on 2026-12-26, found one more: in format 3.1, an
+unsafe or partial declaration named `Quot`. LeanChecker v4.36.0 rejects such a
+file, because it looks for `Quot` among the declarations it added. lojok accepted
+it, which is harmless, as nothing can use such a declaration.
 
 The cases are in `tests/hunt`.
