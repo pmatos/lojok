@@ -60,9 +60,16 @@ ordinary file needs. The first runs on GitHub found four faults there.
 
 `.github/workflows/hunt.yml` runs all three for 45 minutes each night with a new
 seed, and for 6 minutes on a pull request that changes the checker. A difference
-fails the run. The summary names it, and the artifact `differences` has the
-files, cut down; the summary shows those under 4 kB. A fault in the hunt itself fails the run too, but does not end
-it: the summary has its traceback under "THE HUNT ITSELF FAILED".
+fails the run. The summary names it, and the artifacts `differences-files` and
+`differences-proofs` have the files, cut down; the summary shows those under
+4 kB. A fault in the hunt itself fails the run too, but does not end it: the
+summary has its traceback under "THE HUNT ITSELF FAILED".
+
+The small files and the real proofs run on two machines, each with a memory limit
+2.5 GB below what the machine has. On 2026-12-27 the program that changes proofs
+walked one of them as a tree, though its terms are shared, and took all memory. It
+no longer does, but the machine died, and the report on the small files was lost
+with it: GitHub keeps no log of such a machine.
 
 When a run fails:
 
@@ -86,10 +93,12 @@ When a run fails:
 | metadata | declines `mdata` inside an inductive type | Lean compares such types with the metadata, and rejects some. lojok drops metadata when it reads the file. |
 | binder names | declines a nested type that occurs twice under binders with other names | The loader drops binder names, and Lean compares them there. |
 | quotient names | format 3.1: declines a `quot` record whose name is not `Quot` or whose kind is another | v4.36.0 adds all four constants for any such record, whatever it says. No exporter writes one. |
+| quotient names | format 3.2: declines quotient constants next to an unsafe declaration with the name of one | v4.38.0-rc1 drops the unsafe record and takes the kernel's own constant. |
+| unclear header | declines a first line that repeats a key and that lojok cannot read as a header | It does not know which of the two formats is meant. |
 | early literal | declines a string literal that Lean's order reaches before `String.ofList` and the like | Lean goes by the names. lojok first wants to see their types checked. Only files that need Lean's own order have this. |
 | newer format | declines a format version after 3.2 | lojok does not know its rules. The hunt asks v4.36.0 about such a file, as it asks for any version but 3.2. |
 | loose variables | format 3.1: declines a constructor whose type has a variable that nothing binds, if its record is unsafe | v4.36.0 binds the variable anew without a word, and does not compare the result with an unsafe record. If the record is safe, both reject. |
-| own names | goes by the definition in a file that gives `Nat.add` and the like another meaning, and rejects literals there | Lean goes by the name alone. See "Trusted names" in [m3-inductive.md](m3-inductive.md). The hunt gives this reason only if Lean's kernel agrees with lojok about the same file with these names changed. So an accepted proof here is one that Lean accepts too when it has to go by the definitions. |
+| own names | goes by the definition in a file that gives `Nat.add` and the like another meaning, and rejects literals there | Lean goes by the name alone. See "Trusted names" in [m3-inductive.md](m3-inductive.md). The hunt gives this reason only if Lean's kernel agrees with lojok about the same file with these names changed. So an accepted proof here is one that Lean accepts too when it has to go by the definitions. With another definition lojok also computes step by step, so large numbers end in a timeout or in "the terms reduce too deeply". |
 | slow | gives the right verdict after more than 10 seconds | Some comparisons of huge powers run to the fast engine's limit before the reference engine decides. |
 | slow in Lean too | gets no verdict in time, like Lean | |
 
@@ -143,5 +152,12 @@ The first runs on GitHub, on 2026-12-26, found these:
 | An ill-typed definition such as `(fun x => x x) (fun x => x x)` before a type it uses, and a theorem that unfolds it | crash: the recursion had no end | declines once half of the stack is used |
 | A format version such as `" 3.2.0"`, with a space | read as 3.2 by lojok, as 3.1 by the hunt | 3.1, like any line without a proper version |
 | A repeated key in a header without a format version | needless decline | 3.1 |
+
+The run of 2026-12-27, repeated on another machine with the same seed, compared
+238,677 small files and 614,400 changed proofs. It had no unexplained wrong accept, and one fault:
+
+| Difference | Kind | Now |
+|---|---|---|
+| A file that needs the replay plan, with a constructor whose record says that it belongs to another constant | wrong reject | Lean's order ignores that field, and so does the plan |
 
 The cases are in `tests/hunt`.

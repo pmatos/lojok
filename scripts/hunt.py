@@ -56,7 +56,8 @@ EXPLAINED = (
     ("declined", r"export format \S+ is newer than", "newer format"),
     ("declined", r"literal before the constants", "early literal"),
     ("declined", r"constructor's type has loose bound variables", "loose variables"),
-    ("declined", r"quotient declaration with an unexpected name", "quotient names"),
+    ("declined", r"quotient declaration with an unexpected name|unsafe declaration has the name of a quotient", "quotient names"),
+    ("declined", r"duplicate key in the first line", "unclear header"),
     ("rejected", r"\b(literal|prelude|built-in|native)", "own names"),
 )
 
@@ -253,6 +254,8 @@ class Hunter:
                 pass
         if ours == "timeout":
             return self.why_slow(text, lean, way, why)
+        if ours == "declined" and "reduce too deeply" in message and self.own_definitions(text):
+            return "own names"
         reason = self.known(ours, message)
         if reason is None:
             # Lean computes by name, lojok only if the definition is Lean's.
@@ -265,18 +268,24 @@ class Hunter:
                 pass
         return reason
 
+    def own_definitions(self, text):
+        """Whether lojok computes some operation by its definition, step by
+        step, because the file does not have Lean's own definition of it."""
+        path = self.work / "other.ndjson"
+        path.write_bytes(text)
+        p = subprocess.run([self.ways[0].exe, "--prelude-digests", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=SLOW)
+        found = re.findall(r"^\S+ ([0-9a-f]{64})$", p.stdout.decode(errors="replace"), re.M)
+        return any(d not in self.digests for d in found)
+
     def why_slow(self, text, lean, way, why):
         """lojok computes natively only with Lean's own definitions, and goes
         on after a declaration that it leaves undecided. Otherwise it may be
         slow, as long as its verdict is right in the end. Lean goes through a
         file in another order and stops at the first fault, so it may not have
         seen the declaration that takes long."""
-        path = self.work / "other.ndjson"
-        path.write_bytes(text)
-        p = subprocess.run([self.ways[0].exe, "--prelude-digests", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=SLOW)
-        found = re.findall(r"^\S+ ([0-9a-f]{64})$", p.stdout.decode(errors="replace"), re.M)
-        if any(d not in self.digests for d in found):
+        if self.own_definitions(text):
             return "own names"
+        path = self.work / "other.ndjson"
         try:
             m = parse(text)
             if hunt_nets.uses_later(m):

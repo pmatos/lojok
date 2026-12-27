@@ -288,7 +288,7 @@ struct _Replay:
             for c in range(Int(d.list_len)):
                 self._name(self.env[].ids[Int(d.list_off) + c], out)
         elif d.kind == D_CTOR:
-            self._name(d.n0, out)
+            self._name(d.name, out)
         elif d.kind == D_REC:
             for c in range(Int(d.all_len)):
                 self._name(self.env[].ids[Int(d.all_off) + c], out)

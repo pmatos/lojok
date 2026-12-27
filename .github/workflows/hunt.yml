@@ -1,7 +1,7 @@
 # Looks for files on which lojok and Lean's own checker disagree, see
 # docs/m8-hunting.md. Every night with a new seed, and for a few minutes on each
 # pull request that changes the checker. A failed run names each new difference
-# in its summary and has the files, cut down, in the artifact "differences".
+# in its summary and has the files, cut down, in the artifacts "differences-*".
 name: Hunt
 
 on:
@@ -31,7 +31,12 @@ env:
 
 jobs:
   hunt:
-    name: Hunt
+    # Two machines, as the log is lost with a machine that dies.
+    name: Hunt (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [files, proofs]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -53,6 +58,13 @@ jobs:
         run: |
           scripts/build.sh
           MOJO_FLAGS="-D LOJOK_SMALL=13" scripts/build.sh build/lojok-small
+      - name: Limit the hunt's memory
+        run: |
+          # One lojok run can take 11 GB. In a group with a limit of its own the
+          # kernel stops the largest process, and the machine stays alive.
+          sudo mkdir /sys/fs/cgroup/hunt
+          echo $(($(awk '/^MemTotal/ {print $2}' /proc/meminfo) / 1024 - 2560))M | sudo tee /sys/fs/cgroup/hunt/memory.max
+          echo 0 | sudo tee /sys/fs/cgroup/hunt/memory.swap.max
       - name: Choose how long and from which seed
         id: ready
         env:
@@ -62,32 +74,35 @@ jobs:
           [[ "$MINUTES" =~ ^[0-9]+$ && "$SEED" =~ ^[A-Za-z0-9._-]+$ ]]
           { echo "SECONDS_FILES=$((MINUTES * 40))"; echo "SECONDS_PROOFS=$((MINUTES * 20))"; echo "SEED=$SEED"; } >> "$GITHUB_ENV"
       - name: The arena's tests
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.part == 'files' && steps.ready.outcome == 'success' }}
         run: |
           set -o pipefail
+          echo $$ | sudo tee /sys/fs/cgroup/hunt/cgroup.procs > /dev/null
           echo "## The arena's tests" >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/hunt_arena.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Small files
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.part == 'files' && steps.ready.outcome == 'success' }}
         run: |
           set -o pipefail
+          echo $$ | sudo tee /sys/fs/cgroup/hunt/cgroup.procs > /dev/null
           { echo "## Small files"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           LOJOK_ARENA=build/hunt-arena/main python3 scripts/hunt.py --seconds "$SECONDS_FILES" --seed "$SEED" --checker build/lojok-small \
             --variant "real build/lojok" --variant "threads -j 4" --variant "names LOJOK_ORDER=names" \
             --variant "short LOJOK_X_HASH=6 LOJOK_X_SESSION=6 --verify-shallow 1" --variant "fresh --verify-fresh 1" |
             tee -a "$GITHUB_STEP_SUMMARY"
       - name: Real proofs with one change
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.part == 'proofs' && steps.ready.outcome == 'success' }}
         run: |
           set -o pipefail
-          { echo '```'; echo "## Real proofs with one change"; } >> "$GITHUB_STEP_SUMMARY"
+          echo $$ | sudo tee /sys/fs/cgroup/hunt/cgroup.procs > /dev/null
+          echo "## Real proofs with one change" >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/hunt_proofs.py --seconds "$SECONDS_PROOFS" --seed "$SEED" --variant "small build/lojok-small" \
             --variant "names LOJOK_ORDER=names" --variant "threads -j 4" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Keep the differences
         if: ${{ failure() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: differences
+          name: differences-${{ matrix.part }}
           path: |
             build/hunt/*.ndjson
             build/hunt/*.txt

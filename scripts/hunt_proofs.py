@@ -68,7 +68,7 @@ def batch(a, ways, exes, number):
 
     def make(only, dest):
         subprocess.run([exes[toolchain], dest, said, str(seed), str(BATCH), only, part.split(".")[0], "+" + part],
-                       check=True, env=lean_env(toolchain), stdout=subprocess.DEVNULL)
+                       check=True, env=lean_env(toolchain), stdout=subprocess.DEVNULL, timeout=600)
     try:
         make("all", path)
         want = {}
@@ -77,8 +77,14 @@ def batch(a, ways, exes, number):
             want[name] = (verdict, kind, original)
         if not want:
             return collections.Counter(), []
-        p = subprocess.run([way.exe, *way.args, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           env=dict(way.env, LOJOK_KEEP_GOING="1"), timeout=600)
+        for _ in range(2):
+            try:
+                p = subprocess.run([way.exe, *way.args, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   env=dict(way.env, LOJOK_KEEP_GOING="1"), timeout=600)
+            except subprocess.TimeoutExpired:
+                return collections.Counter(), [("no verdict: more than 600 s", part, "", "", way.name, number)]
+            if p.returncode != -9:  # killed for lack of memory, perhaps because of the others
+                break
         text = p.stdout.decode(errors="replace")
         failed = dict(re.findall(r"^failed: '([^']*)': (.*)$", text, re.M))
         last = text.strip().splitlines()[-1] if text.strip() else ""
@@ -94,6 +100,9 @@ def batch(a, ways, exes, number):
                 found.append(("WRONG REJECT" if name in failed else "WRONG ACCEPT", str(one), "%s in %s" % (kind, original), failed.get(name, "")))
         found = [(*x, way.name, number) for x in found]
         return collections.Counter(v[0] for v in want.values()), found
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        how = "exit %d" % e.returncode if hasattr(e, "returncode") else "more than %d s" % e.timeout
+        return collections.Counter(), [("THE HUNT ITSELF FAILED: %s of %s" % (how, pathlib.Path(e.cmd[0]).name), part, "seed %d" % seed, "", way.name, number)]
     finally:
         path.unlink(missing_ok=True)
         said.unlink(missing_ok=True)
@@ -113,6 +122,9 @@ def main():
     exes = {t: build(t, ROOT / "build") for t in (diff_oracle.ORACLE_31, diff_oracle.ORACLE_32)}
     checker = os.path.abspath(a.checker)
     ways = [Way("plain", [], checker)] + [Way(v.split()[0], shlex.split(v)[1:], checker) for v in a.variant]
+    if os.path.exists("/proc/self/oom_score_adj"):
+        # a machine that runs out of memory should stop one of these processes
+        pathlib.Path("/proc/self/oom_score_adj").write_text("800")
     count, found, start, number = collections.Counter(), [], time.monotonic(), 0
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         running = set()

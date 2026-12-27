@@ -36,18 +36,23 @@ partial def collect (e : Expr) (seen : Std.HashSet Expr) (out : Array Expr) : St
   | .proj _ _ e => collect e seen out
   | _ => (seen, out)
 
-/-- Replace the first occurrence met of `x` by `y`, not looking at others. -/
-partial def repl1 (e x y : Expr) : StateM Bool Expr := do
-  if (← get) then return e
-  if e == x then set true; return y
-  match e with
-  | .app f a => let f' ← repl1 f x y; return .app f' (← repl1 a x y)
-  | .lam n t b i => let t' ← repl1 t x y; return .lam n t' (← repl1 b x y) i
-  | .forallE n t b i => let t' ← repl1 t x y; return .forallE n t' (← repl1 b x y) i
-  | .letE n t v b d => let t' ← repl1 t x y; let v' ← repl1 v x y; return .letE n t' v' (← repl1 b x y) d
-  | .mdata d e => return .mdata d (← repl1 e x y)
-  | .proj s i e => return .proj s i (← repl1 e x y)
-  | _ => return e
+/-- Replace the first occurrence met of `x` by `y`, not looking at others. The
+state says whether it is done, and holds the subterms known to be without `x`:
+walking a shared one again and again can take all memory. -/
+partial def repl1 (e x y : Expr) : StateM (Bool × Std.HashSet Expr) Expr := do
+  if (← get).1 || (← get).2.contains e then return e
+  if e == x then modify fun s => (true, s.2); return y
+  let e' ← match e with
+    | .app f a => let f' ← repl1 f x y; pure (.app f' (← repl1 a x y))
+    | .lam n t b i => let t' ← repl1 t x y; pure (.lam n t' (← repl1 b x y) i)
+    | .forallE n t b i => let t' ← repl1 t x y; pure (.forallE n t' (← repl1 b x y) i)
+    | .letE n t v b d => let t' ← repl1 t x y; let v' ← repl1 v x y; pure (.letE n t' v' (← repl1 b x y) d)
+    | .mdata d e => pure (.mdata d (← repl1 e x y))
+    | .proj s i e => pure (.proj s i (← repl1 e x y))
+    | _ => return e
+  if (← get).1 then return e'
+  modify fun s => (false, s.2.insert e)
+  return e
 
 def mutLevel (l : Level) : G Level := do
   match ← rnd 5 with
@@ -157,20 +162,20 @@ def mutant (env : Environment) (ci : ConstantInfo) (others : Array ConstantInfo)
     if nt == 0 then return none
     let x := a[← rnd nt]!
     let some (y, k) ← change env x | return none
-    let (ty', done) := (repl1 ty x y).run false
+    let (ty', done, _) := (repl1 ty x y).run (false, {})
     if !done || ty' == ty then return none
     return some (ty', val, "type:" ++ k)
   | 5 => -- change both, so that only a claim by reflexivity could tell
     let x := a[← rnd nt]!
     let some (y, k) ← change env x | return none
-    let (ty', done) := (repl1 ty x y).run false
+    let (ty', done, _) := (repl1 ty x y).run (false, {})
     if !done then return none
     let some v := byRfl ty' | return none
     return some (ty', v, "rfl:" ++ k)
   | _ =>
     let x ← pick a
     let some (y, k) ← change env x | return none
-    let (v', done) := (repl1 val x y).run false
+    let (v', done, _) := (repl1 val x y).run (false, {})
     if !done || v' == val then return none
     return some (ty, v', k)
 
