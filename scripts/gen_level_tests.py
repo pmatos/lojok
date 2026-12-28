@@ -91,3 +91,43 @@ for name, add, holds in (("equal", equal, lambda x, y: x == y), ("fits", fits, l
         f = File()
         add(f, 0, a, b)
         f.save("%s_%02d_wrong" % (name, n), False, "%s and %s" % (a, b))
+
+
+def chain(us, v):
+    for u in reversed(us):
+        v = ("imax", u, v)
+    return v
+
+
+def largest(us):
+    r = us[0]
+    for u in us[1:]:
+        r = ("max", r, u)
+    return r
+
+
+# chains of 100 arrows from as many universes, whose cost must not double with
+# every arrow: the levels, whether they are equal, and whether the first one is
+# never larger
+us = ["u%d" % i for i in range(100)]
+one_more = us[:50] + [("succ", us[50])] + us[51:]
+to_max = chain(us[:50], ("max", chain(us[50:], "v"), "w"))
+both = ("max", ("imax", largest(us), "v"), ("imax", largest(us[:50]), "w"))
+CHAINS = [
+    ("chain", chain(us, "v"), ("imax", largest(us), "v"), True, True),
+    ("chain_back", ("imax", largest(us), "v"), chain(us, "v"), True, True),
+    ("chain_reversed", chain(us, "v"), chain(us[::-1], "v"), True, True),
+    ("chain_max", to_max, ("max", both, "w"), True, True),
+    ("chain_smaller", chain(us, "v"), ("max", largest(us), "v"), False, True),
+    ("chain_larger", ("max", largest(us), "v"), chain(us, "v"), False, False),
+    ("chain_last", chain(us, "v"), ("imax", largest(us[:99]), "v"), False, False),
+    ("chain_first", chain(us, "v"), ("imax", largest(us[1:]), "v"), False, False),
+    ("chain_succ", chain(one_more, "v"), ("imax", largest(us), "v"), False, False),
+    ("chain_end", chain(us, "v"), ("imax", largest(us), "w"), False, False),
+]
+PARAMS = us + ["v", "w"]
+for name, a, b, same, below in CHAINS:
+    for kind, add, ok in (("equal", equal, same), ("fits", fits, below)):
+        f = File()
+        add(f, 0, a, b)
+        f.save("%s_%s%s" % (kind, name, "" if ok else "_wrong"), ok)
