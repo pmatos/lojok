@@ -1,0 +1,2 @@
+outcome: reject
+# "3.2 .0" is no version 3.2, so v4.36.0 reads the file, and its format has other fields

@@ -3717,8 +3717,8 @@ def read_format(p: BytePtr, size: Int, st: Pointer[Store, MutUntrackedOrigin]) r
         minor = Int(String(parts[1]))
     except:
         return
-    if not version.startswith(String(major) + "." + String(minor)):
-        # Int also reads " 3" and "03"
+    if parts[0] != String(major) or parts[1] != String(minor):
+        # Int also reads " 3", "3 " and "03"
         return
     if major > 3 or (major == 3 and minor > 2):
         raise Error("decline: export format " + version + " is newer than 3.2")

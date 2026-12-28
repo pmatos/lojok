@@ -161,10 +161,11 @@ The run of 2026-12-27, repeated on another machine with the same seed, compared
 |---|---|---|
 | A file that needs the replay plan, with a constructor whose record says that it belongs to another constant | wrong reject | Lean's order ignores that field, and so does the plan |
 
-On 2026-12-28 a hunt with another seed found one more:
+On 2026-12-28 two hunts with other seeds found one more each:
 
 | Difference | Kind | Now |
 |---|---|---|
 | A proof that nests 16,777,216 recursions, which Lean refuses for their depth | crash: the fast engine counted its steps, but they filled its stack of 4 GB first | the fast engine looks at the stack every 2^18 steps and stops at half of it, and the reference engine declines |
+| The format version `"3.2 .0"`, with a space after the 2 | wrong accept, harmless: v4.38.0-rc1 accepts the same declarations | 3.1, like any line without a proper version |
 
 The cases are in `tests/hunt`.
