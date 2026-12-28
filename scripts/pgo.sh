@@ -141,9 +141,13 @@ case "$mode" in
         # have their own instance of the checker, and in file order threads
         # have theirs; that run also reads with several threads, which only
         # LOJOK_READ=threads does. With %m all processes of a run write one file.
+        # The processes' checker comes in three sizes; the one of more than
+        # four processes is trained, and share_profile.py gives its counts to
+        # the others.
         for order in names file; do
           LLVM_PROFILE_FILE="$work/par-$2-%m.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 LOJOK_ORDER="$order" \
-            LOJOK_READ="$([[ $order == file ]] && echo threads || echo one)" "$1" -j 4 "$f" > /dev/null
+            LOJOK_READ="$([[ $order == file ]] && echo threads || echo one)" LOJOK_X_LESS=3 \
+            "$1" -j 4 "$f" > /dev/null
         done
       done
     }
@@ -171,7 +175,8 @@ case "$mode" in
     "${CLANG:-clang}" -fprofile-generate "$work/cs.o" "${link[@]}" -o "$work/lojok-cs"
     runs "$work/lojok-cs" cs
     mkdir -p pgo
-    profiles cs "$work/new.profdata" "$work/stage1.profdata"
+    profiles cs "$work/trained.profdata" "$work/stage1.profdata"
+    .venv/bin/python scripts/share_profile.py "$work/trained.profdata" "$work/new.profdata"
     if [[ "$profile" == *.gz ]]; then
       gzip -9nc "$work/new.profdata" > "$profile"
     else

@@ -273,7 +273,9 @@ struct TypeChecker(Movable):
     var fast_one: Bool
     """Whether that is a FastChecker[V, True], the only one of the process."""
     var forked: Bool
-    """Whether it is a FastChecker[False, True, FORKED]."""
+    """Whether it is a FastChecker[False, True, less], of a process that checks
+    together with others."""
+    var less: Int
     var fast_log: Bool
     var occ_memo: Memo
     """Whether a term mentions one of the occ_len type names of the block
@@ -419,6 +421,7 @@ struct TypeChecker(Movable):
         self.fast = 0
         self.fast_one = False
         self.forked = False
+        self.less = 0
         self.binder_match = False
         self.tmp_base = 0
         self.occ_memo = Memo()

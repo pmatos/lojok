@@ -102,7 +102,8 @@ comptime SMALL = get_defined_int["LOJOK_SMALL", 0]()
 so that their entries meet; 13 is the most."""
 comptime FORKED = 3
 """The same for each of the processes that check together, as they need memory
-of their own for these caches."""
+of their own for these caches: 2^FORKED times smaller when there are more than
+four of them (see forked_less)."""
 
 comptime V_SORT: UInt8 = 0
 comptime V_PI: UInt8 = 1
@@ -300,6 +301,18 @@ def env_int(name: StringSlice, dflt: Int) -> Int:
     for c in s.as_bytes():
         n = n * 10 + Int(c) - 48
     return n
+
+
+def forked_less(processes: Int) -> Int:
+    """The LESS of the FastChecker of each of that many processes that check
+    together: 1 for two and 2 for up to four, so that their caches together
+    take as much memory as those of a single process, and FORKED for more.
+    LOJOK_X_LESS sets it, as scripts/pgo.sh does to train the smallest with
+    four processes."""
+    var less = 1
+    while (1 << less) < processes and less < FORKED:
+        less += 1
+    return max(1, min(FORKED, env_int("LOJOK_X_LESS", less)))
 
 
 @always_inline
@@ -1783,6 +1796,14 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             Slots[Self.TAG2].vacate()
             Slots[Self.TAG3].vacate()
             Slots[Self.TAG4].vacate()
+
+    def drop_arrays(mut self):
+        """Give back the memory of the arrays that lie outside the checker's
+        place, which vacate() does not reach. The checker is of no use then."""
+        self.names.drop()
+        self.code.drop()
+        self.nl_items.drop()
+        release_pages(Int(self.lzs.p), self.lzs.cap * size_of[ZRec]())
 
     @staticmethod
     def place(tc: TPtr, workers: Int = 1) -> Pointer[Self, MutUntrackedOrigin]:
@@ -8758,7 +8779,12 @@ def fast_check_term(mut tc: TypeChecker, d: Decl, e: UInt32) raises:
         else:
             FastChecker[True, False].named(tc.fast)[].check_term(d, e)
     elif tc.forked:
-        FastChecker[False, True, FORKED].named(tc.fast)[].check_term(d, e)
+        if tc.less == FORKED:
+            FastChecker[False, True, FORKED].named(tc.fast)[].check_term(d, e)
+        elif tc.less == 2:
+            FastChecker[False, True, 2].named(tc.fast)[].check_term(d, e)
+        else:
+            FastChecker[False, True, 1].named(tc.fast)[].check_term(d, e)
     elif tc.fast_one:
         FastChecker[False, True].named(tc.fast)[].check_term(d, e)
     else:
@@ -8773,7 +8799,12 @@ def fast_pi_sorts(mut tc: TypeChecker, d: Decl, mut out: List[UInt32]) raises:
         else:
             FastChecker[True, False].named(tc.fast)[].pi_sorts(d, out)
     elif tc.forked:
-        FastChecker[False, True, FORKED].named(tc.fast)[].pi_sorts(d, out)
+        if tc.less == FORKED:
+            FastChecker[False, True, FORKED].named(tc.fast)[].pi_sorts(d, out)
+        elif tc.less == 2:
+            FastChecker[False, True, 2].named(tc.fast)[].pi_sorts(d, out)
+        else:
+            FastChecker[False, True, 1].named(tc.fast)[].pi_sorts(d, out)
     elif tc.fast_one:
         FastChecker[False, True].named(tc.fast)[].pi_sorts(d, out)
     else:
@@ -8788,7 +8819,12 @@ def fast_check_decl(mut tc: TypeChecker, d: Decl) raises:
         else:
             FastChecker[True, False].named(tc.fast)[].check_decl(d)
     elif tc.forked:
-        FastChecker[False, True, FORKED].named(tc.fast)[].check_decl(d)
+        if tc.less == FORKED:
+            FastChecker[False, True, FORKED].named(tc.fast)[].check_decl(d)
+        elif tc.less == 2:
+            FastChecker[False, True, 2].named(tc.fast)[].check_decl(d)
+        else:
+            FastChecker[False, True, 1].named(tc.fast)[].check_decl(d)
     elif tc.fast_one:
         FastChecker[False, True].named(tc.fast)[].check_decl(d)
     else:
