@@ -73,6 +73,7 @@ These are not negotiable. A false accept is the worst possible outcome.
 ## Parallelism rules
 
 - The verdict is the first failing declaration in file order. It must not depend on the thread count or on scheduling.
+- With `-j N` one thread reads the file, as with `-j 1`; `LOJOK_READ=threads` or `--chunk` makes N threads read it, and anything irregular there starts the reading again on one thread.
 - A file with 65,536 items or more is checked in the order of names (`lojok/order.mojo`), in which every item comes after all it uses: at `-j 1` one after the other, at `-j N` by N processes that each take runs of neighbours and go forward only (`_check_forked` in `lojok/check.mojo`). `find_const` finds no declaration whose place in the order has not come yet, whatever the order says. Other files are checked in file order, at `-j N` by threads. If anything does not pass, lojok starts again in file order, so the verdict and the message are always those of file order.
 - Cached facts flow only forward: a cache entry made while checking an item may only serve items that are checked after it, or that item itself.
 - The shared environment is immutable once published. Mutable state is per worker.
@@ -139,6 +140,7 @@ scripts/bench_challenge.py [PROBLEM...]  # their cost in lojok and in leanchecke
 scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats counts, tiny chunks included
 scripts/compare_orders.py [PATH...] # the order of names vs file order: verdicts and messages
 LOJOK_ORDER=file build/lojok FILE   # check in file order; `names` forces the order of names on small files
+LOJOK_READ=threads build/lojok -j N FILE  # read with N threads too: faster, more instructions (docs/m6-parallel.md, "One reader")
 scripts/hunt.py --seconds 60 --seed N  # new files on which lojok and Lean disagree, cut down; docs/m8-hunting.md
 scripts/hunt_proofs.py --seconds 60 # the same with changed theorems of Lean's library
 scripts/hunt_arena.py               # the arena's small tests as they are today, open pull requests included

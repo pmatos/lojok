@@ -138,11 +138,12 @@ case "$mode" in
       for f in "${files[@]}"; do
         LLVM_PROFILE_FILE="$work/$2-%p.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 "$1" "$f" > /dev/null
         # Code that no run reaches is compiled for size. Several processes
-        # have their own loader and instance of the checker, and in file order
-        # threads have theirs. With %m all processes of a run write one file.
+        # have their own instance of the checker, and in file order threads
+        # have theirs; that run also reads with several threads, which only
+        # LOJOK_READ=threads does. With %m all processes of a run write one file.
         for order in names file; do
           LLVM_PROFILE_FILE="$work/par-$2-%m.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 LOJOK_ORDER="$order" \
-            "$1" -j 4 "$f" > /dev/null
+            LOJOK_READ="$([[ $order == file ]] && echo threads || echo one)" "$1" -j 4 "$f" > /dev/null
         done
       done
     }
