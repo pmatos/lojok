@@ -97,6 +97,9 @@ def nat_op_names() -> List[String]:
     ]
 
 
+comptime TOO_DEEP = "the terms reduce too deeply"
+
+
 def stack_limit() -> Int:
     """The lowest address for this thread's recursion: half of its stack."""
     var here = 0
@@ -900,8 +903,8 @@ struct TypeChecker(Movable):
 
     def _verify_error(mut self, e: Error) raises:
         """A recomputation raised. Running out of budget abandons the
-        check; any other error is a mismatch, since the cached computation
-        did not raise, and propagates."""
+        check. Any other error propagates and is a mismatch, since the cached
+        computation did not raise, except when the stack runs out."""
         self._end_verify()
         if String(e) == VERIFY_BUDGET:
             # unwinding skipped the restores of these flags
@@ -909,7 +912,9 @@ struct TypeChecker(Movable):
             self.check_lps = self.vsaved_check_lps
             self.abandoned += 1
             return
-        self.mismatches += 1
+        # the stack left for a recomputation depends on where it starts
+        if String(e) != "unknown: " + TOO_DEEP:
+            self.mismatches += 1
         raise e.copy()
 
     @always_inline
@@ -918,7 +923,7 @@ struct TypeChecker(Movable):
         if Int(Pointer(to=here)) < self.stack_low:
             # A definition that is undecided, as it uses a later one, may
             # reduce without end once another declaration unfolds it.
-            self.unsupported("the terms reduce too deeply")
+            self.unsupported(TOO_DEEP)
         if self.slow_tick:
             self.poll_n -= 1
             if self.poll_n <= 0:

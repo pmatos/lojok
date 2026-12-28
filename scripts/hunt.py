@@ -254,8 +254,11 @@ class Hunter:
                 pass
         if ours == "timeout":
             return self.why_slow(text, lean, way, why)
-        if ours == "declined" and "reduce too deeply" in message and self.own_definitions(text):
-            return "own names"
+        if ours == "declined" and "reduce too deeply" in message:
+            if "deep recursion" in why:
+                return "deep in Lean too"
+            if self.own_definitions(text):
+                return "own names"
         reason = self.known(ours, message)
         if reason is None:
             # Lean computes by name, lojok only if the definition is Lean's.
