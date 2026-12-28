@@ -1,0 +1,2 @@
+outcome: reject
+# a number of 16,777,216 nested recursions: Lean's kernel stops for the depth, and lojok declines
