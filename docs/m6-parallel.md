@@ -6,7 +6,8 @@ whole suite, with the mathlib wall time and the instruction overhead of
 threading recorded. It builds on [m5-scale.md](m5-scale.md).
 
 Since 2026-12-28 a large file is checked by several processes instead, see
-"Processes in the order of names" below. What this section says about
+"Processes in the order of names" below, and one thread reads the file unless
+`LOJOK_READ=threads` is set, see "One reader". What this section says about
 checking holds for files with fewer than 65,536 items, for the verify modes,
 and for a file in which something does not pass.
 
@@ -375,6 +376,55 @@ a share of them with four processes, showed no new kind of difference to Lean.
 cslib takes 24.6 G at `-j 8` instead of 37.8, with 8.1 GB for all processes. The
 build for x86-64-v3 takes 58.48 G on mathlib at `-j 1` instead of 58.43.
 
+### One reader (2026-12-28)
+
+With `-j N` the file is now read by one thread, as with `-j 1`. The arena adds
+up the instructions of all threads, and the parallel reader runs more of them:
+its chunks are read by several threads, but a node's flags, its first copy and
+its key for the order of names follow from those of its operands, so one thread
+settles all nodes in a second pass (`settle.mojo`). On mathlib, by a block
+profile of both readers:
+
+| | One reader | Parallel reader |
+|---|---:|---:|
+| `_term_lines`, which with one reader also settles each node | 8.48 G | 4.54 G |
+| `Settler._nodes` and `_other`, the second pass | | 7.26 G |
+| `load_parallel`, `_fast`, `pload._finish`, `_chunk_lines`, `_parse_chunk` | 0.11 G | 2.1 G |
+| Reading and blocks in all | 11.2 G | 15.9 G |
+
+The second pass loads each node again and finds its kind again, and its table
+of copies is the one with `NEAR`, which is faster and takes about 1.3 G more
+instructions than the hashed one (measured by giving it to the one reader:
+11.77 G against 10.44 G, 15 s against 24 s).
+
+Mathlib, instructions by DynamoRIO, and the time of reading on a cloud machine
+with 4 CPUs, the file in memory:
+
+| Run | Instructions | Reading | Checking |
+|---|---:|---:|---:|
+| `-j 8`, one reader | 58.9 G | 25 s | 17 to 19 s |
+| `-j 8`, `LOJOK_READ=threads` (as before) | 63.5 G | 8.4 s | 17 to 19 s |
+| `-j 1` | 51.3 G (as before) | 25 s | 52 s |
+
+So `-j 8` takes 4.6 G less and reads three times as long. On a desktop with 8
+CPUs the two readers took 10.7 and 3.7 s on main, of a run of 9.6 s. Nearly all
+of the one reader's time is waiting for memory: each node looks at one place of
+a table of 2.7 GB, and that place follows from the node's own operands, so the
+processor cannot fetch it early. Testing a place for emptiness in the memory
+that the look has fetched, instead of in the array of nodes, changed nothing
+(23.0 to 24.3 s against 23.1 to 23.8 s).
+
+`LOJOK_READ=threads` or `--chunk BYTES` selects the parallel reader, which
+`scripts/compare_jobs.py`, the nightly hunt and the profile's training keep
+using. What is left of the difference to `-j 1`, 7.6 G, is in the checking:
+each process has caches and sessions an eighth as large (4.8 G when one thread
+gets both) and none can use what another one has found (2.1 G).
+
+Checked: the 3,360 fixtures of `tests/` give the same verdicts at `-j 1`, at
+`-j 4` with one reader and at `-j 4` with the parallel reader;
+`compare_jobs.py --threads 4` now also compares the one reader's dump and
+counts with those of `-j 1`.
+
 ### Caches by the number of processes (2026-12-28)
 
 The processes' checker had caches an eighth as large as those of `-j 1`,
@@ -403,9 +453,13 @@ Mathlib, instructions by DynamoRIO and the peak of all processes' memory
 | | Before | | After | |
 |---|---:|---:|---:|---:|
 | `-j 1` | 51.29 G | | 51.25 G | |
-| `-j 2` | 60.69 G | 9.6 GB | 59.09 G | 10.6 GB |
-| `-j 4` | 61.95 G | 10.4 GB | 61.19 G | 10.9 GB |
-| `-j 8` | 63.40 G | 11.9 GB | 63.38 G | 11.7 GB |
+| `-j 2` | 56.10 G | 9.6 GB | 54.48 G | 10.6 GB |
+| `-j 4` | 57.40 G | 10.3 GB | 56.67 G | 10.9 GB |
+| `-j 8` | 58.86 G | 11.8 GB | 58.85 G | 11.6 GB |
+
+Both columns are with the one reader of the section above (main 225e12a). At
+`-j 8` three runs each gave 58.84 to 58.89 G before and 58.82 to 58.90 G after,
+and with `LOJOK_READ=threads` 63.40 and 63.43 G.
 
 **What the processes do not copy.** After `fork` the processes share the 3.4 GiB
 of nodes, and it was thought that each one copies a part of them, because a

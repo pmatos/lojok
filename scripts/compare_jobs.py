@@ -4,7 +4,8 @@
     scripts/compare_jobs.py [--threads N ...] [--chunk BYTES ...] [--keep-going] [--no-dump] [--args "..."] [PATH ...]
 
 For every .ndjson file under PATH (default: tests/, files up to 50 MiB), runs lojok
-with one thread and with N threads at each chunk size, and compares the exit
+with one thread and with N threads, with one reader and with N readers at each
+chunk size (0 stands for one reader, lojok's default), and compares the exit
 code and the dump (`--dump`), then the exit code and the deterministic `--stats`
 lines of a full check: the verdict, the counts of checked, unknown and skipped
 declarations, cache verification and literal operations. Cache hits and the
@@ -55,8 +56,9 @@ def compare(a, path):
         ref = run(a.checker, [], path, dump, a.timeout, a.keep_going)
         timed_out |= ref[0] == "timeout"
         for threads in a.threads or [3, 8]:
-            for c in a.chunk or [1, 300, 64 * 1024 * 1024]:
-                got = run(a.checker, ["-j", str(threads), "--chunk", str(c)], path, dump, a.timeout, a.keep_going)
+            for c in a.chunk or [0, 1, 300, 64 * 1024 * 1024]:
+                readers = ["--chunk", str(c)] if c > 0 else []
+                got = run(a.checker, ["-j", str(threads), *readers], path, dump, a.timeout, a.keep_going)
                 # checking every item can run one that crashes (tests/parallel);
                 # then only the exit codes are comparable
                 if a.keep_going and ref[0] != "timeout" and ref[0] < 0 and got[0] == ref[0]:
@@ -73,7 +75,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checker", default=ROOT / "build" / "lojok")
     ap.add_argument("--threads", type=int, action="append", help="thread counts (default: 3, 8)")
-    ap.add_argument("--chunk", type=int, action="append", help="chunk sizes in bytes (default: 1, 300, 64 MiB)")
+    ap.add_argument("--chunk", type=int, action="append", help="chunk sizes in bytes, 0 for one reader (default: 0, 1, 300, 64 MiB)")
     ap.add_argument("--keep-going", action="store_true", help="compare every failure (LOJOK_KEEP_GOING=1)")
     ap.add_argument("--no-dump", action="store_true", help="compare only full checks")
     ap.add_argument("--timeout", type=float, default=600)

@@ -136,6 +136,10 @@ instructions, an increase of 0.04%.
 
 ## Parallel loading
 
+Since 2026-12-28 this reader runs only with `LOJOK_READ=threads` or
+`--chunk BYTES`; `-j N` alone reads on one thread, which takes fewer
+instructions ([m6-parallel.md](m6-parallel.md), "One reader").
+
 With `-j N` and N > 1, the file is cut into 16 MiB chunks at line
 boundaries. N worker threads parse chunks in file order. A worker writes
 each expression node at its export id, and keeps names, levels and
