@@ -293,7 +293,10 @@ is made twice. The rest led to new tests and to a wider verify mode:
   **`tests/levels`** universe levels that differ for few values of the
   parameters, **`tests/reader`** lines the reader must refuse, and
   **`tests/v436`** copies of `tests/blocks` and `tests/compare` in format
-  3.1. `leanchecker` gives the expected verdict on all of them. Where a declaration uses a
+  3.1. `leanchecker` gives the expected verdict on all of them, except the
+  `*_chain*` files of `tests/levels`, on which v4.38.0-rc1 does not finish:
+  its work doubles with each of their 100 nested `imax`. It gives the
+  expected verdicts on the same files with 12. Where a declaration uses a
 recursor that the file does not write out, the fast engine leaves it to the
 reference engine. The files named `_written` have the recursor, so that the
 fast engine is tested as well.

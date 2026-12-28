@@ -423,25 +423,30 @@ struct Canonical(Movable):
         elif kd == L_PARAM:
             _ = self._add_param(la(s, l), path, k)
         else:
-            self._add_imax(s, la(s, l), lb(s, l), path, k)
+            self._add_imax(s, [la(s, l)], lb(s, l), path, k)
 
-    def _add_imax(mut self, s: SPtr, u: UInt32, v: UInt32, path: List[UInt32], k: Int):
-        """Add `imax u v + k` under `path`."""
-        var kd = lkind(s, v)
+    def _add_imax(mut self, s: SPtr, var us: List[UInt32], v: UInt32, path: List[UInt32], k: Int):
+        """Add `imax u v + k` under `path`, for the maximum u of `us`.
+        `imax u (imax a b)` is `imax (max u a) b`: splitting it into `imax u b`
+        and `imax a b` would double the work with every arrow of a chain."""
+        var last = v
+        while lkind(s, last) == L_IMAX:
+            us.append(la(s, last))
+            last = lb(s, last)
+        var kd = lkind(s, last)
         if kd == L_ZERO:
             self._add_const(k, path)
         elif kd == L_SUCC:
-            self._add(s, u, path, k)
-            self._add(s, la(s, v), path, k + 1)
+            for u in us:
+                self._add(s, u, path, k)
+            self._add(s, la(s, last), path, k + 1)
         elif kd == L_MAX:
-            self._add_imax(s, u, la(s, v), path, k)
-            self._add_imax(s, u, lb(s, v), path, k)
-        elif kd == L_IMAX:
-            self._add_imax(s, u, lb(s, v), path, k)
-            self._add_imax(s, la(s, v), lb(s, v), path, k)
+            self._add_imax(s, us.copy(), la(s, last), path, k)
+            self._add_imax(s, us^, lb(s, last), path, k)
         else:
-            var wider = self._add_param(la(s, v), path, k)
-            self._add(s, u, wider, k)
+            var wider = self._add_param(la(s, last), path, k)
+            for u in us:
+                self._add(s, u, wider, k)
 
     def le(self, o: Self) -> Bool:
         """Whether every sublevel here is dominated by some sublevel of
