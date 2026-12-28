@@ -300,8 +300,9 @@ With `-j N`, a file with at least 65,536 items (or any with
 2. The process checks the inductive blocks and the quotient, in the order of
    names.
 3. It starts N processes with `fork`. They share all memory that nobody writes,
-   so the terms exist once. Each one has its own checker, with caches an eighth
-   as large as those of `-j 1`.
+   so the terms exist once. Each one has its own checker, with caches a half, a
+   quarter or an eighth as large as those of `-j 1` (see "Caches by the number
+   of processes" below).
 4. Each takes runs of up to 16,384 neighbours in the order of names from a
    shared counter, always forward, and stops at the first item that does not
    pass.
@@ -373,6 +374,51 @@ all have the verdict that the arena wants, and 18,438 files of `scripts/hunt.py`
 a share of them with four processes, showed no new kind of difference to Lean.
 cslib takes 24.6 G at `-j 8` instead of 37.8, with 8.1 GB for all processes. The
 build for x86-64-v3 takes 58.48 G on mathlib at `-j 1` instead of 58.43.
+
+### Caches by the number of processes (2026-12-28)
+
+The processes' checker had caches an eighth as large as those of `-j 1`,
+whatever their number, so two or four processes together used a quarter or a
+half of the memory that one process gets for them. Now two processes have
+caches half as large, three or four a quarter, and more an eighth, as before
+(`forked_less` in `fast.mojo`). The sessions already had lengths like that.
+
+The size is a parameter of the type (`FastChecker[False, True, LESS]`), so there
+are three compiled checkers for the processes. They are the same code, and the
+profile is trained for one of them only: `scripts/pgo.sh train` runs the
+smallest (`LOJOK_X_LESS=3` at `-j 4`), and `scripts/share_profile.py` writes
+its counts under the names of the other two. The profiles in `pgo/` were made
+from the ones before in this way, without new training: training again on
+`init`, with or without this change, gave 51.69 G on mathlib at `-j 1` instead
+of 51.29 G. The process that checks the blocks keeps the smallest size.
+
+That process also left 0.15 GB behind: the arrays of its checker that lie
+outside the checker's fixed place, nearly all of it the records of the names.
+Every process inherited them and none used them. `drop_arrays` gives them back
+before the processes start.
+
+Mathlib, instructions by DynamoRIO and the peak of all processes' memory
+(`AnonPages`, `Shmem` and `PageTables` of the machine above the start):
+
+| | Before | | After | |
+|---|---:|---:|---:|---:|
+| `-j 1` | 51.29 G | | 51.25 G | |
+| `-j 2` | 60.69 G | 9.6 GB | 59.09 G | 10.6 GB |
+| `-j 4` | 61.95 G | 10.4 GB | 61.19 G | 10.9 GB |
+| `-j 8` | 63.40 G | 11.9 GB | 63.38 G | 11.7 GB |
+
+**What the processes do not copy.** After `fork` the processes share the 3.4 GiB
+of nodes, and it was thought that each one copies a part of them, because a
+node's hash is written into the node when it is first asked for. They copy
+none. Sampled every 1.5 s through a run at `-j 8`, the nodes' mapping has no
+private page in any process, and each process ends with the 97,622 hashes
+that the blocks' check left before the fork: the fast engine never asks for a
+hash, and on mathlib it decides everything. A file that needs the reference
+engine in a process copies the pages of the nodes it hashes, 4 KiB each. At its
+peak a process owns 0.91 GB: 0.57 GB in the checker's place (its caches, and the
+values, closures, argument lists and environments of the session), 0.16 GB of
+records of names, 0.15 GB of tables that find equal records, 0.03 GB of other
+memory.
 
 ## Verification
 

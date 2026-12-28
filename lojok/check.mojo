@@ -24,7 +24,7 @@ from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
 from lojok.expr import expr_eq, expr_eq_known, show
-from lojok.fast import FORKED, FastChecker, TPtr, env_int, fast_check_decl, fast_check_term
+from lojok.fast import FORKED, FastChecker, TPtr, env_int, fast_check_decl, fast_check_term, forked_less
 from lojok.memo import Memo
 from lojok.io import fork, kill, leave, monotonic_ns, release, restart, share, thread_cpu_ns, wait_any
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
@@ -1169,6 +1169,7 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     var at = TPtr(unsafe_from_address=Int(Pointer(to=tc)))
     tc.fast_one = True
     tc.forked = True
+    tc.less = FORKED
     tc.fast = Int(FastChecker[False, True, FORKED].place(at))
     tc.persist = True
     var order = names_order(env[], _literals_end(env, tc))
@@ -1219,8 +1220,10 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     for j in range(len(block_ok)):
         env[].block_ok[j] = False
     # the blocks' checker leaves nothing behind for the processes
+    FastChecker[False, True, FORKED].named(tc.fast)[].drop_arrays()
     FastChecker[False, True, FORKED].vacate()
     var w = min(processes, PROCESSES)
+    tc.less = forked_less(w)
     var runs = _task_runs(len(order), w, FORKED_RUN)
     var shared = share(64 + 8 * _COUNTS * w)
     var next = I64Ptr(unsafe_from_address=shared)
@@ -1232,12 +1235,14 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
         if pid == 0:
             var ok = False
             try:
-                tc.fast = Int(FastChecker[False, True, FORKED].place(at, w))
                 res = CheckResult()
-                ok = _check_runs(s, env, tc, order, runs, block_ok, quot, next, res)
+                if tc.less == FORKED:
+                    ok = _forked_runs[FORKED](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
+                elif tc.less == 2:
+                    ok = _forked_runs[2](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
+                else:
+                    ok = _forked_runs[1](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
                 _give_counts(res, counts.unsafe_offset(_COUNTS * p))
-                if tc.fast_log:
-                    FastChecker[False, True, FORKED].named(tc.fast)[].report()
             except:
                 pass
             leave(0 if ok else 1)
@@ -1271,8 +1276,21 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     return r^
 
 
+def _forked_runs[LESS: Int](
+    s: SPtr, env: EPtr, mut tc: TypeChecker, at: TPtr, processes: Int, order: List[UInt32], runs: List[Int],
+    block_ok: List[Bool], quot: Bool, next: I64Ptr, mut res: CheckResult,
+) raises -> Bool:
+    """_check_runs with a new checker for one of that many processes, whose
+    caches are 2^LESS times smaller than those of a single process."""
+    tc.fast = Int(FastChecker[False, True, LESS].place(at, processes))
+    var ok = _check_runs[LESS](s, env, tc, order, runs, block_ok, quot, next, res)
+    if tc.fast_log:
+        FastChecker[False, True, LESS].named(tc.fast)[].report()
+    return ok
+
+
 @no_inline
-def _check_runs(
+def _check_runs[LESS: Int](
     s: SPtr, env: EPtr, mut tc: TypeChecker, order: List[UInt32], runs: List[Int], block_ok: List[Bool], quot: Bool,
     next: I64Ptr, mut res: CheckResult,
 ) raises -> Bool:
@@ -1294,7 +1312,7 @@ def _check_runs(
                 continue
             if d.kind == D_QUOT:
                 tc.quot_init = quot
-            elif k >= runs[q] and not _accept_plain[False, FORKED](tc, i, res):
+            elif k >= runs[q] and not _accept_plain[False, LESS](tc, i, res):
                 var c = d
                 var o = _check_item(tc, i, i + 1, c, False)
                 if o.status != OK:
