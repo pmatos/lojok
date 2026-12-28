@@ -47,6 +47,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 uv sync --frozen --quiet
 lib="$(.venv/bin/python -c 'import modular, os; print(os.path.join(list(modular.__path__)[0], "lib"))')"
+[[ "$mode" != train ]] || MOJO_FLAGS="${MOJO_FLAGS:-} -D LOJOK_TRAINING=1"
 # shellcheck disable=SC2086
 .venv/bin/mojo build -O3 -I "$root" "${cpu[@]}" ${MOJO_FLAGS:-} --emit llvm main.mojo -o "$work/raw.ll"
 # The features that are switched off only make LLVM add instructions that some
@@ -136,16 +137,20 @@ case "$mode" in
     runs() {  # runs BINARY PREFIX
       for f in "${files[@]}"; do
         LLVM_PROFILE_FILE="$work/$2-%p.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 "$1" "$f" > /dev/null
-        # code that no run reaches is compiled for size: threads have their own
-        # loader and their own instance of the checker, FastChecker[V, False]
-        LLVM_PROFILE_FILE="$work/par-$2-%p.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 "$1" -j 4 "$f" > /dev/null
+        # Code that no run reaches is compiled for size. Several processes
+        # have their own loader and instance of the checker, and in file order
+        # threads have theirs. With %m all processes of a run write one file.
+        for order in names file; do
+          LLVM_PROFILE_FILE="$work/par-$2-%m.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 LOJOK_ORDER="$order" \
+            "$1" -j 4 "$f" > /dev/null
+        done
       done
     }
-    # Merges the profiles of the runs. Those with threads count a quarter as
-    # much as the others for the threads' checker, and little for the rest, so
-    # that they don't make the code of one thread slower.
+    # Merges the profiles of the runs. Those with -j 4 count a quarter as much
+    # as the others for the checkers that only they use, and little for the
+    # rest, so that they don't make the code of one thread slower.
     profiles() {  # profiles PREFIX OUT INPUT...
-      local prefix="$1" out="$2" own='ONE=false'
+      local prefix="$1" out="$2" own='ONE=false|LESS=[1-9]'
       shift 2
       llvm-profdata merge -function="$own" -o "$work/own.profdata" "$work/par-$prefix"-*.profraw
       llvm-profdata merge -no-function="$own" -o "$work/shared.profdata" "$work/par-$prefix"-*.profraw

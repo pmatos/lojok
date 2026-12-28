@@ -809,8 +809,8 @@ before the compiled rules (below) and the change for proofs under many
 binders (above). With those it is 102.93 G, and 105.88 G without this section's changes.
 
 **Order.** Declarations of one namespace share more work than neighbours in
-the file, which stand where something first needed them. So at `-j 1` a file
-with 65,536 items or more is checked along the tree of names, as
+the file, which stand where something first needed them. So a file (until
+2026-12-28 only at `-j 1`, see [m6-parallel.md](m6-parallel.md)) with 65,536 items or more is checked along the tree of names, as
 [Diesis](https://github.com/michaelreaton/Diesis) (Apache-2.0) does; only the
 idea is from there. Every item still comes after all it uses. The code is in
 `lojok/order.mojo`:

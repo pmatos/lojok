@@ -378,6 +378,24 @@ struct Names(Copyable, Movable):
         self.big_nums = List[String]()
 
     @always_inline
+    def add(mut self, name: Name) -> UInt32:
+        """Add a new name, for which the table must have room, and return its
+        id. NONE if there may be such a name already."""
+        var slot = Int(name.hash) & self.n_table.mask
+        while True:
+            var id = self.n_table.slots.unsafe_get(slot)
+            if id == NONE:
+                break
+            if self.recs.unsafe_get(Int(id)).hash == name.hash:
+                return NONE
+            slot = (slot + 1) & self.n_table.mask
+        var id = UInt32(len(self.recs))
+        self.n_table.slots.unsafe_set(slot, id)
+        self.n_table.count += 1
+        self.recs.append(name)
+        return id
+
+    @always_inline
     def put_bytes(mut self, p: BytePtr, n: Int) -> Bool:
         """Copy the n bytes at p, after which 31 more can be read, behind the
         end of n_bytes, unless it would get too long."""
@@ -700,6 +718,33 @@ struct Store(Movable):
         t[].slots.unsafe_set(slot, nid)
         t[].count += 1
         return nid
+
+    @always_inline
+    def new_str(mut self, parent: UInt32, p: BytePtr, n: Int) raises -> UInt32:
+        """name_str for the n bytes at p, after which 31 more can be read, made
+        for names that are new."""
+        ref nm = self.nm[]
+        if n > 0 and not nm.frozen and nm.n_table.has_room(1):
+            var hash = str_hash[True](nm.recs.unsafe_get(Int(parent)).hash, p, n)
+            var off = len(nm.n_bytes)
+            # they stay out of n_bytes if it is no new name
+            if nm.put_bytes(p, n):
+                var id = nm.add(Name(hash, parent, UInt32(off), UInt32(n), N_STR))
+                if id != NONE:
+                    nm.n_bytes.resize(unsafe_uninit_length=off + n)
+                    return id
+        return self.name_str(parent, p, 0, n)
+
+    @always_inline
+    def new_num(mut self, parent: UInt32, v: UInt64) raises -> UInt32:
+        """name_num, made for names that are new."""
+        ref nm = self.nm[]
+        if not nm.frozen and nm.n_table.has_room(1):
+            var hash = num_hash(nm.recs.unsafe_get(Int(parent)).hash, v)
+            var id = nm.add(Name(hash, parent, UInt32(v & 0xFFFF_FFFF), UInt32(v >> 32), N_NUM))
+            if id != NONE:
+                return id
+        return self.name_num(parent, v)
 
     def _name_bytes_eq(self, id: UInt32, p: BytePtr, off: Int, n: Int) -> Bool:
         var o = Int(self.nm[].recs.unsafe_get(Int(id)).off)

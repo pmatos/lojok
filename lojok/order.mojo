@@ -175,7 +175,17 @@ struct ItemKeys(Movable):
                 for k in range(Int(r.list_len)):
                     last = max(last, keys[unsafe_offset=Int(env.rules[3 * (Int(r.list_off) + k) + 2])])
         var key = self._key(s, env.decls[i].name, last)
-        # what the block's own constants add to its terms
+        self.raise_to(key, end)
+        self.start = end
+        for _ in range(i, n):
+            self.decls.append(key)
+        self.items.append(UInt64(key) << 32 | UInt64(i))
+
+    @always_inline
+    def raise_to(self, key: UInt32, end: Int):
+        """What the block's own constants add to its terms, the nodes from
+        `start` to `end`."""
+        var keys = key_ptr()
         var e = self.start
         while e + 8 * NODE_STEP <= end:
             var x = keys.unsafe_offset(e)
@@ -184,20 +194,16 @@ struct ItemKeys(Movable):
         while e < end:
             keys[unsafe_offset=e] = max(keys[unsafe_offset=e], key)
             e += NODE_STEP
-        self.start = end
-        for _ in range(i, n):
-            self.decls.append(key)
-        self.items.append(UInt64(key) << 32 | UInt64(i))
 
     @always_inline
     def _key(self, s: SPtr, name: UInt32, last: UInt32) -> UInt32:
         if len(self.items) < self.first:
             return 0
-        return _after(last, min(_group(s, name), _GROUPS))
+        return key_after(last, name_group(s, name))
 
 
 @always_inline
-def _after(last: UInt32, group: UInt32) -> UInt32:
+def key_after(last: UInt32, group: UInt32) -> UInt32:
     """The key for an item of this group that uses things up to `last`. It is
     not less than last."""
     var sweep = last >> _GROUP_BITS
@@ -206,6 +212,11 @@ def _after(last: UInt32, group: UInt32) -> UInt32:
         if sweep > _LAST_SWEEP:
             return 0xFFFF_FFFF
     return sweep << _GROUP_BITS | group
+
+
+@always_inline
+def name_group(s: SPtr, name: UInt32) -> UInt32:
+    return min(_group(s, name), _GROUPS)
 
 
 @always_inline

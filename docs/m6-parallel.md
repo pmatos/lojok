@@ -5,6 +5,11 @@ exit criterion: the same verdicts with `-j 1`, `-j 4` and `-j 8` on the
 whole suite, with the mathlib wall time and the instruction overhead of
 threading recorded. It builds on [m5-scale.md](m5-scale.md).
 
+Since 2026-12-28 a large file is checked by several processes instead, see
+"Processes in the order of names" below. What this section says about
+checking holds for files with fewer than 65,536 items, for the verify modes,
+and for a file in which something does not pass.
+
 ## Design
 
 `-j N` already split the loading. It now also gives the checker N worker
@@ -177,8 +182,9 @@ declaration came near the end. So the work went into the one-thread parts:
   order, but only for names, levels, operands that refer to them, and
   declarations. A second thread, one chunk behind, finishes the other nodes.
   Chunks are 16 MiB instead of 64, so each stage starts early.
-- **Copies are found by a thread of its own** (`copysearch.mojo`), behind the
-  second one, and it goes on while the workers check. An item waits until the
+- **Copies are found by a thread of its own**, behind the
+  second one, and it goes on while the workers check (until 2026-12-28; now
+  the second thread finds them). An item waits until the
   search has passed every term that it can see. The wait saves time but the
   verdict does not need it: the loader first writes each node's own number
   as its representative, which is always right, since it only says that no
@@ -196,7 +202,8 @@ declaration came near the end. So the work went into the one-thread parts:
   8.8 s of CPU instead of 11.2.
 - **Two workers start late.** The search and the main thread's blocks each
   need a CPU at first. So the last worker starts after the search, and the
-  one before it after the blocks.
+  one before it after the blocks. (Without the search, the last one now waits
+  for the blocks.)
 
 `-j 1` still finds copies while it reads the file.
 
@@ -275,6 +282,97 @@ one small export (29 bytes put in or exchanged at every place of each kind of
 line, and random damage) and 510 of a 120 MB one were loaded with one thread
 and with several: the parallel loader took none that `-j 1` refuses, and the
 terms of the others were equal.
+
+### Processes in the order of names (2026-12-28)
+
+On 2026-12-27 the arena changed lojok's entry to `-j 8`. It adds up the
+instructions of all threads, and mathlib went from 51.6 to 98.5 G. Most of the
+difference was work done twice: the threads checked in file order, had smaller
+caches and shorter sessions, and found copies in a pass of their own. The two
+large savings of `-j 1`, the order of names
+([m7-instructions.md](m7-instructions.md)) and a checker at a constant address,
+need a checker that is alone in its process. So now each one is.
+
+With `-j N`, a file with at least 65,536 items (or any with
+`LOJOK_ORDER=names`) is checked like this (`_check_forked` in `check.mojo`):
+
+1. The file is read by several threads, as before.
+2. The process checks the inductive blocks and the quotient, in the order of
+   names.
+3. It starts N processes with `fork`. They share all memory that nobody writes,
+   so the terms exist once. Each one has its own checker, with caches an eighth
+   as large as those of `-j 1`.
+4. Each takes runs of up to 16,384 neighbours in the order of names from a
+   shared counter, always forward, and stops at the first item that does not
+   pass.
+5. The file is accepted if all N processes report that everything passed.
+   Anything else ends them all, and lojok starts again in file order, with the
+   threads described above. This includes a failure, an item the engines cannot
+   decide, a crash and a process that the system stops for its memory. So only
+   file order ever rejects or declines, and its message is the one shown.
+
+**Why it is sound.** A process knows three things about an item before the one
+that it checks: that it is there, that a block's metadata can be trusted, and
+what its caches hold. An item counts as there only from its place in the order
+on: `Env.done` and `block_ok` are empty after the fork, each process fills them
+as it passes the places, and `find_const` refuses what is not there, as at
+`-j 1`. So an item may rest on earlier places only, whichever process checked
+those, and two items can never rest on each other. The caches start empty in
+each process and serve only later places. Records that nothing checks (unsafe
+ones, and the parts of the quotient) leave the order at the start, so they are
+never there. If a block lacks a constant that its inductive type generates, the
+constant has no place in the order, and lojok uses file order.
+
+**Blocks without an end.** The blocks are checked before the definitions that
+they use, and one of those may be wrong in a way that lets a block's types
+reduce forever. File order never comes that far. So a block gets 4.2 M steps
+and 5 s here, after which lojok uses file order (`tests/order/block_without_end*`).
+The longest block in mathlib, `Lean.Meta.Grind.Arith.Cutsat.EqCnstr`, takes
+0.8 M. Steps alone are no limit, because those on a term that grows get longer:
+with 8 M of them the second test took more than a minute.
+
+**Loading.** The thread behind the main one now does all that the sequential
+loader does for a node while it reads: flags, copies and keys for the order of
+names (`settle.mojo`), with the same code. In the table of copies a node's first
+three places follow from its later operand, so that neighbouring nodes have
+neighbouring places (`CopyTable[NEAR]`): the thread takes 6.3 s for mathlib
+instead of 13.7. Name and constant lines are read by `_term_lines` too.
+
+Mathlib, instructions by DynamoRIO, which counts about 0.6% less than the arena:
+
+| Version | `-j 8` | `-j 1` |
+|---|---:|---:|
+| Before (published by the arena) | 98.5 G | 51.6 G |
+| Processes, copies and keys in passes of their own | 78.7 G | |
+| Copies and keys with the flags, in one pass | 67.6 G | |
+| Name and constant lines by `_term_lines` | 64.1 G | |
+| Runs of 16,384 instead of 4,096 | 63.7 G | |
+| Final, profiles retrained | 63.4 G | 51.3 G (as before) |
+
+Of the 63.4 G, reading and the blocks take 15.9 G and the processes 47.5 G. So
+about 5 G of the difference to `-j 1` come from loading, where each node is
+looked at twice, and about 7 G from checking, where each process has to find out
+what another one knows already, and has smaller caches.
+
+On a cloud machine with 4 CPUs, mathlib takes 20 s at `-j 4`, as before, with
+58 to 60 s of CPU time instead of 69. Loading takes about 1 s longer and
+checking less. At `-j 8` all processes together need 11.8 GB. `max_rss` of
+`time` or `--stats` shows only the largest process, 7.3 GB.
+
+Rules for changes: after `fork` a process has only the thread that called it,
+so nothing may wait for another one. It must leave with `io.leave`, never by
+returning. `scripts/pgo.sh train` compiles with `LOJOK_TRAINING=1`, which makes
+the processes write their profiles.
+
+Checked: `compare_orders.py --args "-j 4"` over 3,336 files, no difference;
+694 hostile files against the version before, no difference; the checks of
+`check_fixtures.sh` with processes, tiny caches and short hashes. 8,171 damaged
+versions of `Init.Prelude` gave the same dump or the same message with the old
+sequential reader and with the new parallel one. The arena's 514 tests at `-j 8`
+all have the verdict that the arena wants, and 18,438 files of `scripts/hunt.py`,
+a share of them with four processes, showed no new kind of difference to Lean.
+cslib takes 24.6 G at `-j 8` instead of 37.8, with 8.1 GB for all processes. The
+build for x86-64-v3 takes 58.48 G on mathlib at `-j 1` instead of 58.43.
 
 ## Verification
 
@@ -377,7 +475,8 @@ Mathlib's shallow run took 5,904 s with one thread in M5.
 
 ## D4: the default thread count
 
-D4 is settled by the D0 rule: fewer mathlib instructions win unless the
+The arena runs lojok with `-j 8` since 2026-12-27; this is the reasoning from
+before. D4 is settled by the D0 rule: fewer mathlib instructions win unless the
 difference is within noise. Repeated `-j 1` runs on mathlib differ by
 less than 0.02%, and threads add 0.75 to 0.78%. So the arena entry runs with
 `-j 1`, the default. Threads remain for users, for whom mathlib takes

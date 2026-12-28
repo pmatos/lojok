@@ -651,11 +651,11 @@ def _make_app[by: Int, HALF: Bool](
         ](a, b, base, both, lbr, not_c, half, fields)
 
 
-struct TermTables[KEYS: Bool](TrivialRegisterPassable):
+struct TermTables[KEYS: Bool, NEAR: Bool = False](TrivialRegisterPassable):
     """Where _term_lines puts its nodes. The operands of a node come as the
     vector (b, a, b, a)."""
 
-    var copies: CopyTable
+    var copies: CopyTable[Self.NEAR]
     comptime Record = SIMD[DType.uint32, 8]
     """All that a node has: its Node, its mask, its hash and its copy."""
     var app: Self.Record
@@ -672,7 +672,11 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
 
     @always_inline
     def __init__(out self, s: SPtr):
-        self.copies = CopyTable(s)
+        self = Self(CopyTable[Self.NEAR](s))
+
+    @always_inline
+    def __init__(out self, copies: CopyTable[Self.NEAR]):
+        self.copies = copies
         comptime ALL = UInt32(0xFFFF_FFFF)
         self.app = _unknown["=v,0"](Self.Record(E_APP, 0, 0, 1, E_APP, 0, 0, 1))
         self.both = _unknown["=v,0"](Self.Record(F_INHERITED << _FLAG_SHIFT, 0, 0, 0, ALL, ALL, ALL, ALL))
@@ -770,7 +774,7 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
 
     @staticmethod
     @no_inline
-    def odd_app(copies: CopyTable, at: Int, ab: Ids):
+    def odd_app(copies: CopyTable[Self.NEAR], at: Int, ab: Ids):
         """put_app for a function whose c is something else."""
         put_loaded[E_APP](node_ptr(), Store.masks, at, UInt64(ab[1]), UInt64(ab[0]))
         Self.put_key(at, Int(ab[1]), Int(ab[0]))
@@ -825,7 +829,7 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
 
     @staticmethod
     @no_inline
-    def odd_binder[IS_PI: Bool](copies: CopyTable, at: Int, ab: Ids):
+    def odd_binder[IS_PI: Bool](copies: CopyTable[Self.NEAR], at: Int, ab: Ids):
         """put_binder for a node with many variables or an inexact mask."""
         comptime if IS_PI:
             put_loaded[E_PI](node_ptr(), Store.masks, at, UInt64(ab[1]), UInt64(ab[0]))
@@ -839,13 +843,28 @@ struct TermTables[KEYS: Bool](TrivialRegisterPassable):
         self.info(at).unsafe_store(Ids(kind, ab[1], ab[0], 0))
 
 
+@fieldwise_init
+struct RawName(TrivialRegisterPassable):
+    """A name of a chunk. Their ids follow each other from tn.first on."""
+
+    var parent: UInt32
+    """An export id."""
+    var len: UInt32
+    """NONE for a number."""
+    var value: UInt64
+    """The number, or where its text starts in c_name_bytes."""
+
+
 struct LineTables(Movable):
     """The tables of _term_lines, which the parsers of all chunks share."""
 
     var by_len: List[List[Bytes32]]
     """line_tables, by the length of the ids."""
+    var names: List[Bytes32]
+    """lines.name_tables."""
 
     def __init__(out self):
+        self.names = name_tables()
         self.by_len = List[List[Bytes32]]()
         var t = line_tables(0)
         for _ in range(9):
@@ -1054,12 +1073,7 @@ struct Parser[PAR: Bool](Movable):
     var tn: Track
     var tl: Track
     var te: Track
-    var c_name_id: List[UInt32]
-    var c_name_kind: List[UInt8]
-    var c_name_parent: List[UInt32]
-    var c_name_off: List[UInt32]
-    var c_name_len: List[UInt32]
-    var c_name_num: List[UInt64]
+    var c_names: List[RawName]
     var c_name_bytes: List[UInt8]
     var c_level_id: List[UInt32]
     var c_level_kind: List[UInt8]
@@ -1145,12 +1159,7 @@ struct Parser[PAR: Bool](Movable):
         self.tn = Track()
         self.tl = Track()
         self.te = Track()
-        self.c_name_id = List[UInt32]()
-        self.c_name_kind = List[UInt8]()
-        self.c_name_parent = List[UInt32]()
-        self.c_name_off = List[UInt32]()
-        self.c_name_len = List[UInt32]()
-        self.c_name_num = List[UInt64]()
+        self.c_names = List[RawName]()
         self.c_name_bytes = List[UInt8]()
         self.c_level_id = List[UInt32]()
         self.c_level_kind = List[UInt8]()
@@ -1274,15 +1283,10 @@ struct Parser[PAR: Bool](Movable):
     def _on_name_str(mut self, id: UInt64, pre: UInt64, bp: BytePtr, off: Int, n: Int) raises:
         var parent = self._name(pre)
         comptime if Self.PAR:
-            if id == 0:
+            if id == 0 or n >= 0xFFFF_FFFF:
                 _fallback()
             _pbind(self.tn, id, 0xFFFF_FFFF)
-            self.c_name_id.append(UInt32(id))
-            self.c_name_kind.append(N_STR)
-            self.c_name_parent.append(parent)
-            self.c_name_off.append(UInt32(len(self.c_name_bytes)))
-            self.c_name_len.append(UInt32(n))
-            self.c_name_num.append(0)
+            self.c_names.append(RawName(parent, UInt32(n), UInt64(len(self.c_name_bytes))))
             for i in range(n):
                 self.c_name_bytes.append(bp[unsafe_offset=off + i])
             return
@@ -1297,12 +1301,7 @@ struct Parser[PAR: Bool](Movable):
             if id == 0:
                 _fallback()
             _pbind(self.tn, id, 0xFFFF_FFFF)
-            self.c_name_id.append(UInt32(id))
-            self.c_name_kind.append(N_NUM)
-            self.c_name_parent.append(parent)
-            self.c_name_off.append(0)
-            self.c_name_len.append(0)
-            self.c_name_num.append(v)
+            self.c_names.append(RawName(parent, NONE, v))
             return
         Self._in_order(self.v32, self.next_n, id)
         var nid = self.st[].name_num(parent, v)
@@ -1347,21 +1346,14 @@ struct Parser[PAR: Bool](Movable):
     def _on_const(mut self, id: UInt64, name: UInt64) raises:
         """Levels are in self.ids, as export level ids."""
         var n = self._name(name)
-        comptime if Self.PAR:
-            var lo = UInt32(len(self.c_lists))
-            for i in range(len(self.ids)):
-                self.c_lists.append(self._level(UInt64(self.ids[i])))
-            var li = UInt32(len(self.c_lists_off))
-            self.c_lists_off.append(lo)
-            self.c_lists_len.append(UInt32(len(self.ids)))
-            var e = self._put(id, E_CONST, n, li, 0)
-            self.c_fix_const.append(UInt32(e))
-            return
         self.lv_buf.clear()
         for i in range(len(self.ids)):
             self.lv_buf.append(self._level(UInt64(self.ids[i])))
-        var ll = self.st[].level_list(self.lv_buf)
-        _ = self._put(id, E_CONST, n, ll, 0)
+        comptime if Self.PAR:
+            var e = self._put(id, E_CONST, n, self._new_list(), 0)
+            self.c_fix_const.append(UInt32(e))
+        else:
+            _ = self._put(id, E_CONST, n, self.st[].level_list(self.lv_buf), 0)
 
     @always_inline
     def _on_app(mut self, id: UInt64, fn_: UInt64, arg: UInt64) raises:
@@ -1750,6 +1742,11 @@ struct Parser[PAR: Bool](Movable):
         # has up to 8 digits there.
         self.next_n = self.tn.next if self.tn.defined else (self.tn.pre_max + 1 if self.tn.has_pre else 0)
         self.next_n = min(self.next_n, 1 << 29)
+        var names = self.next_n
+        if len(self.us_lists) == 0:
+            self.us_masks = List[UInt8](length=32, fill=255)
+            self.us_masks.resize(64, 0)
+            self.us_lists = List[LevelText](length=1 << 10, fill=LevelText(Bytes32(0), 0, False))
         while pos <= end:
             var q = self._term_lines[False, True](pos, end, next)
             if q == pos:
@@ -1758,6 +1755,9 @@ struct Parser[PAR: Bool](Movable):
         var n = next - Int(self.te.next)
         self.te.next = UInt64(next)
         self.id_of = UInt64(next)
+        if self.next_n != names:
+            self.tn.next = self.next_n
+            n += Int(self.next_n - names)
         self.lines += n
         self.fast_lines += n
         return pos
@@ -1952,14 +1952,15 @@ struct Parser[PAR: Bool](Movable):
                         to.put_raw(at, E_PI, ids)
                     else:
                         to.put_binder[True](at, ids)
-                elif not Self.PAR and c == _pat32['{"co']():
+                elif c == _pat32['{"co']():
                     var q = self._const_line(Int(line) - Int(self.p), at, text)
                     if q == 0:
                         done = True
                         break
                     line = self.p.unsafe_offset(q)
-                    Store.reps[unsafe_offset=at] = UInt32(at)
-                elif not Self.PAR and c == _pat32['{"in']():
+                    comptime if not Self.PAR:
+                        Store.reps[unsafe_offset=at] = UInt32(at)
+                elif c == _pat32['{"in']():
                     var n = self._name_line(line)
                     line = line.unsafe_offset(n)
                     names += bitcast[DType.int32, 8](constant[STEPS, ONE_APP](tables))
@@ -2236,9 +2237,17 @@ struct Parser[PAR: Bool](Movable):
         var q = pos + 17
         var n = Int(count_trailing_zeros(_nondigits32(p, q)))
         var id = UInt64(0)
-        if not _short_num(p, q, n, id) or not _sep[',"us":['](p, q + n) or id >= UInt64(len(self.name_map)):
+        if not _short_num(p, q, n, id) or not _sep[',"us":['](p, q + n):
             return 0
-        var name = self.name_map.unsafe_get(Int(id))
+        var name: UInt32
+        comptime if Self.PAR:
+            if id >= self.next_n:
+                return 0
+            name = UInt32(id)
+        else:
+            if id >= UInt64(len(self.name_map)):
+                return 0
+            name = self.name_map.unsafe_get(Int(id))
         q += n + 7
         # the levels: up to 31 bytes of text name a list that was met before
         var us = p.unsafe_offset(q).unsafe_load[width=32]()
@@ -2254,7 +2263,14 @@ struct Parser[PAR: Bool](Movable):
             var l = self._level_text(q, n)
             if l == NONE:
                 return 0
-            known[] = LevelText(us, l, self.st[].level_list_has_param(l))
+            comptime if Self.PAR:
+                known[] = LevelText(us, l, False)
+            else:
+                known[] = LevelText(us, l, self.st[].level_list_has_param(l))
+        comptime if Self.PAR:
+            node_ptr()[unsafe_offset=e] = Node(E_CONST, name, known[].list, 0)
+            self.c_fix_const.append(UInt32(e))
+            return q + n + 10 + self.id_len
         self.st[].put_const(e, name, known[].list, known[].has_param)
         self.keys.put_const(self.env, e, name)
         return q + n + 10 + self.id_len
@@ -2268,11 +2284,20 @@ struct Parser[PAR: Bool](Movable):
         self.lv_buf.clear()
         while q < pos + n:
             var u = _uint(p, q, self.size, self.size)
-            if u.pos < 0 or u.value >= UInt64(len(self.level_map)):
+            if u.pos < 0:
                 return NONE
-            var l = self.level_map.unsafe_get(Int(u.value))
-            if l == NONE:
-                return NONE
+            var l: UInt32
+            comptime if Self.PAR:
+                try:
+                    l = self._level(u.value)
+                except:
+                    return NONE
+            else:
+                if u.value >= UInt64(len(self.level_map)):
+                    return NONE
+                l = self.level_map.unsafe_get(Int(u.value))
+                if l == NONE:
+                    return NONE
             self.lv_buf.append(l)
             q = u.pos
             if q < pos + n:
@@ -2280,7 +2305,17 @@ struct Parser[PAR: Bool](Movable):
                 if p[unsafe_offset=q] != 44 or q + 1 == pos + n:
                     return NONE
                 q += 1
-        return self.st[].level_list(self.lv_buf)
+        comptime if Self.PAR:
+            return self._new_list()
+        else:
+            return self.st[].level_list(self.lv_buf)
+
+    def _new_list(mut self) -> UInt32:
+        """Add lv_buf to a chunk's level lists. Returns its index there."""
+        self.c_lists_off.append(UInt32(len(self.c_lists)))
+        self.c_lists_len.append(UInt32(len(self.lv_buf)))
+        self.c_lists.extend(Span(self.lv_buf))
+        return UInt32(len(self.c_lists_off) - 1)
 
     @no_inline
     def _spell_in(mut self):
@@ -2299,8 +2334,11 @@ struct Parser[PAR: Bool](Movable):
         while v >= 10:
             v //= 10
             n += 1
-        ref nm = self.st[].nm[]
-        if n > 9 or nm.frozen or not nm.n_table.has_room(100) or self.next_n + 100 > UInt64(len(self.name_map)):
+        var room = True
+        comptime if not Self.PAR:
+            ref nm = self.st[].nm[]
+            room = not nm.frozen and nm.n_table.has_room(100) and self.next_n + 100 <= UInt64(len(self.name_map))
+        if n > 9 or not room:
             # no line looks like this
             self.str_mask = 255
             self.num_mask = 255
@@ -2333,7 +2371,10 @@ struct Parser[PAR: Bool](Movable):
         where that or what has to follow is wrong."""
         var w = r.unsafe_load[width=32]()
         n = Int(count_trailing_zeros(pack_bits[.uint32](bitcast[DType.int8, 32](w + (127 - 57)).lt(SIMD[DType.int8, 32](127 - 9)))))
-        var f = NameNumber[kind](Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=Int(self.name_fields.unsafe_ptr())), n)
+        var fields = Int(self.name_fields.unsafe_ptr())
+        comptime if Self.PAR:
+            fields = Int(Pointer[LineTables, MutUntrackedOrigin](unsafe_from_address=self.tables)[].names.unsafe_ptr())
+        var f = NameNumber[kind](Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=fields), n)
         bad |= _over(w, f.low(), f.span())
         var d = llvm_intrinsic["llvm.x86.ssse3.pshuf.b.128", SIMD[DType.uint8, 16]](w.slice[16](), f.pick()) & 15
         var x2 = llvm_intrinsic["llvm.x86.ssse3.pmadd.ub.sw.128", SIMD[DType.int16, 8]](
@@ -2354,36 +2395,34 @@ struct Parser[PAR: Bool](Movable):
     def _new_name(mut self, hash: UInt32, parent: UInt32, off: UInt32, size: UInt32, kind: UInt8) -> Bool:
         """Bind the id next_n to a new name, for which _spell_in has made sure
         that there is room. False if there may be such a name already."""
-        ref nm = self.st[].nm[]
-        var slot = Int(hash) & nm.n_table.mask
-        while True:
-            var id = nm.n_table.slots.unsafe_get(slot)
-            if id == NONE:
-                break
-            if nm.recs.unsafe_get(Int(id)).hash == hash:
-                return False
-            slot = (slot + 1) & nm.n_table.mask
-        var id = UInt32(len(nm.recs))
-        nm.n_table.slots.unsafe_set(slot, id)
-        nm.n_table.count += 1
-        nm.recs.append(Name(hash, parent, off, size, kind))
+        var id = self.st[].nm[].add(Name(hash, parent, off, size, kind))
+        if id == NONE:
+            return False
         self.name_map.unsafe_set(Int(self.next_n), id)
+        self._next_name()
+        return True
+
+    @always_inline
+    def _next_name(mut self):
         self.next_n += 1
         self.in_text += self.in_one
         if self.next_n == self.in_ten:
             if self.next_n % 100 == 0:
                 # in_of is wrong now, so _spell_in comes next
-                return True
+                return
             self.in_ten += 10
             self.in_text += self.in_carry
         self.in_of = self.next_n
-        return True
 
     @always_inline
     def _name_line(mut self, line: BytePtr) -> Int:
         """Read the name line at `line`, and return its length, or 0 for one
         that is not of the most usual form, or is wrong, or needs more room.
         _name_lines reads some of these."""
+        comptime if Self.PAR:
+            # the first name of a chunk is not read here
+            if not self.tn.defined or self.next_n >= 1 << 29:
+                return 0
         if self.in_of != self.next_n:
             self._spell_in()
         var x = line.unsafe_load[width=32]() ^ self.in_text
@@ -2410,6 +2449,18 @@ struct Parser[PAR: Bool](Movable):
                     return 0
             if s.unsafe_offset(n).unsafe_bitcast[UInt32]()[] != _pat32['"}}\n']() or n == 0:
                 return 0
+            comptime if Self.PAR:
+                var off = len(self.c_name_bytes)
+                # n is up to 288, and 32 bytes at a time are copied
+                if off + 320 > self.c_name_bytes.capacity():
+                    self.c_name_bytes.reserve(2 * off + 4096)
+                var to = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=Int(self.c_name_bytes.unsafe_ptr()) + off)
+                for i in range(0, n, 32):
+                    to.unsafe_offset(i).unsafe_store(s.unsafe_offset(i).unsafe_load[width=32]())
+                self.c_name_bytes.resize(unsafe_uninit_length=off + n)
+                self.c_names.append(RawName(UInt32(pre), UInt32(n), UInt64(off)))
+                self._next_name()
+                return Int(s) - Int(line) + n + 4
             var parent = self.name_map.unsafe_get(Int(pre))
             if parent == NONE:
                 return 0
@@ -2429,6 +2480,10 @@ struct Parser[PAR: Bool](Movable):
         var pre = self._name_number[2](s, n, bad)
         if not _none(bad) or pre >= self.next_n:
             return 0
+        comptime if Self.PAR:
+            self.c_names.append(RawName(UInt32(pre), NONE, v))
+            self._next_name()
+            return Int(s) - Int(line) + n + 3
         var parent = self.name_map.unsafe_get(Int(pre))
         if parent == NONE:
             return 0

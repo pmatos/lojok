@@ -48,7 +48,8 @@ Two more programs cover what small strange files do not:
   that would run a stranger's code; they are listed for a person to read.
 
 `--variant` checks a share of the files again in another way: the real build,
-the build with tiny caches, four threads, the order of names, short hashes with
+the build with tiny caches, four threads, the order of names, that order with
+four processes, short hashes with
 `--verify-shallow`, `--verify-fresh`.
 
 In one file of 12, a constructor is marked unsafe as well. For format 3.1 this

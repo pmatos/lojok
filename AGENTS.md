@@ -73,7 +73,7 @@ These are not negotiable. A false accept is the worst possible outcome.
 ## Parallelism rules
 
 - The verdict is the first failing declaration in file order. It must not depend on the thread count or on scheduling.
-- At `-j N` each worker checks the items of its share in file order. At `-j 1` a file with 65,536 items or more is checked in the order of names (`lojok/order.mojo`), in which every item comes after all it uses. `find_const` finds no declaration that has not been checked, whatever the order says. If anything does not pass, lojok starts again in file order, so the verdict and the message are always those of file order.
+- A file with 65,536 items or more is checked in the order of names (`lojok/order.mojo`), in which every item comes after all it uses: at `-j 1` one after the other, at `-j N` by N processes that each take runs of neighbours and go forward only (`_check_forked` in `lojok/check.mojo`). `find_const` finds no declaration whose place in the order has not come yet, whatever the order says. Other files are checked in file order, at `-j N` by threads. If anything does not pass, lojok starts again in file order, so the verdict and the message are always those of file order.
 - Cached facts flow only forward: a cache entry made while checking an item may only serve items that are checked after it, or that item itself.
 - The shared environment is immutable once published. Mutable state is per worker.
 - `ulimit -s` only sets the main thread's stack. Worker threads need an explicit stack size.

@@ -3,7 +3,8 @@
 
     scripts/compare_orders.py [--checker PATH] [--jobs N] [--args "..."] [PATH ...]
 
-At -j 1 lojok checks a large file in the order of names (lojok/order.mojo).
+lojok checks a large file in the order of names (lojok/order.mojo), at -j N
+in N processes (--args "-j N").
 For every .ndjson file under PATH (default: tests/, files up to 50 MiB) this
 forces that order (LOJOK_ORDER=names) and compares the exit code and the last
 line with those of file order (LOJOK_ORDER=file). It also reports the accepted

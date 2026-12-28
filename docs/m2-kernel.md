@@ -28,7 +28,7 @@ so every cache lives for one declaration only.
 ## How lojok matches it
 
 lojok checks declarations against the whole loaded environment, in file
-order or, for large files on one thread, in an order in which each still
+order or, for large files, in an order in which each still
 comes after all it uses (see "The order of names" in
 [m7-instructions.md](m7-instructions.md)). It has these rules
 (`TypeChecker.find_const`):
