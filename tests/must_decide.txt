@@ -2883,3 +2883,4 @@ tests/hunt/version_space.ndjson
 tests/hunt/version_missing_repeat.ndjson
 tests/hunt/replay_projection_31.ndjson
 tests/hunt/replay_constructor_owner_31.ndjson
+tests/hunt/version_space_after.ndjson
