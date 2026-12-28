@@ -136,7 +136,7 @@ instructions, an increase of 0.04%.
 
 ## Parallel loading
 
-With `-j N` and N > 1, the file is cut into 64 MB chunks at line
+With `-j N` and N > 1, the file is cut into 16 MiB chunks at line
 boundaries. N worker threads parse chunks in file order. A worker writes
 each expression node at its export id, and keeps names, levels and
 declarations with their export ids. The main thread commits chunks in
@@ -149,8 +149,10 @@ file order as soon as each one is parsed:
 3. It patches the operands that refer to names, levels and literal pools. In a
    damaged file a chunk may contain an id of another chunk and write over its
    node, so each of these is checked against the size of its pool.
-4. It computes each node's info, in id order, with prefetching.
-5. It adds the chunk's declarations, which runs the duplicate check.
+4. It adds the chunk's declarations, which runs the duplicate check.
+5. A second thread, one chunk behind, computes each node's info in id order,
+   finds copies and computes the keys for the order of names
+   (`lojok/settle.mojo`), as the sequential loader does while it reads.
 
 Parallel loading requires ids that are dense and increasing, which is
 what lean4export writes. Anything else, and any error in any chunk or in
@@ -161,7 +163,7 @@ load error, never depend on `-j` or on scheduling.
 About 35% of operand references point into an earlier chunk, and 85% of
 those reach back more than 10 chunks. Finishing nodes inside the workers
 therefore does not work: 98% of nodes depend on an earlier chunk. That is
-why finishing happens in the commit thread.
+why one thread finishes them all.
 
 The commit thread produces a growing prefix of the environment in file
 order. Later milestones can start checking declarations from that prefix

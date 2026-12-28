@@ -100,6 +100,9 @@ comptime COUNTS = False
 comptime SMALL = get_defined_int["LOJOK_SMALL", 0]()
 """A test build with -D LOJOK_SMALL=N makes the lossy caches 2^N times smaller,
 so that their entries meet; 13 is the most."""
+comptime FORKED = 3
+"""The same for each of the processes that check together, as they need memory
+of their own for these caches."""
 
 comptime V_SORT: UInt8 = 0
 comptime V_PI: UInt8 = 1
@@ -982,6 +985,10 @@ struct Slots[TAG: Int](Movable):
             reserve_at(8 << Self.TAG, 8 * Self.MOST)
 
     @staticmethod
+    def vacate():
+        release_pages(8 << Self.TAG, 8 * Self.MOST)
+
+    @staticmethod
     def _check(n: Int):
         if Self.TAG != 0 and n > Self.MOST:
             print("resource: a table of the checker is too large")
@@ -1451,7 +1458,9 @@ struct Fault(TrivialRegisterPassable):
         self.code = code
 
 
-struct FastChecker[V: Bool, ONE: Bool](Movable):
+struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
+    """With ONE it is the only checker of its process, and its caches are 2^LESS
+    times smaller than those of a program that is a single process."""
     comptime LEAPS = Self.ONE and not Self.V and CompilationTarget.is_x86()
     """A fault does not return through its callers. It goes straight to the
     method that catches it, one of those named _try_. So no call
@@ -1463,7 +1472,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     # below it and the evaluation stack and the environments above, each at a
     # fixed distance from the field that names it, and all but the last array
     # start less than 2 GB away: x86 reaches them without loading an address.
-    comptime XS = (2 if Self.ONE else 0) - SMALL
+    comptime XS = (2 if Self.ONE else 0) - max(SMALL, Self.LESS)
     comptime EV_K2 = DType.uint64 if Self.V else DType.uint32
     comptime L_EVTAB = (21 if HAS512 else 22) + Self.XS + (1 if Self.ONE else 0)
     comptime O_EVTAB = 0 - _room((24 if Self.V else 16) << Self.L_EVTAB)
@@ -1762,6 +1771,18 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
             Slots[Self.TAG2].claim()
             Slots[Self.TAG3].claim()
             Slots[Self.TAG4].claim()
+
+    @staticmethod
+    def vacate():
+        """Empty the place of the only checker for another one."""
+        comptime assert Self.ONE
+        release_pages(Self.AT - Self.BELOW, Self.BELOW + Self.HIGH)
+        comptime if Self.TAG != 0:
+            Slots[Self.TAG].vacate()
+            Slots[Self.TAG1].vacate()
+            Slots[Self.TAG2].vacate()
+            Slots[Self.TAG3].vacate()
+            Slots[Self.TAG4].vacate()
 
     @staticmethod
     def place(tc: TPtr, workers: Int = 1) -> Pointer[Self, MutUntrackedOrigin]:
@@ -8736,6 +8757,8 @@ def fast_check_term(mut tc: TypeChecker, d: Decl, e: UInt32) raises:
             FastChecker[True, True].named(tc.fast)[].check_term(d, e)
         else:
             FastChecker[True, False].named(tc.fast)[].check_term(d, e)
+    elif tc.forked:
+        FastChecker[False, True, FORKED].named(tc.fast)[].check_term(d, e)
     elif tc.fast_one:
         FastChecker[False, True].named(tc.fast)[].check_term(d, e)
     else:
@@ -8749,6 +8772,8 @@ def fast_pi_sorts(mut tc: TypeChecker, d: Decl, mut out: List[UInt32]) raises:
             FastChecker[True, True].named(tc.fast)[].pi_sorts(d, out)
         else:
             FastChecker[True, False].named(tc.fast)[].pi_sorts(d, out)
+    elif tc.forked:
+        FastChecker[False, True, FORKED].named(tc.fast)[].pi_sorts(d, out)
     elif tc.fast_one:
         FastChecker[False, True].named(tc.fast)[].pi_sorts(d, out)
     else:
@@ -8762,6 +8787,8 @@ def fast_check_decl(mut tc: TypeChecker, d: Decl) raises:
             FastChecker[True, True].named(tc.fast)[].check_decl(d)
         else:
             FastChecker[True, False].named(tc.fast)[].check_decl(d)
+    elif tc.forked:
+        FastChecker[False, True, FORKED].named(tc.fast)[].check_decl(d)
     elif tc.fast_one:
         FastChecker[False, True].named(tc.fast)[].check_decl(d)
     else:

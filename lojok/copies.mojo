@@ -88,13 +88,24 @@ def new_node[by: Int](base: Int) -> UInt32:
         return inlined_assembly["leal 4(${1:q}), $0", UInt32, constraints="=r,r", has_side_effect=False](base)
 
 
-struct CopyTable(TrivialRegisterPassable):
+comptime _LOOKS = 3
+"""How many places of its own a node has in a table with NEAR."""
+
+
+struct CopyTable[NEAR: Bool = False](TrivialRegisterPassable):
     """The open-addressed table of the first nodes, over Store.cp_tab. A place
     holds both parts of a node, which say all about it but its numbering, and
     the first node with these parts. A part is an operand's first node and the
     variables that the operand reads, counted among the ones that the node reads.
     The nodes lie at the start of the memory and the parts from PARTS_AT on, so
-    that one index reaches both."""
+    that one index reaches both.
+
+    With NEAR a node's first _LOOKS places follow from the later one of its
+    operands' first nodes. The nodes of a term, and those of its copies, then
+    have places as close to each other as in the file, mostly in the
+    processor's cache already. Only where others have taken all of these, the
+    search goes on at the place that the hash gives. As nothing ever leaves the
+    table, a free place ends it either way."""
 
     var parts: Pointer[UInt8, MutUntrackedOrigin]
     var mask: UInt64
@@ -105,11 +116,26 @@ struct CopyTable(TrivialRegisterPassable):
         self.parts = s[].cp_tab.unsafe_bitcast[UInt8]().unsafe_offset(PARTS_AT)
         self.mask = (UInt64(4) << UInt64(s[].cp_log2)) - 4
 
+    def __init__(out self, memory: Int, log2: Int):
+        """The table of 2^log2 places in copies_bytes(log2) at `memory`."""
+        self.parts = {unsafe_from_address = memory + PARTS_AT}
+        self.mask = (UInt64(4) << UInt64(log2)) - 4
+
     @always_inline
     def first[by: Int = 0](self, base: Int, pa: UInt64, pb: UInt64) -> UInt32:
         """The first node with these parts, which is base + by if there is none
         yet."""
         var h: UInt64
+        comptime if Self.NEAR:
+            h = (max(pa, pb) >> 32) & self.mask
+            comptime for _ in range(_LOOKS):
+                if self._holds(h, pa, pb):
+                    return self._node(h)[]
+                if self._node(h)[] == 0:
+                    var e = new_node[by](base)
+                    self._put(h, e, pa, pb)
+                    return e
+                h = (h + 4) & self.mask
         comptime if CompilationTarget._has_feature["sse4.2"]():
             # crc32 starts from 32 bits: the first operand's node will do, as
             # the variables that it reads seldom make a difference. The

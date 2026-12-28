@@ -100,3 +100,16 @@ f.axiom("Z.in.unsafe", f.T)
 f.lines[-1] = f.lines[-1].replace('"isUnsafe":false', '"isUnsafe":true')
 f.define("A.in.one", f.T, f.const("Z.in.unsafe"))
 f.save("uses_an_unsafe_axiom", False)
+
+# At -j N a process checks the blocks before the definitions that they use are
+# checked. This one unfolds an ill-typed term whose reduction never ends.
+for grows in (False, True):
+    f = start()
+    f.recursors = True
+    twice = f.app(f.var(0), f.var(0))
+    w = f.lam(f.type, f.app(twice, f.var(0)) if grows else twice)
+    f.define("Z.in.sort", f.sort(f.lit(2)), f.app(w, w))
+    f.axiom("Z.in.type", f.const("Z.in.sort"))
+    f.B = f.const("B.in.B")
+    block(f, [("B.in.B", f.type, [("B.in.B.mk", f.pi(f.const("Z.in.type"), f.B), 1)])])
+    f.save("block_without_end" + "_that_grows" * grows, False, "Z.in.sort is no sort")

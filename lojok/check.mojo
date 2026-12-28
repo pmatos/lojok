@@ -20,14 +20,13 @@ from std.os import getenv
 from std.sys import size_of
 
 from lojok.copies import find_copies, verify_copies
-from lojok.copysearch import CopySearch
 from lojok.env import (
     Env, Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_QUOT, D_INDUCT, D_CTOR, D_REC, SAFE, QUOT_TYPE,
 )
 from lojok.expr import expr_eq, expr_eq_known, show
-from lojok.fast import FastChecker, TPtr, env_int, fast_check_decl, fast_check_term
+from lojok.fast import FORKED, FastChecker, TPtr, env_int, fast_check_decl, fast_check_term
 from lojok.memo import Memo
-from lojok.io import monotonic_ns, restart, thread_cpu_ns
+from lojok.io import fork, kill, leave, monotonic_ns, release, restart, share, thread_cpu_ns, wait_any
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr, stack_limit
 from lojok.level import SPtr
@@ -69,7 +68,7 @@ struct CheckResult(Movable):
     var nat_big_ops: Int
     var peak_nodes: Int
     """The most scratch nodes one declaration used, and which one."""
-    var peak_decl: String
+    var peak_at: Int
     var fast_accepts: Int
     var fast_fallbacks: Int
     var missing_ref: Bool
@@ -96,7 +95,7 @@ struct CheckResult(Movable):
         self.nat_ops = 0
         self.nat_big_ops = 0
         self.peak_nodes = 0
-        self.peak_decl = String()
+        self.peak_at = 0
         self.fast_accepts = 0
         self.fast_fallbacks = 0
 
@@ -808,7 +807,7 @@ def _absorb(
         raise Error("internal: '" + s[].name_to_string(d.name) + "' was not checked")
     if o.peak > res.peak_nodes:
         res.peak_nodes = o.peak
-        res.peak_decl = s[].name_to_string(d.name)
+        res.peak_at = i
     if o.status == SKIPPED:
         res.skipped += next - i
     else:
@@ -846,6 +845,8 @@ comptime RUN = 4096
 """How many declarations a worker takes at a time (LOJOK_X_RUN). A
 declaration shares most work with its neighbours in the file, and only the
 worker that did the work has it in its caches."""
+comptime FORKED_RUN = 16384
+"""The same for the processes of _check_forked."""
 comptime DROP_NODES = 1 << 22
 """A worker returns the pages of its scratch nodes above this many after a
 declaration that used more."""
@@ -866,10 +867,6 @@ struct _ParJob:
     """The first block or quotient record the main thread has not finished.
     A declaration runs only below it, so it sees every block before it."""
     var quot_ok_at: Int64
-    var copied: Int
-    """The address of the number of nodes whose copies are known. An item
-    waits for the nodes that it can see, tops of them."""
-    var tops: Int
     var clocks: Int
     """For each worker the time it waited, when it ended and its CPU time."""
     var keep_going: Bool
@@ -879,7 +876,7 @@ struct _ParJob:
 
     def __init__(
         out self, tcs: Int, workers: Int, outs: Int, tasks: Int, runs: Int, nruns: Int, n: Int, keep_going: Bool, frontier: Int,
-        copied: Int, tops: Int, clocks: Int,
+        clocks: Int,
     ):
         self.tcs = tcs
         self.outs = outs
@@ -890,8 +887,6 @@ struct _ParJob:
         self.stop = Atomic[Int64](Int64(n))
         self.frontier = Int64(frontier)
         self.quot_ok_at = Int64(n)
-        self.copied = copied
-        self.tops = tops
         self.clocks = clocks
         self.keep_going = keep_going
         self.n = n
@@ -918,21 +913,14 @@ def _par_worker(ctx: Int, t: Int):
     var runs = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=job[].runs)
     var frontier = _addr(job[].frontier)
     var quot_ok_at = _addr(job[].quot_ok_at)
-    var copied = I64Ptr(unsafe_from_address=job[].copied)
-    var tops = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=job[].tops)
     var base = tc[].s[].count
     tc[].stack_low = stack_limit()
     var k = 0
     var end = 0
     var waited = 0
-    # The search for copies and the main thread use a CPU each at first, and
-    # the search has a large table then. So the last worker starts after the
-    # search and the one before it after the main thread's blocks.
+    # the main thread uses a CPU for the blocks at first
     var n = job[].n
     if t > 0 and t == job[].workers - 1:
-        while Int(Atomic[Int64].load(copied)) < Int(tops[unsafe_offset=n - 1]) and Int(job[].stop.load()) == n:
-            nap_us(200)
-    elif t > 0 and t == job[].workers - 2:
         while Int(Atomic[Int64].load(frontier)) < n and Int(job[].stop.load()) == n:
             nap_us(200)
     while True:
@@ -949,9 +937,7 @@ def _par_worker(ctx: Int, t: Int):
         var i = tasks[unsafe_offset=k]
         k += 1
         var tw = monotonic_ns()
-        while (
-            i >= Int(Atomic[Int64].load(frontier)) or Int(Atomic[Int64].load(copied)) < Int(tops[unsafe_offset=i])
-        ) and i <= Int(job[].stop.load()):
+        while i >= Int(Atomic[Int64].load(frontier)) and i <= Int(job[].stop.load()):
             nap_us(20)
         waited += monotonic_ns() - tw
         if i > Int(job[].stop.load()):
@@ -973,10 +959,10 @@ def _par_worker(ctx: Int, t: Int):
             _lower_stop(job, i)
 
 
-def _task_runs(ntasks: Int, workers: Int) -> List[Int]:
+def _task_runs(ntasks: Int, workers: Int, run: Int = RUN) -> List[Int]:
     """Split the tasks into runs of neighbours: where each run starts, then
     ntasks. The last runs get shorter, so that the workers finish together."""
-    var most = max(env_int("LOJOK_X_RUN", RUN), 1)
+    var most = max(env_int("LOJOK_X_RUN", run), 1)
     var runs = List[Int]()
     var at = 0
     while at < ntasks:
@@ -1014,7 +1000,7 @@ def _publish(env: EPtr, penv: EPtr, mut mtc: TypeChecker, b: Int, next: Int, d: 
 
 def check_env(
     s: SPtr, env: EPtr, verify: Bool, trace: Bool = False, only: String = String(),
-    verify_every: Int = 1, vmode: Int = 0, verify_budget: Int = 0, threads: Int = 1, search: Int = 0,
+    verify_every: Int = 1, vmode: Int = 0, verify_budget: Int = 0, threads: Int = 1,
 ) raises -> CheckResult:
     """Check every item in file order and report the first failure. With
     threads > 1, worker threads check the declarations while this thread
@@ -1049,31 +1035,30 @@ def check_env(
     tc.engine = 0 if eng == "ref" else (2 if eng == "both" else 1)
     tc.fast_log = getenv("LOJOK_FAST_LOG").byte_length() > 0
     if only.byte_length() == 0 and needs_replay(s, env, tc):
-        if search != 0:
-            Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].join()
         return _check_replay(s, env, tc, trace)
     var bad_copies = 0
     if tc.engine != 0:
-        if search == 0:
+        if s[].num_reps < s[].count:
             find_copies(s)
-        elif verify or not (threads > 1 and not trace and only.byte_length() == 0):
-            Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].join()
         if verify:
             bad_copies = verify_copies(s)
+    var whole = not (trace or keep_going or only.byte_length() > 0 or sel.blocks_only or sel.shard_n > 1)
+    if threads > 1 and whole and not verify and tc.engine == 1 and len(env[].items) > 0:
+        return _check_forked(s, env, tc, sel, threads)
     if threads > 1 and not trace and only.byte_length() == 0:
         if tc.verify:
-            var rv = _check_parallel[True](s, env, tc, sel, threads, keep_going, search)
+            var rv = _check_parallel[True](s, env, tc, sel, threads, keep_going)
             if not rv.missing_ref:
                 rv.cache_mismatches += bad_copies
                 return rv^
         else:
-            var r = _check_parallel[False](s, env, tc, sel, threads, keep_going, search)
+            var r = _check_parallel[False](s, env, tc, sel, threads, keep_going)
             if not r.missing_ref:
                 return r^
         # only the sequential checker adds the generated constants the
         # export lacks, which some item uses: check again on one thread
         env[].items.clear()
-        return check_env(s, env, verify, trace, only, verify_every, vmode, verify_budget, 1, search)
+        return check_env(s, env, verify, trace, only, verify_every, vmode, verify_budget, 1)
     if tc.verify:
         res.cache_mismatches += bad_copies
         return _check_seq[True](s, env, tc, sel, trace, keep_going, res^, block_status^, quot_status, failures, only.byte_length() == 0)
@@ -1105,11 +1090,16 @@ def _check_seq[V: Bool](
     var i = 0
     while k < len(order) if in_names else i < n:
         if in_names:
-            i = Int(order[k])
+            i = Int(order.unsafe_get(k))
+            while plain and _accept_plain[V](tc, i, res):
+                env[].done[i] = True
+                k += 1
+                if k == len(order):
+                    break
+                i = Int(order.unsafe_get(k))
+            if k == len(order):
+                break
             k += 1
-        if plain and _accept_plain[V](tc, i, res):
-            env[].done[i] = True
-            continue
         var d = env[].decls[i]
         var next = i + 1
         var is_block = d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC
@@ -1145,15 +1135,211 @@ def _check_seq[V: Bool](
     return r^
 
 
+comptime PROCESSES = 64
+"""The most that _check_forked starts."""
+comptime BLOCK_POLLS = 1 << 14
+"""How long _check_forked checks one block, in POLL_SOON steps of the reference
+engine. As it has not checked the definitions before the block, one of them may
+be a wrong one that reduces without end. The longest one in mathlib takes a
+fifth of that."""
+comptime BLOCK_NS = 5_000_000_000
+"""The same as time, as the steps on a term that grows get longer."""
+comptime _COUNTS = 16
+"""How many numbers each of them reports."""
+
+
+def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, processes: Int) raises -> CheckResult:
+    """Check in the order of names on several processes, which share all that
+    this one has read.
+
+    This process first checks the inductive blocks and the quotient, each as if
+    everything before it in the order were checked. The others take runs of the
+    remaining items, each one in ascending order. A record counts as checked
+    from its place in the order on, and until then find_const refuses it, as in
+    _check_seq. So whatever a process knows when it checks an item came from
+    items before that one, and no two items can rest on each other. The file is
+    accepted if every item passed in some process. Anything else is decided in
+    file order."""
+    var t0 = monotonic_ns()
+    var n = len(env[].decls)
+    var res = CheckResult()
+    var block_status = List[UInt8](length=Int(env[].num_blocks), fill=UInt8(PENDING))
+    var quot_status = PENDING
+    var failures = 0
+    var at = TPtr(unsafe_from_address=Int(Pointer(to=tc)))
+    tc.fast_one = True
+    tc.forked = True
+    tc.fast = Int(FastChecker[False, True, FORKED].place(at))
+    tc.persist = True
+    var order = names_order(env[], _literals_end(env, tc))
+    env[].done = List[Bool](length=n, fill=False)
+    if tc.fast_log:
+        print("in the order of names:", len(order), "items")
+    var t1 = monotonic_ns()
+    tc.slow_tick = True
+    # what nothing has to check counts as checked nowhere, so it leaves the order
+    var kept = 0
+    for k in range(len(order)):
+        var i = Int(order[k])
+        ref r = env[].decls[i]
+        var is_block = r.kind == D_INDUCT or r.kind == D_CTOR or r.kind == D_REC
+        var how = sel.select(tc, i, r, is_block)
+        if how != SEL_CHECK:
+            res.skipped += Int(how == SEL_SKIP)
+            continue
+        order[kept] = UInt32(i)
+        kept += 1
+        if not is_block and r.kind != D_QUOT:
+            env[].done[i] = True
+            continue
+        var d = r
+        var next = _block_end(env, i) if is_block else i + 1
+        tc.polls_left = BLOCK_POLLS
+        tc.give_up_at = monotonic_ns() + BLOCK_NS
+        var o = _check_item(tc, i, next, d, False)
+        if o.status != OK:
+            if tc.fast_log:
+                print("not in the order of names:", s[].name_to_string(d.name), o.err, o.reason)
+            return _in_file_order()
+        _record(tc, d, o.status, block_status, quot_status)
+        _ = _absorb(res, o, s, d, i, next, False, failures)
+        for j in range(i, next):
+            env[].done[j] = True
+    order.shrink(kept)
+    if len(env[].generated) > 0:
+        # a constant that the file lacks has no place in the order
+        return _in_file_order()
+    tc.slow_tick = False
+    tc.polls_left = 0
+    var quot = tc.quot_init
+    var block_ok = env[].block_ok.copy()
+    tc.quot_init = False
+    for j in range(n):
+        env[].done[j] = False
+    for j in range(len(block_ok)):
+        env[].block_ok[j] = False
+    # the blocks' checker leaves nothing behind for the processes
+    FastChecker[False, True, FORKED].vacate()
+    var w = min(processes, PROCESSES)
+    var runs = _task_runs(len(order), w, FORKED_RUN)
+    var shared = share(64 + 8 * _COUNTS * w)
+    var next = I64Ptr(unsafe_from_address=shared)
+    var counts = I64Ptr(unsafe_from_address=shared + 64)
+    var t2 = monotonic_ns()
+    var pids = List[Int]()
+    for p in range(w):
+        var pid = fork()
+        if pid == 0:
+            var ok = False
+            try:
+                tc.fast = Int(FastChecker[False, True, FORKED].place(at, w))
+                res = CheckResult()
+                ok = _check_runs(s, env, tc, order, runs, block_ok, quot, next, res)
+                _give_counts(res, counts.unsafe_offset(_COUNTS * p))
+                if tc.fast_log:
+                    FastChecker[False, True, FORKED].named(tc.fast)[].report()
+            except:
+                pass
+            leave(0 if ok else 1)
+        if pid < 0:
+            break
+        pids.append(pid)
+    var good = len(pids) == w
+    while good and len(pids) > 0:
+        var ended = wait_any()
+        good = ended[1]
+        for k in range(len(pids)):
+            if pids[k] == ended[0]:
+                _ = pids.pop(k)
+                break
+    if not good:
+        for pid in pids:
+            kill(pid)
+        for _ in range(len(pids)):
+            _ = wait_any()
+        return _in_file_order()
+    var t3 = monotonic_ns()
+    res.par_ms = [(t1 - t0) // 1_000_000, (t2 - t1) // 1_000_000, (t3 - t0) // 1_000_000, 0, 0, 0]
+    for p in range(w):
+        _take_counts(res, counts.unsafe_offset(_COUNTS * p), t3)
+    release(shared, 64 + 8 * _COUNTS * w)
+    env[].block_ok = block_ok^
+    tc.quot_init = quot
+    var r = _finish(res^, s, env, tc, block_status, quot_status, True, False, failures)
+    if r.verdict != 0:
+        return _in_file_order()
+    return r^
+
+
+@no_inline
+def _check_runs(
+    s: SPtr, env: EPtr, mut tc: TypeChecker, order: List[UInt32], runs: List[Int], block_ok: List[Bool], quot: Bool,
+    next: I64Ptr, mut res: CheckResult,
+) raises -> Bool:
+    """The work of one process: take runs until none is left. Whether all of
+    their items passed. The blocks have passed already, and with them the
+    quotient if `quot`."""
+    var at = 0
+    while True:
+        var q = Int(Atomic[Int64].fetch_add(next, 1))
+        if q >= len(runs) - 1:
+            return True
+        for k in range(at, runs[q + 1]):
+            var i = Int(order[k])
+            ref d = env[].decls.unsafe_get(i)
+            if d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC:
+                env[].block_ok[Int(d.block)] = block_ok[Int(d.block)]
+                for j in range(i, _block_end(env, i)):
+                    env[].done[j] = True
+                continue
+            if d.kind == D_QUOT:
+                tc.quot_init = quot
+            elif k >= runs[q] and not _accept_plain[False, FORKED](tc, i, res):
+                var c = d
+                var o = _check_item(tc, i, i + 1, c, False)
+                if o.status != OK:
+                    if tc.fast_log:
+                        print("not in the order of names:", s[].name_to_string(c.name), o.err, o.reason)
+                    return False
+                var failures = 0
+                _ = _absorb(res, o, s, c, i, i + 1, False, failures)
+            env[].done[i] = True
+        at = runs[q + 1]
+
+
+def _give_counts(res: CheckResult, to: I64Ptr):
+    var all = [
+        res.checked, res.fast_accepts, res.fast_fallbacks, res.nat_ops, res.nat_big_ops, res.forward_refs, res.peak_nodes,
+        res.peak_at, monotonic_ns(), thread_cpu_ns(),
+    ]
+    for k in range(len(all)):
+        to[unsafe_offset=k] = Int64(all[k])
+
+
+def _take_counts(mut res: CheckResult, of: I64Ptr, end: Int):
+    """Add what a process reported. The last one ended at `end`."""
+    res.checked += Int(of[unsafe_offset=0])
+    res.fast_accepts += Int(of[unsafe_offset=1])
+    res.fast_fallbacks += Int(of[unsafe_offset=2])
+    res.nat_ops += Int(of[unsafe_offset=3])
+    res.nat_big_ops += Int(of[unsafe_offset=4])
+    res.forward_refs += Int(of[unsafe_offset=5])
+    if Int(of[unsafe_offset=6]) > res.peak_nodes:
+        res.peak_nodes = Int(of[unsafe_offset=6])
+        res.peak_at = Int(of[unsafe_offset=7])
+    res.par_ms[4] += (end - Int(of[unsafe_offset=8])) // 1_000_000
+    res.par_ms[5] += Int(of[unsafe_offset=9]) // 1_000_000
+
+
 @always_inline
 def _accept_plain[
-    V: Bool
+    V: Bool, LESS: Int = 0
 ](mut tc: TypeChecker, i: Int, mut res: CheckResult) raises -> Bool:
     """What _check_item and _absorb do for a definition, a theorem, an axiom
     or an opaque constant that the fast engine accepts, without copies of the
     record. False when the usual way has to decide."""
     var s = tc.s
-    var fc = FastChecker[V, True].named(tc.fast)
+    var fc = FastChecker[V, True, LESS].named(tc.fast)
     var at = Pointer[Decl, MutUntrackedOrigin](unsafe_from_address=Int(tc.env[].decls.unsafe_ptr().unsafe_offset(i)))
     ref d = at[]
     comptime assert D_AXIOM == 0 and D_DEF == 1 and D_THM == 2 and D_OPAQUE == 3
@@ -1178,7 +1364,7 @@ def _accept_plain[
         return False
     if nodes > 0 and nodes // NODE_STEP > res.peak_nodes:
         res.peak_nodes = nodes // NODE_STEP
-        res.peak_decl = s[].name_to_string(d.name)
+        res.peak_at = i
     res.checked += 1
     res.fast_accepts += 1
     res.nat_ops += tc.nat_ops - nat0
@@ -1216,11 +1402,10 @@ def _finish(
     if postponed:
         # replay's postponed checks and the quotient post-check
         for j in range(n):
-            var d = env[].decls[j]
-            var quot_part = _is_quot_part(tc, d, j)
-            if env[].verified[j]:
+            if env[].verified.unsafe_get(j):
                 continue
-            if quot_part:
+            ref d = env[].decls.unsafe_get(j)
+            if _is_quot_part(tc, d, j):
                 # whatever its kind or safety, it must equal the kernel's
                 if quot_status == UNKNOWN and (not tc.v438 or tc.is_quot_name(d.name)):
                     continue
@@ -1252,7 +1437,7 @@ def _finish(
 
 
 def _check_parallel[V: Bool](
-    s: SPtr, env: EPtr, tc: TypeChecker, sel: _Selection, threads: Int, keep_going: Bool, search: Int,
+    s: SPtr, env: EPtr, tc: TypeChecker, sel: _Selection, threads: Int, keep_going: Bool,
 ) raises -> CheckResult:
     var res = CheckResult()
     var t0 = monotonic_ns()
@@ -1277,22 +1462,6 @@ def _check_parallel[V: Bool](
             else:
                 tasks.append(i)
         i = next
-    var all_copied = Int64.MAX
-    var copied = Int(Pointer(to=all_copied))
-    if search != 0 and tc.engine != 0:
-        copied = Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].done_at()
-    # the nodes of the first items are the first nodes of the file
-    var tops = List[UInt32](capacity=n)
-    var top = UInt32(0)
-    for j in range(n):
-        var d = env[].decls[j]
-        for e in [d.type, d.value]:
-            if e != NONE:
-                top = max(top, e + 1)
-        if d.kind == D_REC:
-            for r in range(Int(d.list_len)):
-                top = max(top, env[].rules[3 * (Int(d.list_off) + r) + 2] + 1)
-        tops.append(top)
     var outs = List[Outcome](length=n, fill=Outcome())
     var loaded = s[].count
     var w = max(min(threads, len(tasks)), 1)
@@ -1330,7 +1499,7 @@ def _check_parallel[V: Bool](
     var clocks = List[Int](length=3 * w, fill=0)
     var job = _ParJob(
         Int(tcs.unsafe_ptr()), w, Int(outs.unsafe_ptr()), Int(tasks.unsafe_ptr()), Int(runs.unsafe_ptr()), len(runs) - 1,
-        n, keep_going, mains[0] if len(mains) > 0 else n, copied, Int(tops.unsafe_ptr()), Int(clocks.unsafe_ptr()),
+        n, keep_going, mains[0] if len(mains) > 0 else n, Int(clocks.unsafe_ptr()),
     )
     var jp = Pointer[_ParJob, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=job)))
     # Atomic[Int64] holds just its value, so its address reads as an Int64
@@ -1392,8 +1561,6 @@ def _check_parallel[V: Bool](
     if failure.byte_length() > 0:
         raise Error(failure)
     _ = job.next.load()
-    if search != 0:
-        Pointer[CopySearch, MutUntrackedOrigin](unsafe_from_address=search)[].join()
     i = 0
     while i < n:
         var d = env[].decls[i]
@@ -1409,8 +1576,6 @@ def _check_parallel[V: Bool](
                 return res^
         i = next
     var r = _finish(res^, s, pep, mtc, block_status, quot_status, True, keep_going, failures)
-    _ = all_copied
-    _ = tops^
     _ = clocks^
     _ = tasks^
     _ = runs^

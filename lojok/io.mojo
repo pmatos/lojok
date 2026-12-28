@@ -1,5 +1,6 @@
 from std.os import getenv
-from std.sys import argv, exit
+from std.ffi import external_call
+from std.sys import argv, exit, get_defined_int
 from std.time import perf_counter_ns
 
 from lojok.syscall import Sys, syscall
@@ -149,6 +150,59 @@ def restart(setting: String = String()):
     _ = count^
     _ = words^
     _ = env^
+
+
+comptime _MAP_SHARED_ANON = 0x01 | 0x20
+
+
+def share(bytes: Int) raises -> Int:
+    """Zeroed memory that this process shares with those it starts by fork."""
+    var addr = syscall(Sys.MMAP, 0, bytes, _PROT_RW, _MAP_SHARED_ANON, -1)
+    if addr < 0:
+        raise Error("resource: cannot reserve memory")
+    return addr
+
+
+comptime _SIGCHLD = 17
+comptime _SIGKILL = 9
+comptime _EINTR = -4
+comptime _PR_SET_PDEATHSIG = 1
+comptime TRAINING = get_defined_int["LOJOK_TRAINING", 0]() != 0
+"""For scripts/pgo.sh train: the processes that fork starts write a profile."""
+
+
+def fork() -> Int:
+    """0 in a new process, which has only the calling thread, and its number,
+    or an error, in this one. The new one ends when this thread does."""
+    var pid = syscall(Sys.CLONE, _SIGCHLD)
+    if pid == 0:
+        _ = syscall(Sys.PRCTL, _PR_SET_PDEATHSIG, _SIGKILL)
+        comptime if TRAINING:
+            external_call["__llvm_profile_reset_counters", NoneType]()
+    return pid
+
+
+def leave(code: Int):
+    """End a process that fork started, without what is due at the end of the
+    program."""
+    comptime if TRAINING:
+        _ = external_call["__llvm_profile_write_file", Int32]()
+    _ = syscall(Sys.EXIT_GROUP, code)
+
+
+def wait_any() -> Tuple[Int, Bool]:
+    """Wait until a process that fork started ends. Its number, or an error,
+    and whether it left with code 0."""
+    var status = Array[Int, 1](fill=0)
+    while True:
+        var pid = syscall(Sys.WAIT4, -1, Int(status.unsafe_ptr()))
+        if pid != _EINTR:
+            return (pid, pid > 0 and status[0] & 0xFFFF_FFFF == 0)
+
+
+def kill(pid: Int):
+    """End a process that fork started and wait_any has not seen."""
+    _ = syscall(Sys.KILL, pid, _SIGKILL)
 
 
 def release(addr: Int, bytes: Int):

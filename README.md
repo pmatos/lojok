@@ -116,7 +116,7 @@ It still writes a file, with nothing to check in it, and lojok accepts that
 file. The script above catches this.
 
 Without `-- name`, `leanexport` writes the whole module and all that it
-imports. `-j 8` checks such a large export with 8 threads.
+imports. `-j 8` checks such a large export on 8 processors.
 `MODULAR_THREAD_BUSY_WAIT_US=0` saves some processor time at the start, which
 only matters for measurements.
 
