@@ -101,6 +101,7 @@ When a run fails:
 | own names | goes by the definition in a file that gives `Nat.add` and the like another meaning, and rejects literals there | Lean goes by the name alone. See "Trusted names" in [m3-inductive.md](m3-inductive.md). The hunt gives this reason only if Lean's kernel agrees with lojok about the same file with these names changed. So an accepted proof here is one that Lean accepts too when it has to go by the definitions. With another definition lojok also computes step by step, so large numbers end in a timeout or in "the terms reduce too deeply". |
 | slow | gives the right verdict after more than 10 seconds | Some comparisons of huge powers run to the fast engine's limit before the reference engine decides. |
 | slow in Lean too | gets no verdict in time, like Lean | |
+| deep in Lean too | declines a proof that nests too many recursions | Lean's kernel stops with "deep recursion detected". |
 
 ## Does it work?
 
@@ -159,5 +160,11 @@ The run of 2026-12-27, repeated on another machine with the same seed, compared
 | Difference | Kind | Now |
 |---|---|---|
 | A file that needs the replay plan, with a constructor whose record says that it belongs to another constant | wrong reject | Lean's order ignores that field, and so does the plan |
+
+On 2026-12-28 a hunt with another seed found one more:
+
+| Difference | Kind | Now |
+|---|---|---|
+| A proof that nests 16,777,216 recursions, which Lean refuses for their depth | crash: the fast engine counted its steps, but they filled its stack of 4 GB first | the fast engine looks at the stack every 2^18 steps and stops at half of it, and the reference engine declines |
 
 The cases are in `tests/hunt`.

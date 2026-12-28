@@ -178,7 +178,9 @@ comptime CHECK: UInt64 = 1
 comptime MAX_VALUES = (1 << 26) + (1 << 20)
 comptime DECL_VALUES = 1 << 25
 comptime DECL_STEPS = 1 << 26
-comptime NO_POLL = Int.MAX
+# the steps between two looks at how much of the thread's stack is used. Half of
+# it is left then, so a step may take 8 kB of it
+comptime STACK_STEPS = 1 << 18
 # steps a same-head argument comparison may take before both sides unfold
 # instead; heads that are not regular definitions give up sooner
 comptime PROBE_BUDGET = 16384
@@ -1627,8 +1629,8 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     var step_trip: Int
     """The lower of step_cap and poll_at."""
     var poll_at: Int
-    """The steps after which a tick next calls the TypeChecker's _slow_tick:
-    NO_POLL unless its slow_tick is set."""
+    """The steps after which a tick next looks at the stack, and calls the
+    TypeChecker's _slow_tick if its slow_tick is set."""
     var probe_hit: Bool
     var n_probe_out: Int
     var x_budget: Int
@@ -1940,7 +1942,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.step_cap = DECL_STEPS
         self.step_trip = DECL_STEPS
         self.left = DECL_STEPS
-        self.poll_at = NO_POLL
+        self.poll_at = STACK_STEPS
         self.probe_hit = False
         self.n_probe_out = 0
         self.x_wide = env_int("LOJOK_X_WIDE", 0 if Self.V else WIDE_STEPS)
@@ -2123,7 +2125,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.sp = Int(self.stack.ptr().unsafe_offset(FIRST_ARG))
         self.depth = 0
         self.left = self.step_trip
-        self.poll_at = 0 if self.tc[].slow_tick else NO_POLL
+        self.poll_at = 0 if self.tc[].slow_tick else STACK_STEPS
         self._set_probe(False, 0)
         self.eager = False
         self.decl_start = self.vals.end
@@ -2338,11 +2340,18 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
     def _over_budget(mut self) raises Self.F:
         var steps = self.steps()
         if steps > self.poll_at:
-            try:
-                self.tc[]._slow_tick()
-            except e:
-                raise self.wrap(e)
-            self.poll_at = steps + self.tc[].poll_n - 1
+            var here = 0
+            if Int(Pointer(to=here)) < self.tc[].stack_low:
+                # abandons a recomputation of _fv_fresh, like its step budget
+                self.probe_hit = self.fv_depth > 0
+                raise self.fault("stack limit")
+            self.poll_at = steps + STACK_STEPS
+            if self.tc[].slow_tick:
+                try:
+                    self.tc[]._slow_tick()
+                except e:
+                    raise self.wrap(e)
+                self.poll_at = steps + self.tc[].poll_n - 1
             self.step_trip = min(self.step_cap, self.poll_at)
             self.left = self.step_trip - steps
         if steps <= self.step_cap:
@@ -7666,8 +7675,7 @@ struct FastChecker[V: Bool, ONE: Bool](Movable):
         self.fv_depth -= 1
         # the steps of the recomputation don't count
         self.left = self.step_trip - steps
-        if self.poll_at < NO_POLL:
-            self.poll_at = steps
+        self.poll_at = steps
         self._set_probe(ip, pl)
         self.probe_hit = ph
         self.depth = d0
