@@ -1,3 +1,4 @@
+from std.os import getenv
 from std.sys import argv, exit
 
 from lojok.dump import dump_decls
@@ -23,6 +24,10 @@ def _capacity(size: Int, workers: Int) -> Int:
     the main checker and one per worker."""
     var scratch = SCRATCH_NODES if workers <= 1 else SCRATCH_NODES * (workers + 1)
     return min(size // 16 + 1024 + scratch, MAX_NODES)
+
+
+comptime READ_SETTING = "LOJOK_READ"
+"""`threads` makes -j N read the file with N threads too, as --chunk does."""
 
 
 def usage():
@@ -57,6 +62,10 @@ def main():
     var trace = False
     var only = String()
     var chunk = CHUNK_BYTES
+    # One thread reads the file, also with -j N: the reader on several threads
+    # is faster but looks at every node twice, and the arena adds up the
+    # instructions of all threads (docs/m6-parallel.md, "One reader").
+    var read_threads = String(getenv(READ_SETTING)) == "threads"
     var i = 1
     while i < len(args):
         var arg = String(args[i])
@@ -80,6 +89,7 @@ def main():
             except:
                 usage()
                 exit(ERROR)
+            read_threads = True
             i += 2
             continue
         if arg == "--verify-sample" or arg == "--verify-shallow" or arg == "--verify-fresh":
@@ -163,7 +173,7 @@ def main():
     var sp = Pointer[Store, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=store)))
     var ls = LoadStats()
     var fallback = String()
-    if workers > 1:
+    if workers > 1 and read_threads:
         var env = Env()
         try:
             load_parallel(file.data(), file.size, sp, workers, max(chunk, 1), env, ls)
