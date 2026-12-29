@@ -22,6 +22,7 @@ struct Sys:
     comptime EXIT_GROUP = 231 if Self.X86 else 94
     comptime PRCTL = 157 if Self.X86 else 167
     comptime GETRUSAGE = 98 if Self.X86 else 165
+    comptime FUTEX = 202 if Self.X86 else 98
     comptime CLOCK_GETTIME = 228 if Self.X86 else 113
     comptime OPENAT = 257 if Self.X86 else 56
     comptime PERF_EVENT_OPEN = 298 if Self.X86 else 241

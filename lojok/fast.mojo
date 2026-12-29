@@ -22,7 +22,9 @@ from std.sys._assembly import inlined_assembly
 from std.time import perf_counter_ns
 
 from std.sys import exit
-from lojok.io import reserve, reserve_at, release, release_pages, populate
+from std.atomic import Atomic
+from lojok.io import reserve, reserve_at, release, release_pages, populate, share_at, unshare_at, clear_shared, sleep_while, wake
+from lojok.shared import lock, unlock, take_word, take_half, set_bits, u32_at, u64_at, large, large_all, LARGE
 from lojok.syscall import Sys, syscall
 from lojok.env import Decl, D_AXIOM, D_DEF, D_THM, D_OPAQUE, D_CTOR, D_INDUCT, D_REC, HINT_REGULAR, HINT_ABBREV
 from lojok.expr import has_loose_bvar, level_list_items, has_lparam, show
@@ -255,6 +257,67 @@ comptime ENV_LIMIT = MAX_ENVS - (1 << 20)
 # environments that end a session; one declaration may take as many again
 comptime SESSION_ENVS = 24 << 20
 comptime MAX_SUBS: UInt32 = 1 << 20
+
+# What the processes of `-j N` share when they have one set of values
+# (FastChecker with SH). The records and their tables are where each process
+# has them anyway; the rest is here, at SH_AT: a page of counters (H_ below),
+# then at multiples of 4 GB the suspended terms, for each local its name and
+# its type, the table of the locals, the level substitutions and their table,
+# the large numbers and their table, and at twice that the numbers' limbs.
+comptime SH_AT = 1 << 43
+comptime SH_BYTES = 14 << 32
+comptime SH_LZS = SH_AT + (1 << 32)
+comptime SH_L_NAME = SH_AT + (2 << 32)
+comptime SH_L_TYPE = SH_AT + (3 << 32)
+comptime SH_LTAB = SH_AT + (4 << 32)
+comptime SH_U = SH_AT + (5 << 32)
+comptime SH_NL = SH_AT + (6 << 32)
+comptime SH_LIMBS = SH_AT + (8 << 32)
+comptime SH_FACTS = SH_AT + (12 << 32)
+"""Four words for each value, by half its number: FastChecker._fact."""
+comptime SH_FORCED = SH_AT + (13 << 32)
+"""A word for each suspended term, by a quarter of its number."""
+comptime SH_LOCALS = 3 << 20
+comptime SH_LTAB_MASK = (1 << 22) - 1
+comptime SH_UTAB_MASK = (4 << 20) - 1
+comptime SH_NATS = 1 << 22
+comptime SH_NLTAB_MASK = 4 * SH_NATS - 1
+# The counters, 8 bytes each. H_LOCK guards the substitutions and the large
+# numbers, H_GATE the start of a session (see FastChecker._gate).
+comptime H_LOCK = SH_AT
+comptime H_GATE = SH_AT + 8
+comptime H_SESSION = SH_AT + 16
+"""The number of the session, which a process sleeps on until it changes."""
+comptime H_WANT = SH_AT + 24
+"""Not 0 once a process has seen that the session should end."""
+comptime H_PARKED = SH_AT + 32
+comptime H_ALIVE = SH_AT + 40
+comptime H_VALS = SH_AT + 64
+comptime H_SPS = SH_AT + 128
+comptime H_CLOS = SH_AT + 192
+comptime H_LZS = SH_AT + 256
+comptime H_ENVS = SH_AT + 320
+comptime H_LOCALS = SH_AT + 384
+comptime H_SUBS = SH_AT + 448
+comptime H_NATS = SH_AT + 456
+comptime H_LIMBS = SH_AT + 464
+# how many records each of the tables holds
+comptime H_VTAB = SH_AT + 512
+comptime H_CTAB = SH_AT + 576
+comptime H_ZTAB = SH_AT + 640
+comptime H_ETAB = SH_AT + 704
+comptime H_GTAB = SH_AT + 768
+# the locals that VRec.lacks is about: how many, and then the 16 of them
+# how many parts of the tables have large pages, or are getting them
+comptime H_LARGE = SH_AT + 48
+comptime H_ZN = SH_AT + 1024
+comptime H_ZXS = SH_AT + 1032
+# What a process takes at a time for itself: records, words of spines, numbers
+# of locals, and places in a table.
+comptime SH_RECS = 1 << 10
+comptime SH_WORDS = 1 << 14
+comptime SH_NAMES = 64
+comptime SH_PLACES = 1 << 10
 
 # derived rules: a definition unfolded HOT times in a session gets a rule
 comptime HOT = UInt32(get_defined_int["LOJOK_HOT", 32]())
@@ -688,14 +751,18 @@ struct IdRecs[T: TrivialRegisterPassable](Movable, Sized):
     var p: Pointer[UInt32, MutUntrackedOrigin]
     var end: Int
     var cap: Int
+    """The number of records there is room for, or 0 if the memory is not
+    its own."""
 
-    def __init__(out self, cap: Int):
-        self.cap = cap
+    def __init__(out self, cap: Int, at: Int = 0):
+        """With `at`, the records are in memory that is there already."""
+        self.cap = cap if at == 0 else 0
         self.end = 0
-        self.p = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=_zmap(cap * size_of[Self.T]()))
+        self.p = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=_zmap(cap * size_of[Self.T]()) if at == 0 else at)
 
     def __deinit__(deinit self):
-        release(Int(self.p), self.cap * size_of[Self.T]())
+        if self.cap > 0:
+            release(Int(self.p), self.cap * size_of[Self.T]())
 
     @always_inline
     def __len__(self) -> Int:
@@ -1002,6 +1069,22 @@ struct Slots[TAG: Int](Movable):
         release_pages(8 << Self.TAG, 8 * Self.MOST)
 
     @staticmethod
+    def share() raises:
+        """Have the fixed place in memory that this process shares with those
+        it starts by fork."""
+        share_at(8 << Self.TAG, 8 * Self.MOST, True)
+
+    @staticmethod
+    def unshare() raises:
+        """Undo share()."""
+        unshare_at(8 << Self.TAG, 8 * Self.MOST)
+
+    @staticmethod
+    def clear():
+        """Empty the shared place for all processes."""
+        clear_shared(8 << Self.TAG, 8 * Self.MOST)
+
+    @staticmethod
     def _check(n: Int):
         if Self.TAG != 0 and n > Self.MOST:
             print("resource: a table of the checker is too large")
@@ -1027,6 +1110,11 @@ struct Slots[TAG: Int](Movable):
             return {unsafe_from_address = 8 * i}
         else:
             return self.own.p.unsafe_offset(i)
+
+    @always_inline
+    def place(self) -> Int:
+        """The address of the first word."""
+        return Int(self.at(Self.BIT))
 
     @always_inline
     def low(self, i: Int) -> ref[MutUntrackedOrigin] UInt32:
@@ -1471,9 +1559,13 @@ struct Fault(TrivialRegisterPassable):
         self.code = code
 
 
-struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
+struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0, SH: Bool = False](Movable):
     """With ONE it is the only checker of its process, and its caches are 2^LESS
-    times smaller than those of a program that is a single process."""
+    times smaller than those of a program that is a single process. With SH
+    that process is one of several whose checkers have their values, closures,
+    environments and all else that these name in memory they share, so that
+    what one of them finds out about a value serves the others (see
+    docs/m6-parallel.md, "One set of values")."""
     comptime LEAPS = Self.ONE and not Self.V and CompilationTarget.is_x86()
     """A fault does not return through its callers. It goes straight to the
     method that catches it, one of those named _try_. So no call
@@ -1543,6 +1635,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     comptime TAG2 = 36 if Self.TAG != 0 else 0
     comptime TAG3 = 37 if Self.TAG != 0 else 0
     comptime TAG4 = 38 if Self.TAG != 0 else 0
+    comptime TAG5 = 39 if Self.SH else 0
 
     var tc: TPtr
     var s: SPtr
@@ -1564,7 +1657,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     var clos: IdRecsBeside[CRec, Self.O_CLOS, FIRST_CLO]
     var ctab: Ids[Self.TAG1]
     var lzs: IdRecs[ZRec]
-    var ztab: Ids[]
+    var ztab: Ids[Self.TAG5]
 
     # environments: id 0 is empty
     var envs: IdRecsBeside[ERec, Self.O_ENVS, FIRST_ENV]
@@ -1632,6 +1725,23 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     var elimit: Int
     """FIRST_ENV + ENV_LIMIT * WORDS: in memory, because no comparison holds
     a constant this large."""
+    var climit: Int
+    var zlimit: Int
+    """With SH a process takes records for itself, some at a time, and vlimit,
+    elimit, sp_full and these two say where those it has end."""
+    var l_next: Int
+    var l_end: Int
+    """The same for the numbers of locals."""
+    var decl_left: Int
+    """With SH, how many more times a declaration may take values."""
+    var mark: UInt64
+    """With SH, what this process puts above a fact that it writes into
+    shared memory: the number of its run of the order of names, plus one, in
+    the high half."""
+    var limit: UInt64
+    """mark + 2^32. A fact counts only if its word is below."""
+    var session: UInt64
+    """The H_SESSION that this checker's caches belong to."""
     var left: Int
     """step_trip minus the ticks so far."""
     var eager: Bool
@@ -1817,6 +1927,9 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         comptime assert Self.AT + Self.NEAR <= KEYS_AT and KEYS_AT + KEYS_BYTES <= Self.AT + Self.HIGH
         comptime assert FIRST_ARG + MAX_STACK + ENDS <= FIRST_VALUE
         comptime assert FIRST_VALUE + MAX_VALUES * (size_of[VRec]() // 4) + ENDS <= FIRST_CLO
+        # the words beside the values and the suspended terms (_fact, force)
+        comptime assert 4 * FIRST_CLO <= 1 << 32 and 2 * MAX_RECS * (size_of[ZRec]() // 4) <= 1 << 32
+        comptime assert size_of[VRec]() == 40 and size_of[ZRec]() == 16
         comptime assert FIRST_CLO + MAX_RECS * (size_of[CRec]() // 4) + ENDS <= FIRST_SPINE
         comptime assert size_of[SpRec]() == 4 * SpRec.WORDS
         comptime assert FIRST_SPINE + MAX_SPINE_WORDS + SpRec.LEAST + ENDS <= FIRST_ENV
@@ -1916,19 +2029,32 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         self.n_rule_checks = 0
         self.s = tc[].s
         self.vals = {}
-        self.vtab = Ids[Self.TAG](tl - 2 - less)
         self.sps = {}
         var sl = tl - less
-        self.sp_slots = Slots[Self.TAG3](1 << sl)
+        comptime if Self.SH:
+            # these tables cannot grow, and all processes must give them the
+            # same sizes: those that a session of a single process ends with
+            comptime assert Self.ONE and not Self.V and Self.TAG != 0
+            self.x_session = env_int("LOJOK_X_SESSION", 25)
+            tl = max(13, self.x_session)
+            self.vtab = Ids[Self.TAG](tl - 1)
+            self.sp_slots = Slots[Self.TAG3](2 << tl)
+            self.ctab = Ids[Self.TAG1](tl - 2)
+            self.ztab = Ids[Self.TAG5](tl - 6)
+            self.etab = Ids[Self.TAG2](tl - 3)
+            self.gtab = Ids[Self.TAG4](tl - 1)
+        else:
+            self.vtab = Ids[Self.TAG](tl - 2 - less)
+            self.sp_slots = Slots[Self.TAG3](1 << sl)
+            self.ctab = Ids[Self.TAG1](tl - 2 - less)
+            self.ztab = Ids[Self.TAG5](tl - 6)
+            self.etab = Ids[Self.TAG2](max(10, tl - 2), eighths=6)
+            self.gtab = Ids[Self.TAG4](max(10, tl - 1), eighths=6)
         self.sp_full = 0
         self.sp_tail = {}
         self.clos = {}
-        self.ctab = Ids[Self.TAG1](tl - 2 - less)
-        self.lzs = IdRecs[ZRec](MAX_RECS)
-        self.ztab = Ids[](tl - 6)
+        self.lzs = IdRecs[ZRec](MAX_RECS, SH_LZS if Self.SH else 0)
         self.envs = {}
-        self.etab = Ids[Self.TAG2](max(10, tl - 2), eighths=6)
-        self.gtab = Ids[Self.TAG4](max(10, tl - 1), eighths=6)
         self.u_poff = List[UInt32]()
         self.u_n = List[UInt32]()
         self.u_ll = List[UInt32]()
@@ -1967,6 +2093,14 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         self.decl_start = 0
         self.vlimit = FIRST_VALUE + DECL_VALUES * self.vals.WORDS
         self.elimit = FIRST_ENV + ENV_LIMIT * self.envs.WORDS
+        self.climit = FIRST_CLO + MAX_RECS * self.clos.WORDS
+        self.zlimit = MAX_RECS * self.lzs.WORDS
+        self.l_next = 0
+        self.l_end = 0
+        self.decl_left = 0
+        self.mark = 0
+        self.limit = 0
+        self.session = 0
         self.eager = False
         self.reltab = Tab[](8)
         self.names = Recs[NRec](1 << 32)
@@ -2052,39 +2186,208 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     # ------------------------------------------------------------------
     # per-declaration state
 
+    # ------------------------------------------------------------------
+    # one set of values for several processes (SH)
+
+    @staticmethod
+    def _shared_from() -> Int:
+        """The first byte of this checker's place that the processes share,
+        from the first values on. It begins 2 MB, for lojok.io.collapse."""
+        return (Int(Self.named(0)[].vals.ptr().unsafe_offset(FIRST_VALUE)) + (1 << 21) - 1) & ~((1 << 21) - 1)
+
+    @staticmethod
+    def share(processes: Int) raises:
+        """Put what that many processes are to share into memory that this
+        one shares with those it starts by fork, and begin their first
+        session. The place of the only checker must be vacant."""
+        comptime assert Self.SH
+        var start = Self._shared_from()
+        # a fact is one word that is read and written in one step (_fact)
+        comptime assert FIRST_VALUE % 2 == 0
+        if (Int(Self.named(0)[].vals.ptr()) & 7) != 0:
+            raise Error("internal: the values are not aligned")
+        share_at(start, Self.AT + Self.HIGH - start, True)
+        Slots[Self.TAG].share()
+        Slots[Self.TAG1].share()
+        Slots[Self.TAG2].share()
+        Slots[Self.TAG3].share()
+        Slots[Self.TAG4].share()
+        share_at(8 << Self.TAG5, 8 * Slots[Self.TAG5].MOST, False)
+        share_at(SH_AT, SH_BYTES, False)
+        u64_at(H_ALIVE)[] = UInt64(processes)
+        Self._renew()
+
+    @staticmethod
+    def unshare():
+        """After share() did not come to its end: the place of the only
+        checker is vacant again, in memory of this process alone. Processes
+        that kept some of it shared would write over each other's values, so
+        without that memory the program ends."""
+        comptime assert Self.SH
+        try:
+            var start = Self._shared_from()
+            unshare_at(start, Self.AT + Self.HIGH - start)
+            Slots[Self.TAG].unshare()
+            Slots[Self.TAG1].unshare()
+            Slots[Self.TAG2].unshare()
+            Slots[Self.TAG3].unshare()
+            Slots[Self.TAG4].unshare()
+        except:
+            print("resource: cannot reserve memory")
+            exit(3)
+
+    @staticmethod
+    def _renew():
+        """Empty all that the processes share, and begin a session: what
+        begin_session does to the records, but for those with number 0, which
+        every process has for itself. No other process may be at work."""
+        var me = Self.named(0)
+        var start = Self._shared_from()
+        clear_shared(start, ((Self.AT + Self.HIGH) & ~4095) - start)
+        Slots[Self.TAG].clear()
+        Slots[Self.TAG1].clear()
+        Slots[Self.TAG2].clear()
+        Slots[Self.TAG3].clear()
+        Slots[Self.TAG4].clear()
+        Slots[Self.TAG5].clear()
+        clear_shared(SH_AT + (1 << 32), SH_BYTES - (1 << 32))
+        me[].envs.unsafe_get(FIRST_ENV) = ERec(StaticTuple[UInt32, VALS](fill=NONE), 0, 0, 0, 0)
+        me[].clos.unsafe_get(FIRST_CLO) = CRec(NONE, NONE, NONE, 0)
+        Pointer[ZRec, MutUntrackedOrigin](unsafe_from_address=SH_LZS)[] = ZRec(NONE, NONE, NONE, NONE)
+        # the first values would lie before the first shared page
+        var before = (start - Int(me[].vals.ptr().unsafe_offset(FIRST_VALUE)) + size_of[VRec]() - 1) // size_of[VRec]()
+        u64_at(H_VALS)[] = UInt64(FIRST_VALUE + before * (size_of[VRec]() // 4))
+        u64_at(H_SPS)[] = UInt64(FIRST_SPINE)
+        u64_at(H_CLOS)[] = UInt64(FIRST_CLO + size_of[CRec]() // 4)
+        u64_at(H_LZS)[] = UInt64(size_of[ZRec]() // 4)
+        u64_at(H_ENVS)[] = UInt64(FIRST_ENV + size_of[ERec]() // 4)
+        u64_at(H_LOCALS)[] = 0
+        # substitution 0 is the identity
+        u64_at(H_SUBS)[] = 1
+        u64_at(H_NATS)[] = 0
+        u64_at(H_LIMBS)[] = 0
+        u64_at(H_VTAB)[] = 0
+        u64_at(H_CTAB)[] = 0
+        u64_at(H_ZTAB)[] = 0
+        u64_at(H_ETAB)[] = 0
+        u64_at(H_GTAB)[] = 0
+        u64_at(H_ZN)[] = 0
+        u64_at(H_LARGE)[] = 0
+        Self._large_first(start)
+        Self._large_first(Int(u64_at(SH_FACTS).unsafe_offset(Int((UInt64(FIRST_VALUE) * 0xCCCC_CCCD) >> 34))))
+        Self._large_first(Int(me[].sps.ptr().unsafe_offset(FIRST_SPINE)))
+        Self._large_first(Int(me[].clos.ptr().unsafe_offset(FIRST_CLO)))
+        Self._large_first(Int(me[].envs.ptr().unsafe_offset(FIRST_ENV)))
+        Self._large_first(SH_LZS)
+        Self._large_first(SH_FORCED)
+        u64_at(H_PARKED)[] = 0
+        Atomic[UInt64].store(u64_at(H_WANT), 0)
+        _ = Atomic[UInt64].fetch_add(u64_at(H_SESSION), 1)
+
+    @no_inline
+    def _gate(mut self) raises Self.F:
+        """With SH, between two declarations: begin a session together with
+        the other processes. It is this process's first one, or the session
+        is to end because its records are many (H_WANT). Then all values must
+        be gone for everyone at once: each process waits here until all that
+        still check have come, and the last one empties what they share."""
+        lock(H_GATE)
+        if Atomic[UInt64].load(u64_at(H_WANT)) != 0:
+            var parked = u64_at(H_PARKED)[] + 1
+            if parked >= u64_at(H_ALIVE)[]:
+                if self.tc[].fast_log:
+                    self.report()
+                Self._renew()
+                unlock(H_GATE)
+                wake(H_SESSION, 1 << 30)
+            else:
+                u64_at(H_PARKED)[] = parked
+                var now = Atomic[UInt32].load(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=H_SESSION))
+                unlock(H_GATE)
+                while Atomic[UInt32].load(Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=H_SESSION)) == now:
+                    sleep_while(H_SESSION, now)
+        else:
+            unlock(H_GATE)
+        self.session = Atomic[UInt64].load(u64_at(H_SESSION))
+        self.begin_session()
+
+    @staticmethod
+    def retire():
+        """With SH: this process checks no more. If all the others wait for
+        a new session, it begins."""
+        lock(H_GATE)
+        var alive = u64_at(H_ALIVE)[] - 1
+        u64_at(H_ALIVE)[] = alive
+        var renew = alive > 0 and Atomic[UInt64].load(u64_at(H_WANT)) != 0 and u64_at(H_PARKED)[] >= alive
+        if renew:
+            Self._renew()
+        unlock(H_GATE)
+        if renew:
+            wake(H_SESSION, 1 << 30)
+
+    def _own_records(mut self):
+        """With SH, begin_session for the records: this process has none of
+        its own yet, and the records 0."""
+        self.vals.end = FIRST_VALUE
+        self.vlimit = FIRST_VALUE
+        self.decl_left = DECL_VALUES // SH_RECS
+        self.vals.unsafe_get(0) = VRec(NONE, NONE, NONE, NONE, 0xFF, 0, 0, 0, 0, 0, 0, 0) if Self.SH else VRec(NONE, NONE, NONE, NONE, 0xFF, 0, 0, NONE, NONE, NONE, NONE, 0)
+        self.vtab.room = 0
+        self.sps.end = FIRST_SPINE
+        self.sp_full = FIRST_SPINE - 1
+        self.sps.unsafe_get(0) = SpRec(0, 0, 0)
+        self.clos.end = FIRST_CLO
+        self.climit = FIRST_CLO
+        self.clos.unsafe_get(0) = CRec(NONE, NONE, NONE, NONE)
+        self.ctab.room = 0
+        self.lzs.end = 0
+        self.zlimit = 0
+        self.ztab.room = 0
+        self.envs.end = FIRST_ENV
+        self.elimit = FIRST_ENV
+        self.envs.unsafe_get(0) = ERec(StaticTuple[UInt32, VALS](fill=NONE), 0, ENV_KNOWN, FIRST_ENV, FIRST_CLO)
+        self.etab.room = 0
+        self.gtab.room = 0
+        self.utab.reset()
+        self.l_next = 0
+        self.l_end = 0
+
     def begin_session(mut self) raises Self.F:
         """Drop every value and cache: a new session."""
         if self.own_pages and self.n_session_resets == 0:
             self.keep_pages()
-        self.vals.clear()
-        self.vals.unsafe_get(0) = VRec(NONE, NONE, NONE, NONE, 0xFF, 0, 0, NONE, NONE, NONE, NONE, 0)
-        self.vtab.reset()
-        self.sps.clear()
-        self.sp_slots.zero()
-        self.sps.unsafe_get(0) = SpRec(0, 0, 0)
-        self.clos.clear()
-        self.clos.unsafe_get(0) = CRec(NONE, NONE, NONE, NONE)
-        self.ctab.reset()
-        self.lzs.clear()
-        self.lzs.append(ZRec(NONE, NONE, NONE, NONE))
-        self.ztab.reset()
-        self.envs.clear()
-        self.etab.reset()
-        self.gtab.reset()
-        self.envs.unsafe_get(0) = ERec(StaticTuple[UInt32, VALS](fill=NONE), 0, ENV_KNOWN, FIRST_ENV, FIRST_CLO)
-        # a filler that no value leads to: what extends the empty environment
-        # is found through the value
-        self.envs.append(ERec(StaticTuple[UInt32, VALS](fill=NONE), 0, 0, 0, 0))
-        self.clos.append(CRec(NONE, NONE, NONE, 0))
-        self.u_poff.clear()
-        self.u_n.clear()
-        self.u_ll.clear()
-        self.utab.reset()
-        self.u_poff.append(0)
-        self.u_n.append(0)
-        self.u_ll.append(0)
-        self.l_type.clear()
-        self.l_env.clear()
+        comptime if Self.SH:
+            self._own_records()
+        else:
+            self.vals.clear()
+            self.vals.unsafe_get(0) = VRec(NONE, NONE, NONE, NONE, 0xFF, 0, 0, 0, 0, 0, 0, 0) if Self.SH else VRec(NONE, NONE, NONE, NONE, 0xFF, 0, 0, NONE, NONE, NONE, NONE, 0)
+            self.vtab.reset()
+            self.sps.clear()
+            self.sp_slots.zero()
+            self.sps.unsafe_get(0) = SpRec(0, 0, 0)
+            self.clos.clear()
+            self.clos.unsafe_get(0) = CRec(NONE, NONE, NONE, NONE)
+            self.ctab.reset()
+            self.lzs.clear()
+            self.lzs.append(ZRec(NONE, NONE, NONE, NONE))
+            self.ztab.reset()
+            self.envs.clear()
+            self.etab.reset()
+            self.gtab.reset()
+            self.envs.unsafe_get(0) = ERec(StaticTuple[UInt32, VALS](fill=NONE), 0, ENV_KNOWN, FIRST_ENV, FIRST_CLO)
+            # a filler that no value leads to: what extends the empty environment
+            # is found through the value
+            self.envs.append(ERec(StaticTuple[UInt32, VALS](fill=NONE), 0, 0, 0, 0))
+            self.clos.append(CRec(NONE, NONE, NONE, 0))
+            self.u_poff.clear()
+            self.u_n.clear()
+            self.u_ll.clear()
+            self.utab.reset()
+            self.u_poff.append(0)
+            self.u_n.append(0)
+            self.u_ll.append(0)
+            self.l_type.clear()
+            self.l_env.clear()
         self.z_xs.clear()
         var caches = Int(Pointer(to=self)) - Self.LOW
         if self.own_pages:
@@ -2102,12 +2405,13 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         self.reltab.reset()
         self.names_gen += 1
         self.rel_masks.clear()
-        self.nl_off.clear()
-        self.nl_len.clear()
-        self.nl_hash.clear()
-        self.nl_items.drop()
-        self.nl_slots = List[UInt32](length=64, fill=NONE)
-        self.nl_mask = 63
+        comptime if not Self.SH:
+            self.nl_off.clear()
+            self.nl_len.clear()
+            self.nl_hash.clear()
+            self.nl_items.drop()
+            self.nl_slots = List[UInt32](length=64, fill=NONE)
+            self.nl_mask = 63
         self.dummy = self.mk(V_CONST, self.tc[].n_dontcare, 0, 0, 0)
         self.hot.reset()
         self.mptab.reset()
@@ -2141,13 +2445,18 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         declarations of a session (see docs/m7-instructions.md); the session
         starts again once it holds about 2^x_session values (LOJOK_X_SESSION)
         or word_cap words of spines (LOJOK_X_ITEMS), or env_cap environments."""
-        if not self.vals.longer(0) or self.vals.longer(self.val_cap) or len(self.u_poff) > Int(MAX_SUBS) // 2 or self.sps.end - FIRST_SPINE > self.word_cap or self.envs.longer(self.env_cap):
-            if self.prof_fd >= 0:
-                var i0 = self._instr()
-                self.begin_session()
-                print("session", self._instr() - i0)
-            else:
-                self.begin_session()
+        comptime if Self.SH:
+            if self.session != u64_at(H_SESSION)[] or u64_at(H_WANT)[] != 0:
+                self._gate()
+                self._large_tables()
+        else:
+            if not self.vals.longer(0) or self.vals.longer(self.val_cap) or len(self.u_poff) > Int(MAX_SUBS) // 2 or self.sps.end - FIRST_SPINE > self.word_cap or self.envs.longer(self.env_cap):
+                if self.prof_fd >= 0:
+                    var i0 = self._instr()
+                    self.begin_session()
+                    print("session", self._instr() - i0)
+                else:
+                    self.begin_session()
         # entries of earlier declarations have another key and stay until
         # they take up half of the room
         if self.sup_s.count() * 4 > self.sup_s.mask:
@@ -2170,8 +2479,11 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         self.poll_at = 0 if self.tc[].slow_tick else STACK_STEPS
         self._set_probe(False, 0)
         self.eager = False
-        self.decl_start = self.vals.end
-        self.vlimit = min(FIRST_VALUE + MAX_VALUES * self.vals.WORDS, self.decl_start + DECL_VALUES * self.vals.WORDS)
+        comptime if Self.SH:
+            self.decl_left = DECL_VALUES // SH_RECS
+        else:
+            self.decl_start = self.vals.end
+            self.vlimit = min(FIRST_VALUE + MAX_VALUES * self.vals.WORDS, self.decl_start + DECL_VALUES * self.vals.WORDS)
         self.lps_id = self.param_set(d)
         self.lps_key = (self.lps_id << 32) | ((self.lps_id & 0x7FF) << 21)
 
@@ -2200,6 +2512,9 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     def report(self):
         print("fast eval hits closed/open", self.st[0], self.st[1], "misses", self.st[2], self.st[3])
         print("fast infer hits closed/open", self.st[4], self.st[5], "misses", self.st[6], self.st[7])
+        comptime if Self.SH:
+            print("fast shared values", (Int(u64_at(H_VALS)[]) - FIRST_VALUE) // self.vals.WORDS, "spine words", Int(u64_at(H_SPS)[]) - FIRST_SPINE, "closures", (Int(u64_at(H_CLOS)[]) - FIRST_CLO) // self.clos.WORDS, "thunks", Int(u64_at(H_LZS)[]) // self.lzs.WORDS, "envs", (Int(u64_at(H_ENVS)[]) - FIRST_ENV) // self.envs.WORDS, "locals", u64_at(H_LOCALS)[], "subs", u64_at(H_SUBS)[], "numbers", u64_at(H_NATS)[], "session", u64_at(H_SESSION)[])
+            print("fast shared tables vtab", u64_at(H_VTAB)[], "of", self.vtab.slots.size(), "ctab", u64_at(H_CTAB)[], "of", self.ctab.slots.size(), "ztab", u64_at(H_ZTAB)[], "of", self.ztab.slots.size(), "etab", u64_at(H_ETAB)[], "of", self.etab.slots.size(), "gtab", u64_at(H_GTAB)[], "of", self.gtab.slots.size(), "sp_slots", self.sp_slots.size())
         print("fast values", len(self.vals), "sessions", self.n_session_resets, "probes out", self.n_probe_out)
         print("fast tables vtab", self.vtab.slots.size(), "ctab", self.ctab.slots.size(), "ztab", self.ztab.slots.size(), "etab", self.etab.slots.size(), "room", self.etab.room, "gtab", self.gtab.slots.size(), "room", self.gtab.room, "envs", len(self.envs), "utab", self.utab.mask + 1, "sp_slots", self.sp_slots.size(), "hot", self.hot.mask + 1, "sup_s", self.sup_s.mask + 1)
         print("fast rules derived", self.n_derives, "failed", self.n_derive_fails, "fires", self.n_fires, "misses", self.n_fire_misses, "checked", self.n_rule_checks)
@@ -2518,8 +2833,17 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             return v
         if v == 0:
             v = self._new_val(V_CONST, name_ll, UInt64(sp))
-            rec.first = v
-            return v
+            comptime if Self.SH:
+                var seen = take_half(Int(Pointer(to=rec.first)), v)
+                if seen == 0:
+                    return v
+                # another process was first: its value, or the table
+                self.vals.end -= self.vals.WORDS
+                if self.vals.unsafe_get(Int(seen)).ab() == name_ll:
+                    return seen
+            else:
+                rec.first = v
+                return v
         return self._mk[HOT](V_CONST, name_ll, UInt64(sp))
 
     @no_inline
@@ -2532,6 +2856,10 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         """mk when the first slot, at address `at`, has another value or none;
         0 for a fault. A call that raises would cost mk a second test, also
         where it hits."""
+        comptime if Self.SH:
+            if self.vtab.room == 0 or self.vals.end >= self.vlimit:
+                return self._mk_refill(k, ab, cd, at, h)
+            return self._mk_shared(k, ab, cd, at, h)
         var slot = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=at)
         if slot[unsafe_offset=1] != 0:
             var i = self.vtab.slots.index_of(at)
@@ -2560,6 +2888,318 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             return self._grow_vals(v)
         return v
 
+    @always_inline
+    def _mk_shared(mut self, k: UInt8, ab: UInt64, cd: UInt64, at: Int, h: UInt64) -> UInt32:
+        """_mk_first with SH, when this process may add a value. A slot is
+        read as one word, since another process may fill it at any time, and
+        filled by an exchange that only an empty one takes, after the record
+        is complete. Nothing is called on the way but in tail position, so
+        that _mk_on needs no stack frame."""
+        var i = self.vtab.slots.index_of(at)
+        var v = self._mk_seek(k, ab, cd, i, h)
+        if v != 0:
+            return v
+        var mine = self._put_val(k, ab, cd)
+        if take_word(Int(self.vtab.slots.at(i)), (UInt64(mine) << 32) | h) != 0:
+            return self._mk_lost(k, ab, cd, i, h)
+        self.vtab.room -= 1
+        return mine
+
+    @always_inline
+    def _mk_seek(self, k: UInt8, ab: UInt64, cd: UInt64, mut i: Int, h: UInt64) -> UInt32:
+        """With SH: the value with these fields that vtab has from slot i on,
+        or 0, and then i is the empty slot that the lookup ended at."""
+        while True:
+            var w = Atomic[UInt64].load(self.vtab.slots.at(i))
+            if UInt32(w) == UInt32(h):
+                # an empty slot leads to value 0, which is like no other
+                var v = UInt32(w >> 32)
+                ref rec = self.vals.unsafe_get(Int(v))
+                if rec.ab() == ab and rec.cd() == cd and rec.k == k:
+                    return v
+            if w == 0:
+                return 0
+            i = self.vtab.after(i)
+
+    @no_inline
+    def _mk_lost(mut self, k: UInt8, ab: UInt64, cd: UInt64, slot: Int, h: UInt64) -> UInt32:
+        """_mk_shared when another process has just filled that slot, the
+        empty one that the lookup ended at: the record made for it goes back,
+        and the lookup goes on from the slot, which may have this very value.
+
+        This and the functions like it never call the one they serve again.
+        Mojo compiles a function for each LESS, though it does not depend on
+        it, when it is one of several that call each other, and with it all
+        that call it: then the code of processes that share nothing is no
+        longer what the build profile was trained on."""
+        var i = slot
+        while True:
+            self.vals.end -= self.vals.WORDS
+            var v = self._mk_seek(k, ab, cd, i, h)
+            if v != 0:
+                return v
+            var mine = self._put_val(k, ab, cd)
+            if take_word(Int(self.vtab.slots.at(i)), (UInt64(mine) << 32) | h) == 0:
+                self.vtab.room -= 1
+                return mine
+
+    @no_inline
+    def _mk_refill(mut self, k: UInt8, ab: UInt64, cd: UInt64, at: Int, h: UInt64) -> UInt32:
+        """_mk_first with SH when this process may add no value before it
+        takes its next share of them."""
+        if self.vtab.room == 0:
+            self.vtab.room = self._places(H_VTAB, self.vtab.slots.size())
+            if self.vtab.room == 0:
+                return 0
+        if self.vals.end >= self.vlimit:
+            try:
+                _ = self._more_vals()
+            except:
+                return 0
+        return self._mk_shared(k, ab, cd, at, h)
+
+    @no_inline
+    def _places(mut self, counter: Int, size: Int) -> Int:
+        """With SH, when this process may add no more to a table of `size`
+        slots: how many more it may add, of which all processes keep count at
+        `counter`. 0, with the fault set, if the table is too full."""
+        var n = Int(Atomic[UInt64].fetch_add(u64_at(counter), SH_PLACES)) + SH_PLACES
+        if n > size // 8 * 5:
+            Atomic[UInt64].store(u64_at(H_WANT), 1)
+            if n > size // 8 * 7:
+                try:
+                    raise self.fault("table limit")
+                except:
+                    return 0
+        return SH_PLACES
+
+    @no_inline
+    def _large_tables(mut self):
+        """With SH, at the start of a session: large pages for the tables,
+        which are used all over from the first moment (lojok.shared
+        .large_all). The processes share the work, 16 MB at a time, before
+        they go on: then few of them are in each other's way."""
+        comptime PART = 8 * LARGE
+        var at = Array[Int, 7](fill=SH_LTAB)
+        var bytes = Array[Int, 7](fill=4 * (SH_LTAB_MASK + 1))
+        at[0] = self.vtab.slots.place()
+        bytes[0] = 8 * self.vtab.slots.size()
+        at[1] = self.sp_slots.place()
+        bytes[1] = 8 * self.sp_slots.size()
+        at[2] = self.ctab.slots.place()
+        bytes[2] = 8 * self.ctab.slots.size()
+        at[3] = self.ztab.slots.place()
+        bytes[3] = 8 * self.ztab.slots.size()
+        at[4] = self.etab.slots.place()
+        bytes[4] = 8 * self.etab.slots.size()
+        at[5] = self.gtab.slots.place()
+        bytes[5] = 8 * self.gtab.slots.size()
+        while True:
+            var off = Int(Atomic[UInt64].fetch_add(u64_at(H_LARGE), 1)) * PART
+            var t = 0
+            while t < 7 and off >= max(bytes[t], PART):
+                off -= max(bytes[t], PART)
+                t += 1
+            if t == 7:
+                return
+            large_all(at[t] + off, at[t] + min(bytes[t], off + PART))
+
+    @staticmethod
+    def _large_first(addr: Int):
+        """With SH: large pages for the first records of a kind, at addr, as
+        large gets them for those that follow."""
+        var a = addr & ~(LARGE - 1)
+        large_all(a, a + 2 * LARGE)
+
+    @no_inline
+    def _take(mut self, counter: Int, n: Int, soft: Int, hard: Int) -> Int:
+        """With SH: n more of what all processes count at `counter`, for this
+        process alone. The first of them, or -1 if they would pass `hard`.
+        Past `soft` the session is to end."""
+        var at = Int(Atomic[UInt64].fetch_add(u64_at(counter), UInt64(n)))
+        if at + n > soft:
+            Atomic[UInt64].store(u64_at(H_WANT), 1)
+            if at + n > hard:
+                return -1
+        return at
+
+    @no_inline
+    def _more_vals(mut self) raises Self.F -> Int:
+        """With SH, when this process has no value left: the first of some
+        more."""
+        var w = self.vals.WORDS
+        self.decl_left -= 1
+        var at = self._take(H_VALS, SH_RECS * w, FIRST_VALUE + self.val_cap * w, FIRST_VALUE + MAX_VALUES * w)
+        if at < 0 or self.decl_left < 0:
+            raise self.fault("value limit")
+        self.vals.end = at
+        self.vlimit = at + SH_RECS * w
+        large(Int(self.vals.ptr().unsafe_offset(at)), Int(self.vals.ptr().unsafe_offset(self.vlimit)))
+        large(Int(self._fact_at[0](UInt32(at))), Int(self._fact_at[0](UInt32(self.vlimit))))
+        return at
+
+    @no_inline
+    def _more_clos(mut self) raises Self.F:
+        var w = self.clos.WORDS
+        var at = self._take(H_CLOS, SH_RECS * w, FIRST_CLO + MAX_RECS // 4 * 3 * w, FIRST_CLO + MAX_RECS * w)
+        if at < 0:
+            raise self.fault("closure limit")
+        self.clos.end = at
+        self.climit = at + SH_RECS * w
+        large(Int(self.clos.ptr().unsafe_offset(at)), Int(self.clos.ptr().unsafe_offset(self.climit)))
+
+    @no_inline
+    def _more_lazies(mut self) raises Self.F:
+        var w = self.lzs.WORDS
+        var at = self._take(H_LZS, SH_RECS * w, MAX_RECS // 4 * 3 * w, MAX_RECS * w)
+        if at < 0:
+            raise self.fault("thunk limit")
+        self.lzs.end = at
+        self.zlimit = at + SH_RECS * w
+        large(SH_LZS + 4 * at, SH_LZS + 4 * self.zlimit)
+        large(Int(u64_at(SH_FORCED).unsafe_offset(at >> 2)), Int(u64_at(SH_FORCED).unsafe_offset(self.zlimit >> 2)))
+
+    @no_inline
+    def _more_envs(mut self) -> Bool:
+        """With SH, when this process has no environment left: take some.
+        True, with the fault set, if there are no more."""
+        var w = self.envs.WORDS
+        var at = self._take(H_ENVS, SH_RECS * w, FIRST_ENV + self.env_cap * w, FIRST_ENV + ENV_LIMIT * w)
+        if at < 0:
+            try:
+                raise self.fault("environment limit")
+            except:
+                return True
+        self.envs.end = at
+        # _new_env may make another one before the one that was asked for
+        self.elimit = at + (SH_RECS - 2) * w
+        large(Int(self.envs.ptr().unsafe_offset(at)), Int(self.envs.ptr().unsafe_offset(at + SH_RECS * w)))
+        return False
+
+    @always_inline
+    def _env_full(self) -> Bool:
+        """Whether there is no room for another environment. With SH this
+        process then takes its next share of them, in a call of its own, so
+        that the usual way needs no stack frame."""
+        return self.envs.end >= self.elimit
+
+    @no_inline
+    def _only_refill(mut self, v: UInt32) -> UInt32:
+        if self._more_envs():
+            return 0
+        return self._push_only_new(v)
+
+    @no_inline
+    def _first_refill(mut self, env: UInt32, v: UInt32) -> UInt32:
+        if self._more_envs():
+            return 0
+        return self._push_first(env, v)
+
+    @no_inline
+    def _env_refill(mut self, w: Vals, rest: UInt32, size: UInt32, own: UInt32, h: UInt64, first: Int) -> UInt32:
+        if self.gtab.room == 0:
+            self.gtab.room = self._places(H_GTAB, self.gtab.slots.size())
+            if self.gtab.room == 0:
+                return 0
+        if self._env_full() and self._more_envs():
+            return 0
+        return self._env_shared(w, rest, size, own, h, first)
+
+    @no_inline
+    def _push_refill(mut self, env: Int, v: UInt32, at: Int, h: UInt64) -> UInt32:
+        if self.etab.room == 0:
+            self.etab.room = self._places(H_ETAB, self.etab.slots.size())
+            if self.etab.room == 0:
+                return 0
+        if self._env_full() and self._more_envs():
+            return 0
+        return self._push_on(env, v, at, h)
+
+    @no_inline
+    def _clo_refill(mut self, env: UInt32, st: UInt32, key: UInt64) raises Self.F -> UInt32:
+        if self.ctab.room == 0:
+            self.ctab.room = self._places(H_CTAB, self.ctab.slots.size())
+            if self.ctab.room == 0:
+                raise self._faulted()
+        if self.clos.end >= self.climit:
+            self._more_clos()
+        return self._clo_look(env, st, key)
+
+    @always_inline
+    def _fact[I: Int](self, v: UInt32) -> UInt32:
+        """What is known about the value v: with I from 0 to 3 its whnf_core,
+        its whnf, its unfolding and its type, or NONE. With SH each is a word
+        of 64 bits with a mark above it, and counts only when that mark is not
+        above this process's own: then an item wrote it that comes before the
+        one being checked, in the order of names, or that item itself. The
+        words are kept inverted, so that memory that nobody wrote says
+        nothing. Those of whnf and type are in the record, over wh and unf
+        and over ty and env; the other two are beside the values."""
+        comptime if Self.SH:
+            # read once: the word may get a fact with another mark meanwhile
+            var w = ~Atomic[UInt64].load(self._fact_at[I](v))
+            return UInt32(w) if w < self.limit else NONE
+        elif I == 0:
+            return self.vals.unsafe_get(Int(v)).wc
+        elif I == 1:
+            return self.vals.unsafe_get(Int(v)).wh
+        elif I == 2:
+            return self.vals.unsafe_get(Int(v)).unf
+        else:
+            return self.vals.unsafe_get(Int(v)).ty
+
+    @always_inline
+    def _fact_at[I: Int](self, v: UInt32) -> Pointer[UInt64, MutUntrackedOrigin]:
+        """With SH, where _fact[I] of v is."""
+        comptime assert size_of[VRec]() == 40
+        comptime if I == 1:
+            return Pointer(to=self.vals.unsafe_get(Int(v)).wh).unsafe_bitcast[UInt64]()
+        elif I == 3:
+            return Pointer(to=self.vals.unsafe_get(Int(v)).ty).unsafe_bitcast[UInt64]()
+        else:
+            # two words for each value, which takes ten ids
+            return u64_at(SH_FACTS + 4 * I).unsafe_offset(Int((UInt64(v) * 0xCCCC_CCCD) >> 34))
+
+    @always_inline
+    def _note[I: Int](mut self, v: UInt32, x: UInt32):
+        """Set _fact[I] of v. With SH a fact with a lower mark stays: it
+        serves more processes."""
+        comptime if Self.SH:
+            var p = self._fact_at[I](v)
+            if ~p[] >= self.mark:
+                p[] = ~(self.mark | UInt64(x))
+        elif I == 0:
+            self.vals.unsafe_get(Int(v)).wc = x
+        elif I == 1:
+            self.vals.unsafe_get(Int(v)).wh = x
+        elif I == 2:
+            self.vals.unsafe_get(Int(v)).unf = x
+        else:
+            self.vals.unsafe_get(Int(v)).ty = x
+
+    @always_inline
+    def _lacks(self, v: UInt32) -> ref[MutUntrackedOrigin] UInt16:
+        """VRec.lacks of v. With SH its bits are about the locals at H_ZXS,
+        the same for all processes: whether a value contains a local does
+        not depend on who asks. A process may lose a bit that another one
+        sets at the same time, and no more."""
+        return self.vals.unsafe_get(Int(v)).lacks
+
+    @always_inline
+    def _only(self, v: UInt32) -> ref[MutUntrackedOrigin] UInt32:
+        """VRec.env of v. With SH it is where wc is, see _fact."""
+        comptime if Self.SH:
+            return self.vals.unsafe_get(Int(v)).wc
+        else:
+            return self.vals.unsafe_get(Int(v)).env
+
+    def set_run(mut self, run: Int):
+        """With SH: from now on this process checks the run with that number
+        in the order of names. It sees the facts that this run and the ones
+        before it wrote."""
+        self.mark = UInt64(run + 1) << 32
+        self.limit = self.mark + (1 << 32)
+
     @no_inline
     def _no_value(mut self) -> UInt32:
         """The fault of _new_val as _mk_on returns it."""
@@ -2576,8 +3216,27 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         return v
 
     @always_inline
+    def _put_val(mut self, k: UInt8, ab: UInt64, cd: UInt64) -> UInt32:
+        """_new_val when there is room."""
+        var id = self.vals.end
+        var p = self.vals.ptr().unsafe_offset(id)
+        comptime if Self.SH:
+            # no only environment yet, and no fact: see _only and _fact
+            p.unsafe_offset(2).unsafe_store(SIMD[DType.uint32, 8](0, 0, UInt32(k), 0, 0, 0, 0, 0))
+        else:
+            p.unsafe_offset(2).unsafe_store(SIMD[DType.uint32, 8](0, 0, UInt32(k), NONE, NONE, NONE, NONE, 0))
+        p.unsafe_bitcast[UInt64]()[] = ab
+        p.unsafe_offset(2).unsafe_bitcast[UInt64]()[] = cd
+        self.vals.end = id + self.vals.WORDS
+        return UInt32(id)
+
+    @always_inline
     def _new_val(mut self, k: UInt8, ab: UInt64, cd: UInt64) raises Self.F -> UInt32:
         var id = self.vals.end
+        comptime if Self.SH:
+            if id >= self.vlimit:
+                _ = self._more_vals()
+            return self._put_val(k, ab, cd)
         if id >= self.vlimit:
             raise self.fault("value limit")
         # all that is the same for every value in one store, over cd, which
@@ -2649,7 +3308,10 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         while not open and i > 0:
             i -= 1
             open = self._vopen_slow(self._env_word(Int(env) + i), depth + 1)
-        self._esize(env) |= ENV_OPEN if open else ENV_CLOSED
+        comptime if Self.SH:
+            set_bits(Int(Pointer(to=self._esize(env))), ENV_OPEN if open else ENV_CLOSED)
+        else:
+            self._esize(env) |= ENV_OPEN if open else ENV_CLOSED
         return open
 
     @always_inline
@@ -2686,7 +3348,10 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
 
     @always_inline
     def _l_type(self, i: UInt32) -> UInt32:
-        return self.l_type.unsafe_get(Int(i))
+        comptime if Self.SH:
+            return _at_address(SH_L_TYPE)[unsafe_offset=Int(i)]
+        else:
+            return self.l_type.unsafe_get(Int(i))
 
     @always_inline
     def _esize(self, env: UInt32) -> ref[MutUntrackedOrigin] UInt32:
@@ -2783,6 +3448,46 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         comptime if Self.V:
             h &= self.x_hash
         var slot = self.sp_slots.index(h)
+        comptime if Self.SH:
+            # as _mk_shared; `made` is the id of the spine made here, or 0
+            var made = 0
+            while True:
+                var w = Atomic[UInt64].load(self.sp_slots.at(slot))
+                if w == 0:
+                    if made == 0:
+                        made = self.sps.end
+                        if made + full > self.sp_full:
+                            return self._intern_more(args, n)
+                        ref sp = self.sps.unsafe_get(made)
+                        sp.n = UInt32(n)
+                        Pointer(to=sp.hash).unsafe_bitcast[UInt64]()[] = h
+                        self.sps.end = made + full + SpRec.LEAST
+                        var to = self._sp_items(UInt32(made))
+                        comptime if LONG:
+                            i = 0
+                            while i < full:
+                                to.unsafe_offset(i).unsafe_store(args.unsafe_offset(i).unsafe_load[width=4]())
+                                i += 4
+                        to.unsafe_offset(full).unsafe_store(last)
+                    w = take_word(Int(self.sp_slots.at(slot)), (h << 32) | UInt64(made))
+                    if w == 0:
+                        return UInt32(made)
+                if UInt32(w >> 32) == UInt32(h):
+                    var id = Int(UInt32(w))
+                    ref rec = self.sps.unsafe_get(id)
+                    if Int(rec.n) == n:
+                        var old = self._sp_items(UInt32(id))
+                        comptime if LONG:
+                            i = 0
+                            while i < full and all(old.unsafe_offset(i).unsafe_load[width=4]().eq(args.unsafe_offset(i).unsafe_load[width=4]())):
+                                i += 4
+                        else:
+                            i = full
+                        if i == full and all(old.unsafe_offset(i).unsafe_load[width=4]().eq(last)):
+                            if made != 0:
+                                self.sps.end = made
+                            return UInt32(id)
+                slot = self.sp_slots.after(slot)
         while True:
             if self._sp_hash(slot) == UInt32(h):
                 # spine 0 has no items
@@ -2843,8 +3548,20 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
 
     @no_inline
     def _intern_more(mut self, args: Pointer[UInt32, MutUntrackedOrigin], n: Int) raises Self.F -> UInt32:
-        """_intern_args for a new spine when sp_slots is full."""
-        self._grow_spines()
+        """_intern_args for a new spine when sp_slots is full, or with SH when
+        this process has no room left for one."""
+        comptime if Self.SH:
+            var words = max(SH_WORDS, ((n - 1) & ~3) + 2 * SpRec.LEAST)
+            # so few that seven eighths of the slots are enough
+            var hard = min(MAX_SPINE_WORDS, self.sp_slots.size() // 8 * 7 * SpRec.LEAST)
+            var at = self._take(H_SPS, words, FIRST_SPINE + self.word_cap, FIRST_SPINE + hard)
+            if at < 0:
+                raise self.fault("spine limit")
+            self.sps.end = at
+            self.sp_full = at + words - SpRec.LEAST
+            large(Int(self.sps.ptr().unsafe_offset(at)), Int(self.sps.ptr().unsafe_offset(at + words)))
+        else:
+            self._grow_spines()
         return self._intern_args(args, n)
 
     def _set_sp_full(mut self):
@@ -2943,8 +3660,16 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         var v = rec.first
         if v == 0:
             v = self._new_val(V_LAM, UInt64(self._new_lazy(env, sub, e)) | (UInt64(clo) << 32), 0)
-            rec.first = v
-            return v
+            comptime if Self.SH:
+                var seen = take_half(Int(Pointer(to=rec.first)), v)
+                if seen == 0:
+                    return v
+                self.vals.end -= self.vals.WORDS
+                self.lzs.end -= self.lzs.WORDS
+                v = seen
+            else:
+                rec.first = v
+                return v
         if self.vals.unsafe_get(Int(v)).k == V_LAM:
             var z = self.lzs.unsafe_get(Int(self.vals.unsafe_get(Int(v)).a))
             if z.e == e and z.env == env and z.sub == sub:
@@ -2953,11 +3678,18 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
 
     @always_inline
     def _new_lazy(mut self, env: UInt32, sub: UInt32, e: UInt32) raises Self.F -> UInt32:
-        var id = UInt32(self.lzs.end)
-        if self.lzs.end >= MAX_RECS * self.lzs.WORDS:
-            raise self.fault("thunk limit")
-        self.lzs.append(ZRec(env, e, sub, NONE))
-        return id
+        comptime if Self.SH:
+            if self.lzs.end >= self.zlimit:
+                self._more_lazies()
+            var at = UInt32(self.lzs.end)
+            self.lzs.append(ZRec(env, e, sub, NONE))
+            return at
+        else:
+            var id = UInt32(self.lzs.end)
+            if self.lzs.end >= MAX_RECS * self.lzs.WORDS:
+                raise self.fault("thunk limit")
+            self.lzs.append(ZRec(env, e, sub, NONE))
+            return id
 
     @always_inline
     def _mk_binder(mut self, k: UInt8, dom: UInt32, clo: UInt32) raises Self.F -> UInt32:
@@ -2969,14 +3701,64 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             return v
         if v == 0:
             v = self._new_val(k, UInt64(dom) | (UInt64(clo) << 32), 0)
-            rec.first = v
-            return v
+            comptime if Self.SH:
+                var seen = take_half(Int(Pointer(to=rec.first)), v)
+                if seen == 0:
+                    return v
+                self.vals.end -= self.vals.WORDS
+                if self.vals.unsafe_get(Int(seen)).k == k and self.vals.unsafe_get(Int(seen)).a == dom:
+                    return seen
+            else:
+                rec.first = v
+                return v
         return self.mk(k, dom, clo, 0, 0)
 
     def local(mut self, ty: UInt32) raises Self.F -> UInt32:
+        comptime if Self.SH:
+            return self.mk(V_LOCAL, self._new_local(ty, ~UInt64(0)), 0, 0, 0)
         var id = UInt32(len(self.l_type))
         self.l_type.append(ty)
         self.l_env.append(UInt32(self.envs.end))
+        return self.mk(V_LOCAL, id, 0, 0, 0)
+
+    def _new_local(mut self, ty: UInt32, name: UInt64) raises Self.F -> UInt32:
+        """With SH: the number of a new local of that type. `name` is what
+        enter names it by, or all ones."""
+        if self.l_next == self.l_end:
+            var at = self._take(H_LOCALS, SH_NAMES, SH_LOCALS // 3 * 2, SH_LOCALS)
+            if at < 0:
+                raise self.fault("local limit")
+            self.l_next = at
+            self.l_end = at + SH_NAMES
+        var id = self.l_next
+        _at_address(SH_L_TYPE)[unsafe_offset=id] = ty
+        u64_at(SH_L_NAME)[unsafe_offset=id] = name
+        self.l_next = id + 1
+        return UInt32(id)
+
+    @no_inline
+    def _shared_local(mut self, n: UInt64, ty: UInt32) raises Self.F -> UInt32:
+        """With SH: the local that enter gives the name n and the type ty,
+        the same one in every process."""
+        var t = _at_address(SH_LTAB)
+        var i = Int(_crc(n, UInt64(ty))) & SH_LTAB_MASK
+        var mine = NONE
+        var id: UInt32
+        while True:
+            var w = t[unsafe_offset=i]
+            if w == 0:
+                if mine == NONE:
+                    mine = self._new_local(ty, n)
+                w = take_half(Int(t.unsafe_offset(i)), mine + 1)
+                if w == 0:
+                    id = mine
+                    break
+            id = w - 1
+            if u64_at(SH_L_NAME)[unsafe_offset=Int(id)] == n and _at_address(SH_L_TYPE)[unsafe_offset=Int(id)] == ty:
+                if mine != NONE:
+                    self.l_next -= 1
+                break
+            i = (i + 1) & SH_LTAB_MASK
         return self.mk(V_LOCAL, id, 0, 0, 0)
 
     @always_inline
@@ -3006,7 +3788,10 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         if self.cltab.has_at(at, n, ty):
             x = self.cltab.value_at(at)
         else:
-            x = self.local(ty)
+            comptime if Self.SH:
+                x = self._shared_local(n, ty)
+            else:
+                x = self.local(ty)
             self.cltab.put_at(at, n, ty, x)
         comptime if Self.V:
             self._fv_enter(d, ty, x)
@@ -3017,6 +3802,8 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         var sub = sub0 if (sub0 == 0 or self.elp(body)) else UInt32(0)
         var st = (sub << 1) | (UInt32(1) if typed else UInt32(0))
         var key = (UInt64(body) << 32) | UInt64(env)
+        comptime if Self.SH:
+            return self._clo_shared(env, st, key)
         comptime if Self.V:
             if (self._esize(env) & ENV_KNOWN) == 0:
                 self._fv_mismatch("closure environment", env, body)
@@ -3047,10 +3834,55 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         return id
 
     @always_inline
+    def _clo_shared(mut self, env: UInt32, st: UInt32, key: UInt64) raises Self.F -> UInt32:
+        """clo with SH, for its st and key."""
+        if self.ctab.room == 0 or self.clos.end >= self.climit:
+            return self._clo_refill(env, st, key)
+        return self._clo_look(env, st, key)
+
+    @always_inline
+    def _clo_look(mut self, env: UInt32, st: UInt32, key: UInt64) raises Self.F -> UInt32:
+        """_clo_shared when this process may add a closure."""
+        var f = self.envs.unsafe_get(Int(env)).clo
+        # an environment that came from etab still names there what it was
+        # added to (_env_shared): the first closure takes that place
+        if f == 0 or f >= FIRST_ENV:
+            var c = self._new_clo(key, st)
+            if Atomic[UInt32].compare_exchange(Pointer(to=self.envs.unsafe_get(Int(env)).clo), f, c):
+                return c
+            # another process was first, and f is its closure
+            self.clos.end -= self.clos.WORDS
+        if self.clos.unsafe_get(Int(f)).key() == key and self.clos.unsafe_get(Int(f)).st == st:
+            return f
+        var h = _crc(UInt64(st), key)
+        var i = self.ctab.slot(h)
+        # as _mk_shared
+        var mine = UInt32(0)
+        while True:
+            var w = Atomic[UInt64].load(self.ctab.slots.at(i))
+            if w == 0:
+                if mine == 0:
+                    mine = self._new_clo(key, st)
+                w = take_word(Int(self.ctab.slots.at(i)), (UInt64(mine) << 32) | h)
+                if w == 0:
+                    self.ctab.room -= 1
+                    return mine
+            if UInt32(w) == UInt32(h):
+                var c = UInt32(w >> 32)
+                ref rec = self.clos.unsafe_get(Int(c))
+                if rec.key() == key and rec.st == st:
+                    if mine != 0:
+                        self.clos.end -= self.clos.WORDS
+                    return c
+            i = self.ctab.after(i)
+
+    @always_inline
     def _new_clo(mut self, key: UInt64, st: UInt32) raises Self.F -> UInt32:
         var id = UInt32(self.clos.end)
-        if self.clos.end >= FIRST_CLO + MAX_RECS * self.clos.WORDS:
-            raise self.fault("closure limit")
+        # with SH, clo has seen to it that there is room
+        comptime if not Self.SH:
+            if self.clos.end >= FIRST_CLO + MAX_RECS * self.clos.WORDS:
+                raise self.fault("closure limit")
         # a CRec: its key, st and no value, in two stores
         var rec = Pointer(to=self.clos.unsafe_get(self.clos.end)).unsafe_bitcast[UInt64]()
         rec[] = key
@@ -3065,6 +3897,30 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         comptime if Self.V:
             h &= self.x_hash
         var i = self.ztab.slot(h)
+        comptime if Self.SH:
+            # as _mk_shared; record 0 is a filler, so `mine` is never 0
+            var mine = UInt32(0)
+            while True:
+                var w = Atomic[UInt64].load(self.ztab.slots.at(i))
+                if w == 0:
+                    if mine == 0:
+                        if self.ztab.room == 0:
+                            self.ztab.room = self._places(H_ZTAB, self.ztab.slots.size())
+                            if self.ztab.room == 0:
+                                raise self._faulted()
+                        mine = self._new_lazy(env, sub, e)
+                    w = take_word(Int(self.ztab.slots.at(i)), (UInt64(mine) << 32) | h)
+                    if w == 0:
+                        self.ztab.room -= 1
+                        return mine
+                if UInt32(w) == UInt32(h):
+                    var z = UInt32(w >> 32)
+                    ref rec = self.lzs.unsafe_get(Int(z))
+                    if rec.key() == key and rec.sub == sub:
+                        if mine != 0:
+                            self.lzs.end -= self.lzs.WORDS
+                        return z
+                i = self.ztab.after(i)
         while self.ztab.id(i) != 0:
             if self.ztab.hash(i) == UInt32(h):
                 var z = self.ztab.id(i)
@@ -3077,14 +3933,25 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         return id
 
     def force(mut self, lz: UInt32) raises Self.F -> UInt32:
-        var v = self.lzs.unsafe_get(Int(lz)).val
-        comptime if Self.V:
-            v = self._fv_use(F_THUNK, v, lz)
-        if v != NONE:
+        comptime if Self.SH:
+            # the value is in a word with a mark, as in _fact and _note
+            var p = u64_at(SH_FORCED).unsafe_offset(Int(lz) >> 2)
+            var w = ~Atomic[UInt64].load(p)
+            if w < self.limit:
+                return UInt32(w)
+            var r = self.eval(self._z_env(lz), self._z_sub(lz), self._z_e(lz))
+            if ~p[] >= self.mark:
+                p[] = ~(self.mark | UInt64(r))
+            return r
+        else:
+            var v = self.lzs.unsafe_get(Int(lz)).val
+            comptime if Self.V:
+                v = self._fv_use(F_THUNK, v, lz)
+            if v != NONE:
+                return v
+            v = self.eval(self._z_env(lz), self._z_sub(lz), self._z_e(lz))
+            self.lzs.unsafe_get(Int(lz)).val = v
             return v
-        v = self.eval(self._z_env(lz), self._z_sub(lz), self._z_e(lz))
-        self.lzs.unsafe_get(Int(lz)).val = v
-        return v
 
     @always_inline
     def push[HOT: Bool = False](mut self, env: UInt32, v: UInt32) raises Self.F -> UInt32:
@@ -3111,7 +3978,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     def push_only[HOT: Bool = False](mut self, v: UInt32) raises Self.F -> UInt32:
         """The environment with only the value v. It is found through v and is
         not in etab."""
-        var x = self.vals.unsafe_get(Int(v)).env
+        var x = self._only(v)
         if x != 0:
             return x
         var r: UInt32
@@ -3131,11 +3998,21 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     @always_inline
     def _add_only(mut self, v: UInt32) -> UInt32:
         """push_only when there is none yet; 0 for a fault, as in _mk_on."""
-        if self.envs.end >= self.elimit:
-            return self._no_env()
+        if self._env_full():
+            comptime if Self.SH:
+                return self._only_refill(v)
+            else:
+                return self._no_env()
         var id = self._new_env(0, v)
         self._esize(id) |= ENV_KNOWN
-        self.vals.unsafe_get(Int(v)).env = id
+        comptime if Self.SH:
+            var seen = take_half(Int(Pointer(to=self._only(v))), id)
+            if seen != 0:
+                # another process made it first
+                self.envs.end -= self.envs.WORDS
+                return seen
+        else:
+            self._only(v) = id
         return id
 
     @no_inline
@@ -3146,11 +4023,35 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     def _add_first(mut self, env: UInt32, v: UInt32) -> UInt32:
         """push for an environment that nothing was added to yet; 0 for a
         fault, as in _mk_on."""
-        if self.envs.end >= self.elimit:
-            return self._no_env()
+        if self._env_full():
+            comptime if Self.SH:
+                return self._first_refill(env, v)
+            else:
+                return self._no_env()
         var id = self._new_env(env, v)
-        self.envs.unsafe_get(Int(env)).first = id
+        comptime if Self.SH:
+            if id == 0:
+                return 0
+            var seen = take_half(Int(Pointer(to=self.envs.unsafe_get(Int(env)).first)), id)
+            if seen != 0:
+                self.envs.end -= self.envs.WORDS
+                return self._push_lost(env, v, seen)
+        else:
+            self.envs.unsafe_get(Int(env)).first = id
         return id
+
+    @no_inline
+    def _push_lost(mut self, env: UInt32, v: UInt32, first: UInt32) -> UInt32:
+        """With SH, push when another process has just added a value to env
+        for the first time, which made `first`. 0 for a fault."""
+        if self.envs.unsafe_get(Int(first)).head() == v:
+            return first
+        try:
+            if env == 0:
+                return self.push_only(v)
+            return self._push_other(env, v)
+        except:
+            return 0
 
     @no_inline
     def _no_env(mut self) -> UInt32:
@@ -3190,7 +4091,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         var rest = self._rest(env)
         var v = self._env_word(Int(env) + VALS - 1)
         if rest == 0:
-            var x = self.vals.unsafe_get(Int(v)).env
+            var x = self._only(v)
             return x if x != 0 else self._add_only(v)
         var next = UInt32(0)
         if self._esize(rest) >= UInt32(VALS) * ENV_ONE:
@@ -3212,6 +4113,10 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         comptime if Self.V:
             h &= self.x_hash
         var i = self.gtab.slot(h)
+        comptime if Self.SH:
+            if self.gtab.room == 0 or self._env_full():
+                return self._env_refill(w, rest, size, own, h, i)
+            return self._env_shared(w, rest, size, own, h, i)
         while True:
             var x = self.gtab.id(i)
             if self.gtab.hash(i) == UInt32(h) and not _differ(self._nears(x), w, 0xFFFF) and self._rest(x) == rest:
@@ -3233,6 +4138,93 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         if self.gtab.room < 0:
             return self._grow_known(id)
         return id
+
+    @always_inline
+    def _env_shared(mut self, w: Vals, rest: UInt32, size: UInt32, own: UInt32, h: UInt64, first: Int) -> UInt32:
+        """_env_by with SH, from slot `first` of gtab on, as _mk_shared.
+
+        own may be in etab, where its `clo` names what it was added to. It
+        stays so until clo() gives own its first closure: another environment
+        with these values may get into gtab before own, and then own stays
+        what it was, also for etab. ENV_KNOWN comes last for the same reason."""
+        var i = first
+        var x = self._env_seek(w, rest, i, h)
+        if x != 0:
+            return x
+        var id = own
+        if own == 0:
+            id = self._put_env(w, rest, size)
+        if take_word(Int(self.gtab.slots.at(i)), (UInt64(id) << 32) | h) != 0:
+            return self._env_lost(w, rest, size, own, h, i)
+        self.gtab.room -= 1
+        if own != 0:
+            set_bits(Int(Pointer(to=self._esize(own))), ENV_KNOWN)
+        return id
+
+    @always_inline
+    def _env_seek(self, w: Vals, rest: UInt32, mut i: Int, h: UInt64) -> UInt32:
+        """With SH: the environment with these values that gtab has from slot
+        i on, or 0, and then i is the empty slot that the lookup ended at."""
+        while True:
+            var s = Atomic[UInt64].load(self.gtab.slots.at(i))
+            if UInt32(s) == UInt32(h):
+                var x = UInt32(s >> 32)
+                if not _differ(self._nears(x), w, 0xFFFF) and self._rest(x) == rest:
+                    return x
+            if s == 0:
+                return 0
+            i = self.gtab.after(i)
+
+    @no_inline
+    def _env_lost(mut self, w: Vals, rest: UInt32, size: UInt32, own: UInt32, h: UInt64, slot: Int) -> UInt32:
+        """_env_shared when another process has just filled that slot, the
+        empty one that the lookup ended at, as _mk_lost."""
+        var i = slot
+        while True:
+            if own == 0:
+                self.envs.end -= self.envs.WORDS
+            var x = self._env_seek(w, rest, i, h)
+            if x != 0:
+                return x
+            var id = own
+            if own == 0:
+                id = self._put_env(w, rest, size)
+            if take_word(Int(self.gtab.slots.at(i)), (UInt64(id) << 32) | h) == 0:
+                self.gtab.room -= 1
+                if own != 0:
+                    set_bits(Int(Pointer(to=self._esize(own))), ENV_KNOWN)
+                return id
+
+    @always_inline
+    def _push_shared(mut self, env: Int, v: UInt32, at: Int, h: UInt64) -> UInt32:
+        """_push_on with SH, as _mk_shared."""
+        var i = self.etab.slots.index_of(at)
+        while True:
+            var w = Atomic[UInt64].load(self.etab.slots.at(i))
+            if UInt32(w) == UInt32(h):
+                var x = UInt32(w >> 32)
+                ref rec = self.envs.unsafe_get(Int(x))
+                if rec.head() == v and rec.clo == UInt32(env):
+                    return x
+            if w == 0:
+                break
+            i = self.etab.after(i)
+        var mine = self._new_env(UInt32(env), v)
+        comptime if not Self.LEAPS:
+            if mine == 0:
+                return 0
+        self.envs.unsafe_get(Int(mine)).clo = UInt32(env)
+        if take_word(Int(self.etab.slots.at(i)), (UInt64(mine) << 32) | h) != 0:
+            return self._push_again(env, v, i, h)
+        self.etab.room -= 1
+        return mine
+
+    @no_inline
+    def _push_again(mut self, env: Int, v: UInt32, i: Int, h: UInt64) -> UInt32:
+        """_push_shared when another process has just filled slot i, as
+        _mk_lost."""
+        self.envs.end -= self.envs.WORDS
+        return self._push_on(env, v, Int(self.etab.slots.at(i)), h)
 
     @no_inline
     def _grow_known(mut self, id: UInt32) -> UInt32:
@@ -3330,6 +4322,10 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         """_push_other when the first slot, at address `at`, has another
         environment or none; 0 for a fault, as in _mk_on. Its only calls are in
         tail position, so it needs no stack frame."""
+        comptime if Self.SH:
+            if self.etab.room == 0 or self._env_full():
+                return self._push_refill(env, v, at, h)
+            return self._push_shared(env, v, at, h)
         var slot = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=at)
         if slot[unsafe_offset=1] != 0:
             return self._push_after(env, v, at, h)
@@ -3930,6 +4926,10 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         if self._identity_sub(d, ll):
             self.utab.put(k1, k2, 0)
             return 0
+        comptime if Self.SH:
+            var shared = self._shared_sub(d, ll)
+            self.utab.put(k1, k2, shared)
+            return shared
         var id = UInt32(len(self.u_poff))
         if id >= MAX_SUBS:
             raise self.fault("level substitution limit")
@@ -3940,15 +4940,89 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         return id
 
     @no_inline
+    def _shared_sub(mut self, d: Decl, ll: UInt32) raises Self.F -> UInt32:
+        """With SH: the substitution of the levels ll for d's parameters, the
+        same number in every process. Looking one up takes no lock: a slot of
+        the table gets its number once, after the substitution was written.
+        They are few, so one lock is enough for adding them."""
+        var n = min(Int(d.lparams_len), self.tc[].num_levels(ll))
+        var off = Int(d.lparams_off)
+        var ids = self.tc[].env[].ids.unsafe_ptr()
+        var h = _crc(UInt64(n), UInt64(ll))
+        for j in range(n):
+            h = _crc(h, UInt64(ids[unsafe_offset=off + j]))
+        var poff = _at_address(SH_U)
+        var un = _at_address(SH_U + 4 * Int(MAX_SUBS))
+        var ull = _at_address(SH_U + 8 * Int(MAX_SUBS))
+        var t = _at_address(SH_U + 16 * Int(MAX_SUBS))
+        var i = Int(h) & SH_UTAB_MASK
+        var locked = False
+        var id: UInt32
+        while True:
+            id = Atomic[UInt32].load(t.unsafe_offset(i))
+            if id == 0:
+                if not locked:
+                    # the slot may get a number before the lock is taken
+                    lock(H_LOCK)
+                    locked = True
+                    continue
+                id = UInt32(u64_at(H_SUBS)[])
+                if id < MAX_SUBS:
+                    poff[unsafe_offset=Int(id)] = d.lparams_off
+                    un[unsafe_offset=Int(id)] = UInt32(n)
+                    ull[unsafe_offset=Int(id)] = ll
+                    u64_at(H_SUBS)[] = UInt64(id) + 1
+                    Atomic[UInt32].store(t.unsafe_offset(i), id)
+                break
+            if ull[unsafe_offset=Int(id)] == ll and Int(un[unsafe_offset=Int(id)]) == n:
+                var o = Int(poff[unsafe_offset=Int(id)])
+                var j = 0
+                while j < n and ids[unsafe_offset=o + j] == ids[unsafe_offset=off + j]:
+                    j += 1
+                if j == n:
+                    break
+            i = (i + 1) & SH_UTAB_MASK
+        if locked:
+            unlock(H_LOCK)
+        if id > MAX_SUBS // 2:
+            Atomic[UInt64].store(u64_at(H_WANT), 1)
+            if id >= MAX_SUBS:
+                raise self.fault("level substitution limit")
+        return id
+
+    @always_inline
+    def _u_poff(self, sub: Int) -> UInt32:
+        """Where in the environment's ids the parameters of a substitution
+        start."""
+        comptime if Self.SH:
+            return _at_address(SH_U)[unsafe_offset=sub]
+        else:
+            return self.u_poff.unsafe_get(sub)
+
+    @always_inline
+    def _u_n(self, sub: Int) -> UInt32:
+        comptime if Self.SH:
+            return _at_address(SH_U + 4 * Int(MAX_SUBS))[unsafe_offset=sub]
+        else:
+            return self.u_n.unsafe_get(sub)
+
+    @always_inline
+    def _u_ll(self, sub: Int) -> UInt32:
+        comptime if Self.SH:
+            return _at_address(SH_U + 8 * Int(MAX_SUBS))[unsafe_offset=sub]
+        else:
+            return self.u_ll.unsafe_get(sub)
+
+    @no_inline
     def _fv_sub(mut self, d: Decl, ll: UInt32, hit: UInt32):
         """The substitution hit must put ll for d's own parameters."""
         if hit == 0:
             if not self._identity_sub(d, ll):
                 self._fv_mismatch("identity levels", ll, hit)
             return
-        var o = Int(self.u_poff.unsafe_get(Int(hit)))
-        var n = Int(self.u_n.unsafe_get(Int(hit)))
-        var ok = self.u_ll.unsafe_get(Int(hit)) == ll and n == min(Int(d.lparams_len), self.tc[].num_levels(ll))
+        var o = Int(self._u_poff(Int(hit)))
+        var n = Int(self._u_n(Int(hit)))
+        var ok = self._u_ll(Int(hit)) == ll and n == min(Int(d.lparams_len), self.tc[].num_levels(ll))
         ref ids = self.tc[].env[].ids
         for i in range(n):
             ok = ok and ids[o + i] == ids[Int(d.lparams_off) + i]
@@ -3979,7 +5053,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         if hit != NONE:
             return hit
         var si = Int(sub)
-        var r = level_instantiate_at(self.s, l, self.tc[].env[].ids, Int(self.u_poff.unsafe_get(si)), Int(self.u_n.unsafe_get(si)), Int(self.s[].ll_off.unsafe_get(Int(self.u_ll.unsafe_get(si)))))
+        var r = level_instantiate_at(self.s, l, self.tc[].env[].ids, Int(self._u_poff(si)), Int(self._u_n(si)), Int(self.s[].ll_off.unsafe_get(Int(self._u_ll(si)))))
         self.lvtab.put(UInt64(l), sub, r)
         return r
 
@@ -4043,12 +5117,12 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         """The n levels of the list ll under sub."""
         var s = self.s
         var si = Int(sub)
-        var pn = Int(self.u_n.unsafe_get(si))
+        var pn = Int(self._u_n(si))
         # no list of levels is added here
         var all = s[].ll_items.unsafe_ptr()
         var have = all.unsafe_offset(Int(s[].ll_off.unsafe_get(Int(ll))))
-        var give = all.unsafe_offset(Int(s[].ll_off.unsafe_get(Int(self.u_ll.unsafe_get(si)))))
-        var names = self.tc[].env[].ids.unsafe_ptr().unsafe_offset(Int(self.u_poff.unsafe_get(si)))
+        var give = all.unsafe_offset(Int(s[].ll_off.unsafe_get(Int(self._u_ll(si)))))
+        var names = self.tc[].env[].ids.unsafe_ptr().unsafe_offset(Int(self._u_poff(si)))
         var i = 0
         while i < n:
             var x = have[unsafe_offset=i]
@@ -4073,7 +5147,10 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         var h = mix(LIST_HASH, UInt64(n))
         for i in range(n):
             h = mix(h, UInt64(self.s[].l_hash.unsafe_get(Int(items[unsafe_offset=i]))))
-        return self.s[].level_list_at(items, n, fold(h))
+        comptime if Self.SH:
+            return self.s[]._shared_level_list(items, n, fold(h))
+        else:
+            return self.s[].level_list_at(items, n, fold(h))
 
     # ------------------------------------------------------------------
     # evaluation
@@ -4730,7 +5807,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
 
     def unfold(mut self, v: UInt32) raises Self.F -> UInt32:
         """The unfolding of a delta head applied to v's arguments, or NONE."""
-        var m = self.vals.unsafe_get(Int(v)).unf
+        var m = self._fact[2](v)
         if m != NONE:
             comptime if Self.V:
                 if self.fv_on:
@@ -4738,7 +5815,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             return NONE if m == NOV else m
         var i = self.is_delta(v)
         if i == NONE:
-            self.vals.unsafe_get(Int(v)).unf = NOV
+            self._note[2](v, NOV)
             return NONE
         return self._unfold_new(v, i, self.proj_fn(v))
 
@@ -4754,7 +5831,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             self._trace1("unf", v)
         if pj != 0:
             var r = self._unfold_proj(v, pj)
-            self.vals.unsafe_get(Int(v)).unf = r
+            self._note[2](v, r)
             return r
         var body = self.deltab.get(UInt64(i), ll)
         comptime if Self.V:
@@ -4766,7 +5843,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             body = self.eval(0, self.sub(d, ll), self._root(d.value))
             self.deltab.put(UInt64(i), ll, body)
         var r = self.apply_at(body, self._items(v), self._n_items(v))
-        self.vals.unsafe_get(Int(v)).unf = r
+        self._note[2](v, r)
         return r
 
     @always_inline
@@ -4842,7 +5919,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
                 var w = self._unfold_proj(v, pj)
                 if not self._fv_same(w, f):
                     self._fv_mismatch("projection", v, f)
-        self.vals.unsafe_get(Int(v)).unf = f
+        self._note[2](v, f)
         return f
 
     @always_inline
@@ -4911,7 +5988,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     def unfold_step(mut self, v: UInt32, rules: Bool) raises Self.F -> UInt32:
         """unfold, except that unfold_proj, or with rules a derived rule, may
         take several steps at once."""
-        if self.deriving or self.vals.unsafe_get(Int(v)).unf != NONE:
+        if self.deriving or self._fact[2](v) != NONE:
             return self.unfold(v)
         var i = self.is_delta(v)
         if i == NONE:
@@ -4941,7 +6018,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     @always_inline
     def _whnf_core(mut self, v: UInt32, k: UInt8) raises Self.F -> UInt32:
         """whnf_core for a v of kind k whose _head has NC_CORE."""
-        var m = self.vals.unsafe_get(Int(v)).wc
+        var m = self._fact[0](v)
         if m != NONE:
             comptime if Self.V:
                 if self.fv_on:
@@ -4963,14 +6040,14 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             var f = self.reduce_proj(self._vc(v), self._va(v), self._vb(v))
             if f != NONE:
                 r = self.whnf_core(self.apply_args(f, v, 0))
-        self.vals.unsafe_get(Int(v)).wc = r
+        self._note[0](v, r)
         return r
 
     def whnf(mut self, v: UInt32) raises Self.F -> UInt32:
         var k = self.kind(v)
         if k != V_CONST and k != V_PROJ:
             return v
-        var m = self.vals.unsafe_get(Int(v)).wh
+        var m = self._fact[1](v)
         if m != NONE:
             comptime if Self.V:
                 if self.fv_on:
@@ -5003,13 +6080,13 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             t = self.unfold_step(r, self.x_rules)
             if t == NONE:
                 break
-        self.vals.unsafe_get(Int(v)).wh = r
+        self._note[1](v, r)
         return r
 
     def reduce_proj(mut self, st: UInt32, sname: UInt32, idx: UInt32) raises Self.F -> UInt32:
         var c = st
         if self.kind(st) == V_CONST or self.kind(st) == V_PROJ:
-            c = self.vals.unsafe_get(Int(st)).wh
+            c = self._fact[1](st)
             if c == NONE and not self.deriving:
                 # whnf, except that a definition whose body is a constructor
                 # application gives up the one field
@@ -5034,7 +6111,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
                     var i = self._delta(c)
                     if i == NONE or ((h & NC_NAT) != 0 and self.reduce_nat(c) != NONE):
                         break
-                    var u = self.vals.unsafe_get(Int(c)).unf
+                    var u = self._fact[2](c)
                     if u == NONE or u == NOV:
                         var f = self.field_of(c, i, sname, idx) if (h & NC_NO_FIELD) == 0 else NONE
                         if f != NONE:
@@ -5046,7 +6123,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
                     c = u
                 if (h & (NC_DELTA | NC_NAT)) != 0:
                     c = self.whnf(c)
-                self.vals.unsafe_get(Int(st)).wh = c
+                self._note[1](st, c)
             else:
                 c = self.whnf(st)
         if self.kind(c) != V_CONST:
@@ -5188,6 +6265,8 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         if n == 1:
             return self.nat_of(src[])
         var h = _hash_limbs(src, n)
+        comptime if Self.SH:
+            return self.mk(V_NAT, self._shared_nat(src, n, h), 1, 1, 0)
         if (len(self.nl_off) + 1) * 2 > self.nl_mask + 1:
             var m = (self.nl_mask + 1) * 2
             self.nl_slots = List[UInt32](length=m, fill=NONE)
@@ -5217,16 +6296,73 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         self.nl_slots[slot] = id
         return self.mk(V_NAT, id, 1, 1, 0)
 
+    @no_inline
+    def _shared_nat(mut self, src: Pointer[UInt64, _], n: Int, h: UInt64) raises Self.F -> UInt32:
+        """With SH: the number of the large literal with the n limbs at src,
+        the same in every process; as _shared_sub."""
+        var off = _at_address(SH_NL)
+        var lens = _at_address(SH_NL + 4 * SH_NATS)
+        var hashes = u64_at(SH_NL + 8 * SH_NATS)
+        var t = _at_address(SH_NL + 16 * SH_NATS)
+        var limbs = u64_at(SH_LIMBS)
+        var i = Int(h) & SH_NLTAB_MASK
+        var id = NONE
+        var locked = False
+        while True:
+            var w = Atomic[UInt32].load(t.unsafe_offset(i))
+            if w == 0:
+                if not locked:
+                    lock(H_LOCK)
+                    locked = True
+                    continue
+                var count = Int(u64_at(H_NATS)[])
+                var o = Int(u64_at(H_LIMBS)[])
+                if count < SH_NATS and o + n <= MAX_LIMBS:
+                    off[unsafe_offset=count] = UInt32(o)
+                    lens[unsafe_offset=count] = UInt32(n)
+                    hashes[unsafe_offset=count] = h
+                    copy_limbs(limbs.unsafe_offset(o), src, n)
+                    u64_at(H_NATS)[] = UInt64(count + 1)
+                    u64_at(H_LIMBS)[] = UInt64(o + n)
+                    Atomic[UInt32].store(t.unsafe_offset(i), UInt32(count + 1))
+                    id = UInt32(count)
+                break
+            var x = Int(w - 1)
+            if hashes[unsafe_offset=x] == h and Int(lens[unsafe_offset=x]) == n and same_limbs(limbs.unsafe_offset(Int(off[unsafe_offset=x])), src, n):
+                id = UInt32(x)
+                break
+            i = (i + 1) & SH_NLTAB_MASK
+        if locked:
+            unlock(H_LOCK)
+        if id == NONE:
+            raise self.fault("number limit")
+        return id
+
+    @always_inline
+    def _n_len(self, id: UInt32) -> UInt32:
+        """How many limbs the large literal with that number has."""
+        comptime if Self.SH:
+            return _at_address(SH_NL + 4 * SH_NATS)[unsafe_offset=Int(id)]
+        else:
+            return self.nl_len.unsafe_get(Int(id))
+
+    @always_inline
+    def _n_limbs(self, id: UInt32) -> Pointer[UInt64, MutUntrackedOrigin]:
+        """Its limbs."""
+        comptime if Self.SH:
+            return u64_at(SH_LIMBS).unsafe_offset(Int(_at_address(SH_NL)[unsafe_offset=Int(id)]))
+        else:
+            return self.nl_items.p.unsafe_offset(Int(self.nl_off.unsafe_get(Int(id))))
+
     def nat_limbs(self, v: UInt32) -> List[UInt64]:
-        var out = List[UInt64](capacity=1 if self._is_word(v) else Int(self.nl_len.unsafe_get(Int(self._va(v)))))
+        var out = List[UInt64](capacity=1 if self._is_word(v) else Int(self._n_len(self._va(v))))
         if self._is_word(v):
             var x = self._word(v)
             if x != 0:
                 out.append(x)
             return out^
         var a = self._va(v)
-        var o = Int(self.nl_off[Int(a)])
-        out.extend(Span(unsafe_ptr=self.nl_items.p.unsafe_offset(o), length=Int(self.nl_len[Int(a)])))
+        out.extend(Span(unsafe_ptr=self._n_limbs(a), length=Int(self._n_len(a))))
         return out^
 
     def reduce_rec(mut self, v: UInt32) raises Self.F -> UInt32:
@@ -5412,7 +6548,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     @always_inline
     def _known(self, v: UInt32) -> UInt32:
         """The number that v is already known to reduce to, else v."""
-        var w = self.vals.unsafe_get(Int(v)).wh
+        var w = self._fact[1](v)
         return w if w != NONE and self.kind(w) == V_NAT else v
 
     @always_inline
@@ -5438,14 +6574,14 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     @always_inline
     def _is_wide(self, v: UInt32) -> Bool:
         """Whether the number v is below 2^128."""
-        return self._is_word(v) or self.nl_len.unsafe_get(Int(self._va(v))) == 2
+        return self._is_word(v) or self._n_len(self._va(v)) == 2
 
     @always_inline
     def _wide(self, v: UInt32) -> UInt128:
         """The value of v, for which _is_wide holds."""
         if self._is_word(v):
             return self._word(v).cast[DType.uint128]()
-        var p = self.nl_items.p.unsafe_offset(Int(self.nl_off.unsafe_get(Int(self._va(v)))))
+        var p = self._n_limbs(self._va(v))
         return (p[unsafe_offset=1].cast[DType.uint128]() << 64) | p[].cast[DType.uint128]()
 
     @no_inline
@@ -5528,7 +6664,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
                 if not self._vopen(x):
                     x = self.whnf(x)
         if self.kind(x) == V_NAT and not self._is_word(x):
-            return 8 * UInt64(self.nl_len.unsafe_get(Int(self._va(x))))
+            return 8 * UInt64(self._n_len(self._va(x)))
         return 8
 
     def _op_bytes(mut self, op: UInt32, x: UInt32, y: UInt32, mut left: Int) raises Self.F -> UInt64:
@@ -5888,15 +7024,43 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     def replace_local(mut self, x: UInt32, v: UInt32, t: UInt32) raises Self.F -> UInt32:
         """t with the local x replaced by the value v."""
         self.z_bit = 0
-        for i in range(len(self.z_xs)):
-            if self.z_xs[i] == x:
-                self.z_bit = UInt16(1) << UInt16(i)
-        self.z_met = False
-        var before = self.steps()
-        var r = self.zeta(x, v, t)
-        if self.z_bit == 0 and self.steps() - before > ZETA_LONG and len(self.z_xs) < 16:
-            self.z_xs.append(x)
-        return r
+        comptime if Self.SH:
+            # the count is stored after the local that it counts
+            var n = Int(Atomic[UInt64].load(u64_at(H_ZN)))
+            for i in range(n):
+                if u32_at(H_ZXS)[unsafe_offset=i] == x:
+                    self.z_bit = UInt16(1) << UInt16(i)
+            self.z_met = False
+            var before = self.steps()
+            var r = self.zeta(x, v, t)
+            if self.z_bit == 0 and self.steps() - before > ZETA_LONG and n < 16:
+                self._lacks_too(x)
+            return r
+        else:
+            for i in range(len(self.z_xs)):
+                if self.z_xs[i] == x:
+                    self.z_bit = UInt16(1) << UInt16(i)
+            self.z_met = False
+            var before = self.steps()
+            var r = self.zeta(x, v, t)
+            if self.z_bit == 0 and self.steps() - before > ZETA_LONG and len(self.z_xs) < 16:
+                self.z_xs.append(x)
+            return r
+
+    @no_inline
+    def _lacks_too(mut self, x: UInt32):
+        """With SH: give the local x a bit of VRec.lacks, if one is left and
+        no other process just did."""
+        lock(H_LOCK)
+        var n = Int(u64_at(H_ZN)[])
+        var has = n == 16
+        for i in range(n):
+            if u32_at(H_ZXS)[unsafe_offset=i] == x:
+                has = True
+        if not has:
+            u32_at(H_ZXS)[unsafe_offset=n] = x
+            Atomic[UInt64].store(u64_at(H_ZN), UInt64(n + 1))
+        unlock(H_LOCK)
 
     # The three functions below leave z_met set when they met x. What they
     # return is their argument itself when they did not.
@@ -5904,11 +7068,16 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
     def zeta(mut self, x: UInt32, v: UInt32, t: UInt32) raises Self.F -> UInt32:
         """t with the local x replaced by the value v. A value is made after
         everything in it, so one older than x can't contain x."""
-        if t < x or (self.vals.unsafe_get(Int(t)).lacks & self.z_bit) != 0:
-            comptime if Self.V:
-                if self.fv_on:
-                    self._fv_lacks(x, t)
-            return t
+        comptime if Self.SH:
+            # the ids of a process's values say nothing about their age
+            if (self._lacks(t) & self.z_bit) != 0:
+                return t
+        else:
+            if t < x or (self._lacks(t) & self.z_bit) != 0:
+                comptime if Self.V:
+                    if self.fv_on:
+                        self._fv_lacks(x, t)
+                return t
         if not self._vopen(t):
             return t
         var kx = (UInt64(x) << 32) | UInt64(v)
@@ -5970,13 +7139,17 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             self.zetatab.put(kx, t, r)
         else:
             self.zetatab.put(kx, t, LACKS)
-            self.vals.unsafe_get(Int(t)).lacks |= self.z_bit
+            self._lacks(t) |= self.z_bit
             self.z_met = outer
         return r
 
     def zeta_env(mut self, x: UInt32, v: UInt32, env: UInt32) raises Self.F -> UInt32:
-        if env < self.l_env.unsafe_get(Int(self._va(x))) or not self._e_open(env):
-            return env
+        comptime if Self.SH:
+            if not self._e_open(env):
+                return env
+        else:
+            if env < self.l_env.unsafe_get(Int(self._va(x))) or not self._e_open(env):
+                return env
         # the top bit keeps the entries for environments from those for values
         var kx = (UInt64(x) << 32) | UInt64(v) | (1 << 63)
         var hit = self.zetatab.get(kx, env)
@@ -6398,7 +7571,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         return self.ek(f) == E_CONST and self.ea(f) == self.tc[].n_eager
 
     def type_of(mut self, v: UInt32) raises Self.F -> UInt32:
-        var m = self.vals.unsafe_get(Int(v)).ty
+        var m = self._fact[3](v)
         if m != NONE:
             comptime if Self.V:
                 if self.fv_on:
@@ -6443,7 +7616,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
             else:
                 t = self.proj_type(self._va(v), self._vb(v), self._vc(v))
             r = self.pi_result(t, v)
-        self.vals.unsafe_get(Int(v)).ty = r
+        self._note[3](v, r)
         return r
 
     def pi_result(mut self, t0: UInt32, v: UInt32) raises Self.F -> UInt32:
@@ -6855,13 +8028,13 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
                 nr.no_proof = UInt16(n + 1)
             if c < 2:
                 return c == 1
-            if self.vals.unsafe_get(Int(v)).ty != NONE:
+            if self._fact[3](v) != NONE:
                 return False
             return is_not_zero(self.s, self.inst_level(self.sub(self.tc[].decl(i), self._vb(v)), c - 2))
         if k == V_PROJ:
             return self.field_proof(self._va(v), self._vb(v), self.nargs(v)) == 1
         if k == V_LOCAL and self.nargs(v) == 0:
-            var t = self.l_type.unsafe_get(Int(self._va(v)))
+            var t = self._l_type(self._va(v))
             var tk = self.kind(t)
             if tk == V_SORT:
                 return True
@@ -7796,15 +8969,7 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         """Recompute a per-value memo: 0 whnf_core, 1 whnf, 2 unfold, 3 type."""
         if not self._fv_pick():
             return
-        ref rec = self.vals.unsafe_get(Int(v))
-        if which == 0:
-            rec.wc = NONE
-        elif which == 1:
-            rec.wh = NONE
-        elif which == 2:
-            rec.unf = NONE
-        else:
-            rec.ty = NONE
+        self._fv_restore(v, NONE, which)
         self.fv_depth += 1
         var r: UInt32 = NONE
         try:
@@ -8037,15 +9202,14 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
                 todo.append(env)
 
     def _fv_restore(mut self, v: UInt32, m: UInt32, which: Int):
-        ref rec = self.vals.unsafe_get(Int(v))
         if which == 0:
-            rec.wc = m
+            self._note[0](v, m)
         elif which == 1:
-            rec.wh = m
+            self._note[1](v, m)
         elif which == 2:
-            rec.unf = m
+            self._note[2](v, m)
         else:
-            rec.ty = m
+            self._note[3](v, m)
 
     @no_inline
     def _fv_eq(mut self, t: UInt32, s: UInt32, a: UInt32, b: UInt32) raises Self.F:
@@ -8779,7 +9943,9 @@ def fast_check_term(mut tc: TypeChecker, d: Decl, e: UInt32) raises:
         else:
             FastChecker[True, False].named(tc.fast)[].check_term(d, e)
     elif tc.forked:
-        if tc.less == FORKED:
+        if tc.shared:
+            FastChecker[False, True, FORKED, True].named(tc.fast)[].check_term(d, e)
+        elif tc.less == FORKED:
             FastChecker[False, True, FORKED].named(tc.fast)[].check_term(d, e)
         elif tc.less == 2:
             FastChecker[False, True, 2].named(tc.fast)[].check_term(d, e)
@@ -8799,7 +9965,9 @@ def fast_pi_sorts(mut tc: TypeChecker, d: Decl, mut out: List[UInt32]) raises:
         else:
             FastChecker[True, False].named(tc.fast)[].pi_sorts(d, out)
     elif tc.forked:
-        if tc.less == FORKED:
+        if tc.shared:
+            FastChecker[False, True, FORKED, True].named(tc.fast)[].pi_sorts(d, out)
+        elif tc.less == FORKED:
             FastChecker[False, True, FORKED].named(tc.fast)[].pi_sorts(d, out)
         elif tc.less == 2:
             FastChecker[False, True, 2].named(tc.fast)[].pi_sorts(d, out)
@@ -8819,7 +9987,9 @@ def fast_check_decl(mut tc: TypeChecker, d: Decl) raises:
         else:
             FastChecker[True, False].named(tc.fast)[].check_decl(d)
     elif tc.forked:
-        if tc.less == FORKED:
+        if tc.shared:
+            FastChecker[False, True, FORKED, True].named(tc.fast)[].check_decl(d)
+        elif tc.less == FORKED:
             FastChecker[False, True, FORKED].named(tc.fast)[].check_decl(d)
         elif tc.less == 2:
             FastChecker[False, True, 2].named(tc.fast)[].check_decl(d)

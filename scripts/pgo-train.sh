@@ -4,7 +4,8 @@
 # Runs the working tree, uncommitted changes included, in Ubuntu 22.04 with
 # the arena's nix shell.
 #   scripts/pgo-train.sh [ARENA_REV] [FILE...]
-# The default training input is tests/generated/init.ndjson.
+# The default training input is tests/generated/init.ndjson. With KEEP=1 the
+# functions that the profiles in pgo/ have counts for keep them (pgo.sh).
 # Needs docker, and for pgo/avx512.profdata.gz a processor with its features (see
 # pgo.sh); without them that one stays as it is. Retrain after changing the
 # source or the Mojo nightly.
@@ -29,10 +30,10 @@ set -euo pipefail
 cp -r /w/src /work && cd /work
 bash scripts/arena-build.sh > /w/out/build.log 2>&1
 export PATH=\$LLVM/bin:/work/.tools:\$PATH CLANG="\$CL/bin/clang"
-TARGET=v3 scripts/pgo.sh train ${args[*]}
+KEEP=${KEEP:+pgo/lojok.profdata} TARGET=v3 scripts/pgo.sh train ${args[*]}
 cp pgo/lojok.profdata /w/out/
 if [[ "\$(scripts/pgo.sh target)" == avx512 ]]; then
-  TARGET=avx512 scripts/pgo.sh train ${args[*]}
+  KEEP=${KEEP:+pgo/avx512.profdata.gz} TARGET=avx512 scripts/pgo.sh train ${args[*]}
   cp pgo/avx512.profdata.gz /w/out/
 fi
 EOF

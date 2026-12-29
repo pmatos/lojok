@@ -25,7 +25,8 @@ from std.bit import byte_swap
 from std.sys import CompilationTarget, size_of, exit
 from std.memory import ArcPointer, bitcast
 
-from lojok.io import BytePtr, reserve, reserve_at, release, release_pages, drop_pages
+from lojok.io import BytePtr, reserve, reserve_at, release, release_pages, drop_pages, share, leave
+from lojok.shared import lend, take_back, lock, unlock, u64_at
 from lojok.memo import Memo
 
 comptime NONE: UInt32 = 0xFFFF_FFFF
@@ -239,6 +240,8 @@ def node_number(id: Int) -> Int:
     return (id - FIRST_NODE) >> 2
 
 
+comptime SHARED_LEVELS = 1 << 24
+"""The least room for levels and for level lists that processes share."""
 comptime KEYS_AT = 0x8000_0000
 """In the place of the only checker of a process (FastChecker.claim), which is
 made once the file is read."""
@@ -512,6 +515,19 @@ struct Store(Movable):
     var ll_items: List[UInt32]
     var ll_table: IdTable
 
+    var sh: Int
+    """0, or after share_levels the address of what the processes that share
+    the levels and level lists keep for them: a lock, how many levels, level
+    lists and items of lists there are, each in 8 bytes, and from byte 64 on
+    the levels' table and then the lists', whose slots have an id or 0."""
+    var sh_lmask: Int
+    var sh_llmask: Int
+    var sh_cap: Int
+    """Room for levels, and as much for level lists; four times that for the
+    lists' items."""
+    var sh_own: List[Int]
+    """What the level arrays had before share_levels (lojok.shared.lend)."""
+
     # expressions
     comptime hashes = Hashes()
     comptime masks = Masks()
@@ -578,6 +594,11 @@ struct Store(Movable):
         self.ll_hash = List[UInt32]()
         self.ll_items = List[UInt32]()
         self.ll_table = IdTable(1024)
+        self.sh = 0
+        self.sh_lmask = 0
+        self.sh_llmask = 0
+        self.sh_cap = 0
+        self.sh_own = List[Int]()
         self.cap = 0
         self.limit = 0
         self.owns_nodes = True
@@ -645,6 +666,11 @@ struct Store(Movable):
         self.ll_hash = fork_of.ll_hash.copy()
         self.ll_items = fork_of.ll_items.copy()
         self.ll_table = fork_of.ll_table.copy()
+        self.sh = 0
+        self.sh_lmask = 0
+        self.sh_llmask = 0
+        self.sh_cap = 0
+        self.sh_own = List[Int]()
         self.loading = False
         self.num_reps = fork_of.num_reps
         self.cp_tab = Pointer[UInt64, MutUntrackedOrigin].unsafe_dangling()
@@ -832,6 +858,8 @@ struct Store(Movable):
             h = mix(mix(h, UInt64(self.l_hash.unsafe_get(Int(a)))), UInt64(self.l_hash.unsafe_get(Int(b))))
             has_param = self.l_has_param.unsafe_get(Int(a)) or self.l_has_param.unsafe_get(Int(b))
         var hash = fold(h)
+        if self.sh != 0:
+            return self._shared_level(kind, a, b, hash, has_param)
         if self.l_table.needs_grow():
             self._grow_levels()
         var t = Pointer(to=self.l_table)
@@ -869,6 +897,105 @@ struct Store(Movable):
         t.count = len(self.l_kind) - 1
         self.l_table = t^
 
+    @always_inline
+    def _is_level(self, id: UInt32, kind: UInt8, a: UInt32, b: UInt32, hash: UInt32) -> Bool:
+        return (
+            self.l_hash.unsafe_get(Int(id)) == hash
+            and self.l_kind.unsafe_get(Int(id)) == kind
+            and self.l_a.unsafe_get(Int(id)) == a
+            and self.l_b.unsafe_get(Int(id)) == b
+        )
+
+    @no_inline
+    def _shared_level(mut self, kind: UInt8, a: UInt32, b: UInt32, hash: UInt32, has_param: Bool) -> UInt32:
+        """level() when processes share the levels. A slot of the table gets
+        its level once, after all of the level is written, and never changes,
+        so looking one up takes no lock; adding one does."""
+        var t = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=self.sh + 64)
+        var slot = Int(hash) & self.sh_lmask
+        while True:
+            var id = t[unsafe_offset=slot]
+            if id == 0:
+                break
+            if self._is_level(id, kind, a, b, hash):
+                return id
+            slot = (slot + 1) & self.sh_lmask
+        lock(self.sh)
+        # another process may have added it since, here or further on
+        while True:
+            var id = Atomic[UInt32].load(t.unsafe_offset(slot))
+            if id == 0:
+                break
+            if self._is_level(id, kind, a, b, hash):
+                unlock(self.sh)
+                return id
+            slot = (slot + 1) & self.sh_lmask
+        var n = u64_at(self.sh + 8)
+        var lid = Int(n[])
+        if lid >= self.sh_cap:
+            _shared_full()
+        self.l_kind.unsafe_set(lid, kind)
+        self.l_a.unsafe_set(lid, a)
+        self.l_b.unsafe_set(lid, b)
+        self.l_hash.unsafe_set(lid, hash)
+        self.l_has_param.unsafe_set(lid, has_param)
+        self.l_norm.unsafe_set(lid, NONE)
+        n[] = UInt64(lid + 1)
+        Atomic[UInt32].store(t.unsafe_offset(slot), UInt32(lid))
+        unlock(self.sh)
+        return UInt32(lid)
+
+    def share_levels(mut self) raises:
+        """Move the levels and the level lists to memory that the processes
+        which this one starts by fork share, so that each of them can add some
+        and all give the same one the same id. Their number has a limit then,
+        and a process that meets it ends (see _shared_full)."""
+        var nl = len(self.l_kind)
+        var nll = len(self.ll_off)
+        var ni = len(self.ll_items)
+        var cap = max(SHARED_LEVELS, max(4 * max(nl, nll), ni))
+        var lt = 1
+        while lt < 2 * cap:
+            lt *= 2
+        var llt = lt
+        var sh = share(64 + 4 * (lt + llt), lazy=True)
+        try:
+            lend(self.l_kind, cap, self.sh_own)
+            lend(self.l_a, cap, self.sh_own)
+            lend(self.l_b, cap, self.sh_own)
+            lend(self.l_hash, cap, self.sh_own)
+            lend(self.l_has_param, cap, self.sh_own)
+            lend(self.l_norm, cap, self.sh_own)
+            lend(self.ll_off, cap, self.sh_own)
+            lend(self.ll_len, cap, self.sh_own)
+            lend(self.ll_hash, cap, self.sh_own)
+            lend(self.ll_items, 4 * cap, self.sh_own)
+        except e:
+            self._take_back()
+            release(sh, 64 + 4 * (lt + llt))
+            raise e^
+        self.sh = sh
+        self.sh_cap = cap
+        self.sh_lmask = lt - 1
+        self.sh_llmask = llt - 1
+        u64_at(self.sh + 8)[] = UInt64(nl)
+        u64_at(self.sh + 16)[] = UInt64(nll)
+        u64_at(self.sh + 24)[] = UInt64(ni)
+        var t = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=self.sh + 64)
+        for id in range(1, nl):
+            var slot = Int(self.l_hash.unsafe_get(id)) & self.sh_lmask
+            while t[unsafe_offset=slot] != 0:
+                slot = (slot + 1) & self.sh_lmask
+            t[unsafe_offset=slot] = UInt32(id)
+        t = t.unsafe_offset(lt)
+        for id in range(1, nll):
+            var slot = Int(self.ll_hash.unsafe_get(id)) & self.sh_llmask
+            while t[unsafe_offset=slot] != 0:
+                slot = (slot + 1) & self.sh_llmask
+            t[unsafe_offset=slot] = UInt32(id)
+        # needs_grow() from now on
+        self.ll_table.count = self.ll_table.mask + 1
+
     # ------------------------------------------------------------------
     # level lists
 
@@ -888,7 +1015,7 @@ struct Store(Movable):
     def level_list_at(mut self, items: Pointer[UInt32, MutUntrackedOrigin], n: Int, hash: UInt32) -> UInt32:
         """The list of the n > 0 levels at items, which have that hash."""
         if self.ll_table.needs_grow():
-            self._grow_level_lists()
+            self._grow_level_lists(items, n, hash)
         var t = Pointer(to=self.ll_table)
         var slot = Int(hash) & t[].mask
         while True:
@@ -917,7 +1044,64 @@ struct Store(Movable):
         self.ll_table.count += 1
         return lid
 
-    def _grow_level_lists(mut self):
+    @always_inline
+    def _is_level_list(self, id: UInt32, items: Pointer[UInt32, MutUntrackedOrigin], n: Int, hash: UInt32) -> Bool:
+        if self.ll_hash.unsafe_get(Int(id)) != hash or Int(self.ll_len.unsafe_get(Int(id))) != n:
+            return False
+        var o = Int(self.ll_off.unsafe_get(Int(id)))
+        var i = 0
+        while i < n and self.ll_items.unsafe_get(o + i) == items[unsafe_offset=i]:
+            i += 1
+        return i == n
+
+    @no_inline
+    def _shared_level_list(mut self, items: Pointer[UInt32, MutUntrackedOrigin], n: Int, hash: UInt32) -> UInt32:
+        """level_list_at when processes share the level lists, as
+        _shared_level."""
+        var t = Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=self.sh + 64 + 4 * (self.sh_lmask + 1))
+        var slot = Int(hash) & self.sh_llmask
+        while True:
+            var id = t[unsafe_offset=slot]
+            if id == 0:
+                break
+            if self._is_level_list(id, items, n, hash):
+                return id
+            slot = (slot + 1) & self.sh_llmask
+        lock(self.sh)
+        while True:
+            var id = Atomic[UInt32].load(t.unsafe_offset(slot))
+            if id == 0:
+                break
+            if self._is_level_list(id, items, n, hash):
+                unlock(self.sh)
+                return id
+            slot = (slot + 1) & self.sh_llmask
+        var lists = u64_at(self.sh + 16)
+        var used = u64_at(self.sh + 24)
+        var lid = Int(lists[])
+        var o = Int(used[])
+        if lid >= self.sh_cap or o + n > 4 * self.sh_cap:
+            _shared_full()
+        self.ll_off.unsafe_set(lid, UInt32(o))
+        self.ll_len.unsafe_set(lid, UInt32(n))
+        self.ll_hash.unsafe_set(lid, hash)
+        for i in range(n):
+            self.ll_items.unsafe_set(o + i, items[unsafe_offset=i])
+        lists[] = UInt64(lid + 1)
+        used[] = UInt64(o + n)
+        Atomic[UInt32].store(t.unsafe_offset(slot), UInt32(lid))
+        unlock(self.sh)
+        return UInt32(lid)
+
+    def _grow_level_lists(mut self, items: Pointer[UInt32, MutUntrackedOrigin], n: Int, hash: UInt32):
+        """Make room in the table for the list that level_list_at looks for.
+        When processes share the level lists the table always looks full, and
+        what happens here instead is that the list's first slot gets the id
+        that all of them have for it, where level_list_at then finds it."""
+        if self.sh != 0:
+            var id = self._shared_level_list(items, n, hash)
+            self.ll_table.slots.unsafe_set(Int(hash) & self.ll_table.mask, id)
+            return
         var t = IdTable(self.ll_table.mask + 1)
         for id in range(1, len(self.ll_off)):
             var slot = Int(self.ll_hash.unsafe_get(id)) & t.mask
@@ -938,9 +1122,38 @@ struct Store(Movable):
     # expressions
 
     def __deinit__(deinit self):
+        self._take_back()
         if self.owns_nodes and self.cap > 0:
             release(NODES_AT, node_number(self.cap) * NODE_BYTES)
             self._release_beside()
+
+    def unshare_levels(mut self):
+        """Undo share_levels: the levels and level lists are again those that
+        this process had then, and its own. What the processes added since is
+        lost to it, so nothing it keeps may name one of those."""
+        if self.sh == 0:
+            return
+        self._take_back()
+        release(self.sh, 64 + 4 * (self.sh_lmask + 1 + self.sh_llmask + 1))
+        self.sh = 0
+        # this fills a new table of the next size
+        self.ll_table = IdTable(len(self.ll_off))
+        self._grow_level_lists(Pointer[UInt32, MutUntrackedOrigin].unsafe_dangling(), 0, 0)
+
+    def _take_back(mut self):
+        """The level arrays get their own memory again, those that
+        share_levels gave other memory, in its order."""
+        take_back(self.l_kind, self.sh_own, 0)
+        take_back(self.l_a, self.sh_own, 1)
+        take_back(self.l_b, self.sh_own, 2)
+        take_back(self.l_hash, self.sh_own, 3)
+        take_back(self.l_has_param, self.sh_own, 4)
+        take_back(self.l_norm, self.sh_own, 5)
+        take_back(self.ll_off, self.sh_own, 6)
+        take_back(self.ll_len, self.sh_own, 7)
+        take_back(self.ll_hash, self.sh_own, 8)
+        take_back(self.ll_items, self.sh_own, 9)
+        self.sh_own.clear()
 
     def leave_nodes(mut self):
         """Leave the nodes' place to another Store of the same capacity,
@@ -1402,3 +1615,11 @@ struct Store(Movable):
         n += len(self.l_kind) * 14 + len(self.ll_items) * 4 + len(self.ll_off) * 12
         n += len(self.nat_limbs) * 8 + len(self.str_bytes)
         return n
+
+
+@no_inline
+def _shared_full():
+    """End a process for which what it shares with the others has no room
+    left. Whoever started it then decides the file in another way."""
+    print("resource: no room left in shared memory")
+    leave(1)

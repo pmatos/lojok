@@ -474,6 +474,136 @@ values, closures, argument lists and environments of the session), 0.16 GB of
 records of names, 0.15 GB of tables that find equal records, 0.03 GB of other
 memory.
 
+### One set of values (2026-12-28)
+
+Eight processes repeat each other's work: on one thread, the eight processes'
+sessions and cache sizes alone cost 4.8 G of mathlib's 40.7 G of checking, and
+the split itself another 2.1 G. A first step against that is in the code and
+**off by default**: with `LOJOK_SHARE=1` and more than four processes, the
+processes have one set of values. It is off because it does not pay yet; the
+numbers and the reason are at the end.
+
+**What is shared.** The values, argument lists, closures, suspended terms and
+environments, and the tables that find equal ones, lie in memory that is mapped
+before the processes start (`MAP_SHARED`, at `SH_AT`), so every process has
+them at the same addresses and one id means one record everywhere. Since values
+hold their ids, the locals, the substitutions of levels, the number literals
+and the store's levels and lists of levels are shared as well
+(`Store.share_levels`). The caches stay private, and so does all else of a
+checker. The checker for it is `FastChecker[False, True, FORKED, True]`; the
+other checkers are compiled without any of this.
+
+**Making a record.** A process takes ids in pieces of 1,024 from a shared
+counter (`_take`), writes a record whole at an id of its own, and then puts the
+id into the table's slot with one compare-and-swap (`take_word`). If another
+process was first with an equal record, it takes that id and uses its own
+place for the next record. A slot never changes once it has an id, so looking
+one up takes no lock. The first links of a record (the first closure of an
+environment, the first argument list of a head) are set the same way with
+`take_half`. Locals, level substitutions, number literals and levels are rare,
+and they are added under one lock (`H_LOCK`, a futex) after looking again;
+finding them takes no lock.
+
+**Facts keep flowing forward.** A value's record is structure: any process
+would build the same one, and it says nothing about the environment. What a
+checker finds out about a value does: its weak head normal form, its type, what
+its head unfolds to, the result of a suspended term. Each such fact is one
+64-bit word that holds the result and above it the number of the run that
+found it, inverted, so that untouched memory is "nothing known". A process
+reads the word once (one atomic load) and uses it only if `word < limit`, where
+its limit lets through the runs up to its own (`set_run`). A run is a stretch
+of the order of names that one process checks from its start to its end, and
+a later run has only later items. So a fact serves the item that made it or
+items after it, which is the rule for cached facts, and it costs one
+comparison that the test for "nothing known" needs anyway. Of two facts for
+one word the one of the earlier run stays, since more processes may use it
+(`_note`). When two processes write at the same moment the later one's may
+stay instead; the earlier process then finds nothing that it may use, which
+costs it work and nothing else. The flags that say which locals a value lacks
+and whether it is open are structure and need no run.
+
+**Sessions.** A session ends for all processes together, since they share the
+ids: the process that finds the memory nearly full asks for it (`H_WANT`), each
+process stops at its next safe point (`_gate`, between two items), and when all
+that are alive have stopped, one of them empties the shared memory and the
+tables (`_renew`) and all go on with empty caches. A process that ends says so
+(`retire`). The shared session is 2^25 values (`LOJOK_X_SESSION`): it has to
+hold what eight private ones of 2^22 held together.
+
+**When something goes wrong.** If the memory cannot be had at the start, the
+processes run unshared. If a process ends badly or is killed, the parent stops
+the others and lojok checks again in file order, as for any item that does not
+pass in the processes; nobody waits for a process that is gone. Terms from
+outside the file never reach a shared record: only the file's declarations are
+checked by the processes' fast engine, and `_root` refuses a node made after
+loading.
+
+**Large pages.** Shared memory gets no transparent large pages by itself
+(`shmem_enabled` is `never` on most machines). `madvise(MADV_COLLAPSE)`, Linux
+6.1, makes them where one page of a 2 MiB stretch is present, so the processes
+ask for it one stretch ahead of the records they write and for the tables at
+the start of a session (`collapse`). Without it a run took 52 s instead of 39 s
+on four CPUs. On an older kernel the call fails and nothing else changes.
+
+**The build profile.** A new parameter of the checker renames all of its
+functions, and a function whose shape changed loses its record in the profile
+(LLVM keeps a hash of its control flow with it). Training again moves `-j 1`
+by about 0.4 G, up or down. So the profile is now changed, not replaced:
+`KEEP=OLD scripts/pgo.sh train FILE` trains as before and then keeps every
+record of `OLD` whose function still has the same shape, and takes only the
+others from the training, scaled to the old counts
+(`scripts/keep_profile.py`). The shared checker has records of its own from a
+run of the training with `LOJOK_SHARE=1`. Code that should stay as it was has
+to stay so in the compiler's eyes: the shared variant of a function is a
+`comptime if Self.SH:` branch that returns, in front of the unchanged text.
+
+**Numbers.** Mathlib, instructions by DynamoRIO:
+
+| | main 5e28808 | this version | with `LOJOK_SHARE=1` |
+|---|---:|---:|---:|
+| `-j 1` | 51.28 G | 51.23 G | |
+| `-j 2` | 54.59 G | 54.50 G | |
+| `-j 4` | 56.59 G | 56.60 G | |
+| `-j 8` | 58.85 G | 58.81 G | 59.25 G |
+
+`-j 4` and `-j 8` are means of two runs, the last column of seven (59.23 to
+59.27 G). Built without the profile, sharing saved 1.04 G at `-j 8` (74.23
+against 75.27 G). With the profile it costs 0.44 G. Counted by function, the
+processes with shared values make 50 million values instead of 90 million
+and do 13 to 17% fewer reductions to weak head normal form and unfoldings,
+but only 0.5 to 3% fewer applications and inferences, which are most of the
+work: those are saved by the caches of evaluation and inference, and each
+process still fills its own. Against that, a shared step costs about 5% more
+(a lock-free insert in place of a plain one, a few shared lookups, and
+`zeta` without its shortcut that a value made earlier cannot contain a local
+made later). The memory at the peak is the same, 11.6 GB.
+
+**What is left.** The caches: one set for all processes, with the run inside
+each entry, which is what the sizing expected most of the gain from. The
+shared checker has no verify variant yet (`--verify-*` run on threads, never
+shared), so until then its check is the comparison of verdicts with and
+without sharing over all of `tests/` (`scripts/check_fixtures.sh` has it for
+five processes) and on the large files. `LOJOK_SHARE` becomes the default when
+it lowers `-j 8`.
+
+When the values or a table run full before all processes have reached the
+end of their items, the fast engine gives up on the item it is in and the
+reference engine checks it. It should wait for the next session and try
+again. On mathlib this does not happen.
+
+**A warning about counting.** One counted run of mathlib with sharing had a
+process in which a valid item did not pass, and the restart in file order then
+rejected the file. The likely cause is the tool: DynamoRIO's counting code
+loses a register now and then when all CPUs are busy, and another job ran
+beside that count. Under it lojok's threads compute wrongly often: file order
+at `-j 8` on mathlib gave 275 fast fallbacks and a rejection in one run, and
+a crash with main's build in the next. Without the tool, eighteen runs with
+sharing and the runs in file order, on four CPUs or on one, had no fallback
+at all, and neither had the six counted runs with sharing that followed on a
+quiet machine. So count on a quiet machine, and look at the verdict and at the
+fallbacks
+(`LOJOK_FAST_LOG=1`) of any count that checks on threads.
+
 ## Verification
 
 `scripts/compare_jobs.py` now compares the deterministic `--stats` lines

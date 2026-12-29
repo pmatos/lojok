@@ -76,7 +76,7 @@ These are not negotiable. A false accept is the worst possible outcome.
 - With `-j N` one thread reads the file, as with `-j 1`; `LOJOK_READ=threads` or `--chunk` makes N threads read it, and anything irregular there starts the reading again on one thread.
 - A file with 65,536 items or more is checked in the order of names (`lojok/order.mojo`), in which every item comes after all it uses: at `-j 1` one after the other, at `-j N` by N processes that each take runs of neighbours and go forward only (`_check_forked` in `lojok/check.mojo`). `find_const` finds no declaration whose place in the order has not come yet, whatever the order says. Other files are checked in file order, at `-j N` by threads. If anything does not pass, lojok starts again in file order, so the verdict and the message are always those of file order.
 - Cached facts flow only forward: a cache entry made while checking an item may only serve items that are checked after it, or that item itself.
-- The shared environment is immutable once published. Mutable state is per worker.
+- The shared environment is immutable once published. Mutable state is per worker. The one exception is `LOJOK_SHARE=1`: more than four processes then build one set of values together. A record there is published whole and never changes, and what a checker finds out about a value carries the run that found it, so that the rule above holds for it ([docs/m6-parallel.md](docs/m6-parallel.md), "One set of values"). Anything new that processes share has to say how it keeps that rule.
 - `ulimit -s` only sets the main thread's stack. Worker threads need an explicit stack size.
 - Every parallel feature has a `-j 1` mode, and CI compares verdicts between `-j 1` and `-j N`.
 
@@ -116,6 +116,7 @@ LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quoti
 LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
 scripts/pgo.sh build [OUT]          # profile-guided build for this processor, AVX-512 or x86-64-v3 (arena-build.sh does this)
 scripts/pgo-train.sh                # retrain the profiles in pgo/ with nixpkgs' LLVM 23 (D7), in Docker
+KEEP=1 scripts/pgo-train.sh         # the same, but unchanged functions keep their counts: `-j 1` then stays where it was
 build/lojok --prelude-digests FILE  # digests of the file's native operations
 scripts/test_nat.py                 # big-number arithmetic vs Python's integers
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
@@ -141,6 +142,7 @@ scripts/compare_jobs.py [PATH...]   # -j 1 vs -j N verdicts, dumps and --stats c
 scripts/compare_orders.py [PATH...] # the order of names vs file order: verdicts and messages
 LOJOK_ORDER=file build/lojok FILE   # check in file order; `names` forces the order of names on small files
 LOJOK_READ=threads build/lojok -j N FILE  # read with N threads too: faster, more instructions (docs/m6-parallel.md, "One reader")
+LOJOK_SHARE=1 build/lojok -j 8 FILE # more than four processes build one set of values; off by default (docs/m6-parallel.md, "One set of values")
 scripts/hunt.py --seconds 60 --seed N  # new files on which lojok and Lean disagree, cut down; docs/m8-hunting.md
 scripts/hunt_proofs.py --seconds 60 # the same with changed theorems of Lean's library
 scripts/hunt_arena.py               # the arena's small tests as they are today, open pull requests included

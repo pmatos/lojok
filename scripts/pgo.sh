@@ -2,7 +2,9 @@
 # Profile-guided build of lojok through LLVM IR. Mojo has no PGO flag, so
 # Mojo emits unoptimised IR and LLVM's opt and llc optimise it with a profile.
 #   scripts/pgo.sh build [OUT]      optimise with the profile for TARGET
-#   scripts/pgo.sh train FILE...    rebuild that profile from runs on FILEs
+#   scripts/pgo.sh train FILE...    rebuild that profile from runs on FILEs;
+#                                   with KEEP=PROFILE, only for the functions
+#                                   that PROFILE has no counts for
 #   scripts/pgo.sh target           say which TARGET this processor gets
 # TARGET is avx512 or v3; without it, avx512 on a processor that has all of
 # the features below. The profiles are pgo/avx512.profdata.gz and, for v3,
@@ -12,7 +14,7 @@
 # Both modes need opt and llc; train also needs clang with its profile
 # runtime (CLANG, default clang) and llvm-profdata, all of one LLVM version.
 # The profile only matches IR from the same source and Mojo nightly: run
-# train after changing either.
+# train after changing either. PGO_WORK=DIR keeps the intermediate files there.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -44,7 +46,13 @@ esac
 [[ "$mode" != target ]] || { echo "$target"; exit; }
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+if [[ -n "${PGO_WORK:-}" ]]; then
+  rmdir "$work"
+  work="$PGO_WORK"
+  mkdir -p "$work"
+else
+  trap 'rm -rf "$work"' EXIT
+fi
 uv sync --frozen --quiet
 lib="$(.venv/bin/python -c 'import modular, os; print(os.path.join(list(modular.__path__)[0], "lib"))')"
 [[ "$mode" != train ]] || MOJO_FLAGS="${MOJO_FLAGS:-} -D LOJOK_TRAINING=1"
@@ -143,11 +151,13 @@ case "$mode" in
         # LOJOK_READ=threads does. With %m all processes of a run write one file.
         # The processes' checker comes in three sizes; the one of more than
         # four processes is trained, and share_profile.py gives its counts to
-        # the others.
-        for order in names file; do
+        # the others. That one shares its values among the processes unless
+        # it can't, and both ways are code of their own.
+        for run in names:1 names:0 file:1; do
+          order="${run%:*}"
           LLVM_PROFILE_FILE="$work/par-$2-%m.profraw" MODULAR_THREAD_BUSY_WAIT_US=0 LOJOK_ORDER="$order" \
             LOJOK_READ="$([[ $order == file ]] && echo threads || echo one)" LOJOK_X_LESS=3 \
-            "$1" -j 4 "$f" > /dev/null
+            LOJOK_SHARE="${run#*:}" "$1" -j 4 "$f" > /dev/null
         done
       done
     }
@@ -163,6 +173,18 @@ case "$mode" in
       for f in "$work/$prefix"-*.profraw; do one+=("-weighted-input=20,$f"); done
       llvm-profdata merge -o "$out" "$@" "${one[@]}" "-weighted-input=5,$work/own.profdata" "$work/shared.profdata"
     }
+    # With KEEP, only the functions that changed since the profile KEEP was
+    # trained get new counts (keep_profile.py).
+    keep() {  # keep PROFILE
+      [[ -n "${KEEP:-}" ]] || return 0
+      local old="$KEEP"
+      if [[ "$old" == *.gz ]]; then
+        gzip -dc "$old" > "$work/keep.profdata"
+        old="$work/keep.profdata"
+      fi
+      .venv/bin/python scripts/keep_profile.py "$old" "$1" "$work/kept.profdata"
+      mv "$work/kept.profdata" "$1"
+    }
     # threads that count in the same place at the same time lose no counts
     gen=(-instrprof-atomic-counter-update-all)
     files=("$@")
@@ -170,12 +192,15 @@ case "$mode" in
     "${CLANG:-clang}" -fprofile-generate "$work/gen.o" "${link[@]}" -o "$work/lojok-gen"
     runs "$work/lojok-gen" run
     profiles run "$work/stage1.profdata"
+    keep "$work/stage1.profdata"
     compile "$work/lojok.ll" "$work/cs.o" -pgo-kind=pgo-instr-use-pipeline -profile-file="$work/stage1.profdata" \
       -cspgo-kind=cspgo-instr-gen-pipeline -cs-profilegen-file="$work/cs-%p.profraw" "${gen[@]}"
     "${CLANG:-clang}" -fprofile-generate "$work/cs.o" "${link[@]}" -o "$work/lojok-cs"
     runs "$work/lojok-cs" cs
     mkdir -p pgo
-    profiles cs "$work/trained.profdata" "$work/stage1.profdata"
+    profiles cs "$work/stage2.profdata"
+    keep "$work/stage2.profdata"
+    llvm-profdata merge -o "$work/trained.profdata" "$work/stage1.profdata" "$work/stage2.profdata"
     .venv/bin/python scripts/share_profile.py "$work/trained.profdata" "$work/new.profdata"
     if [[ "$profile" == *.gz ]]; then
       gzip -9nc "$work/new.profdata" > "$profile"

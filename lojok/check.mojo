@@ -1224,6 +1224,20 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     FastChecker[False, True, FORKED].vacate()
     var w = min(processes, PROCESSES)
     tc.less = forked_less(w)
+    if tc.less == FORKED and env_int("LOJOK_SHARE", 0) != 0:
+        # more than four can have one set of values, if the memory for it
+        # can be had (docs/m6-parallel.md, "One set of values")
+        try:
+            s[].share_levels()
+            tc.shared = True
+            FastChecker[False, True, FORKED, True].share(w)
+        except:
+            if tc.shared:
+                FastChecker[False, True, FORKED, True].unshare()
+                s[].unshare_levels()
+            tc.shared = False
+        if tc.fast_log and tc.shared:
+            print("values are shared")
     var runs = _task_runs(len(order), w, FORKED_RUN)
     var shared = share(64 + 8 * _COUNTS * w)
     var next = I64Ptr(unsafe_from_address=shared)
@@ -1236,7 +1250,9 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
             var ok = False
             try:
                 res = CheckResult()
-                if tc.less == FORKED:
+                if tc.shared:
+                    ok = _forked_runs[FORKED, True](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
+                elif tc.less == FORKED:
                     ok = _forked_runs[FORKED](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
                 elif tc.less == 2:
                     ok = _forked_runs[2](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
@@ -1258,6 +1274,8 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
                 _ = pids.pop(k)
                 break
     if not good:
+        if tc.fast_log:
+            print("a process did not pass")
         for pid in pids:
             kill(pid)
         for _ in range(len(pids)):
@@ -1268,6 +1286,8 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     for p in range(w):
         _take_counts(res, counts.unsafe_offset(_COUNTS * p), t3)
     release(shared, 64 + 8 * _COUNTS * w)
+    # no process is left to share them with
+    s[].unshare_levels()
     env[].block_ok = block_ok^
     tc.quot_init = quot
     var r = _finish(res^, s, env, tc, block_status, quot_status, True, False, failures)
@@ -1276,21 +1296,25 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     return r^
 
 
-def _forked_runs[LESS: Int](
+def _forked_runs[LESS: Int, SH: Bool = False](
     s: SPtr, env: EPtr, mut tc: TypeChecker, at: TPtr, processes: Int, order: List[UInt32], runs: List[Int],
     block_ok: List[Bool], quot: Bool, next: I64Ptr, mut res: CheckResult,
 ) raises -> Bool:
     """_check_runs with a new checker for one of that many processes, whose
-    caches are 2^LESS times smaller than those of a single process."""
-    tc.fast = Int(FastChecker[False, True, LESS].place(at, processes))
-    var ok = _check_runs[LESS](s, env, tc, order, runs, block_ok, quot, next, res)
+    caches are 2^LESS times smaller than those of a single process. With SH
+    its values are those of all the processes."""
+    tc.fast = Int(FastChecker[False, True, LESS, SH].place(at, processes))
+    var ok = _check_runs[LESS, SH](s, env, tc, order, runs, block_ok, quot, next, res)
     if tc.fast_log:
-        FastChecker[False, True, LESS].named(tc.fast)[].report()
+        FastChecker[False, True, LESS, SH].named(tc.fast)[].report()
+    comptime if SH:
+        if ok:
+            FastChecker[False, True, LESS, SH].retire()
     return ok
 
 
 @no_inline
-def _check_runs[LESS: Int](
+def _check_runs[LESS: Int, SH: Bool = False](
     s: SPtr, env: EPtr, mut tc: TypeChecker, order: List[UInt32], runs: List[Int], block_ok: List[Bool], quot: Bool,
     next: I64Ptr, mut res: CheckResult,
 ) raises -> Bool:
@@ -1302,6 +1326,8 @@ def _check_runs[LESS: Int](
         var q = Int(Atomic[Int64].fetch_add(next, 1))
         if q >= len(runs) - 1:
             return True
+        comptime if SH:
+            FastChecker[False, True, LESS, SH].named(tc.fast)[].set_run(q)
         for k in range(at, runs[q + 1]):
             var i = Int(order[k])
             ref d = env[].decls.unsafe_get(i)
@@ -1312,7 +1338,7 @@ def _check_runs[LESS: Int](
                 continue
             if d.kind == D_QUOT:
                 tc.quot_init = quot
-            elif k >= runs[q] and not _accept_plain[False, LESS](tc, i, res):
+            elif k >= runs[q] and not _accept_plain[False, LESS, SH](tc, i, res):
                 var c = d
                 var o = _check_item(tc, i, i + 1, c, False)
                 if o.status != OK:
@@ -1351,13 +1377,13 @@ def _take_counts(mut res: CheckResult, of: I64Ptr, end: Int):
 
 @always_inline
 def _accept_plain[
-    V: Bool, LESS: Int = 0
+    V: Bool, LESS: Int = 0, SH: Bool = False
 ](mut tc: TypeChecker, i: Int, mut res: CheckResult) raises -> Bool:
     """What _check_item and _absorb do for a definition, a theorem, an axiom
     or an opaque constant that the fast engine accepts, without copies of the
     record. False when the usual way has to decide."""
     var s = tc.s
-    var fc = FastChecker[V, True, LESS].named(tc.fast)
+    var fc = FastChecker[V, True, LESS, SH].named(tc.fast)
     var at = Pointer[Decl, MutUntrackedOrigin](unsafe_from_address=Int(tc.env[].decls.unsafe_ptr().unsafe_offset(i)))
     ref d = at[]
     comptime assert D_AXIOM == 0 and D_DEF == 1 and D_THM == 2 and D_OPAQUE == 3

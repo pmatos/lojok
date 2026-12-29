@@ -155,12 +155,64 @@ def restart(setting: String = String()):
 comptime _MAP_SHARED_ANON = 0x01 | 0x20
 
 
-def share(bytes: Int) raises -> Int:
-    """Zeroed memory that this process shares with those it starts by fork."""
-    var addr = syscall(Sys.MMAP, 0, bytes, _PROT_RW, _MAP_SHARED_ANON, -1)
+def share(bytes: Int, lazy: Bool = False) raises -> Int:
+    """Zeroed memory that this process shares with those it starts by fork.
+    With `lazy` it may be far more than is ever used."""
+    var addr = syscall(Sys.MMAP, 0, bytes, _PROT_RW, _MAP_SHARED_ANON | (0x4000 if lazy else 0), -1)
     if addr < 0:
         raise Error("resource: cannot reserve memory")
     return addr
+
+
+comptime _MAP_FIXED = 0x10
+comptime _MADV_REMOVE = 9
+
+
+def share_at(at: Int, bytes: Int, replace: Bool) raises:
+    """share at a given address, of which pages cost memory only once they are
+    touched. With `replace` it takes the place of what is mapped there."""
+    var flags = _MAP_SHARED_ANON | 0x4000 | (_MAP_FIXED if replace else _MAP_FIXED_NOREPLACE)
+    if syscall(Sys.MMAP, at, bytes, _PROT_RW, flags, -1) != at:
+        raise Error("resource: cannot reserve memory")
+
+
+def unshare_at(at: Int, bytes: Int) raises:
+    """Undo share_at with `replace`: memory of this process alone, as
+    reserve_at gives it, takes the place of what is mapped there."""
+    if syscall(Sys.MMAP, at, bytes, _PROT_RW, _MAP_ANON_NORESERVE | _MAP_FIXED, -1) != at:
+        raise Error("resource: cannot reserve memory")
+    if bytes >= (1 << 21):
+        _ = syscall(Sys.MADVISE, at, bytes, _MADV_HUGEPAGE)
+
+
+def clear_shared(addr: Int, bytes: Int):
+    """Empty pages of share_at: every process reads zeros there again."""
+    if syscall(Sys.MADVISE, addr, bytes, _MADV_REMOVE) != 0:
+        print("resource: cannot clear memory")
+        exit(3)
+
+
+comptime _MADV_COLLAPSE = 25
+
+
+def collapse(addr: Int, bytes: Int):
+    """Ask for whole 2 MB of share_at memory, each with a page in use, as
+    one page each, for every process that has them: a page fault then brings
+    2 MB and not 4 KB. The kernel gives such memory no large pages by itself
+    (shmem_enabled), and before Linux 6.1 it does not know this call; then
+    the memory works the same."""
+    _ = syscall(Sys.MADVISE, addr, bytes, _MADV_COLLAPSE)
+
+
+def sleep_while(addr: Int, value: UInt32):
+    """Sleep while the 32-bit word at addr, in memory of share, holds value,
+    until wake is called for it. It may return before that."""
+    _ = syscall(Sys.FUTEX, addr, 0, Int(value), 0)
+
+
+def wake(addr: Int, n: Int):
+    """Wake up to n of the processes that sleep_while made sleep for addr."""
+    _ = syscall(Sys.FUTEX, addr, 1, n)
 
 
 comptime _SIGCHLD = 17

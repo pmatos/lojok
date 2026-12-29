@@ -8,7 +8,8 @@ than those of a single process, LESS being 1, 2 or 3 by their number
 (forked_less in lojok/fast.mojo). The three are the same code with other sizes,
 so one of them is trained, the smallest (`LOJOK_X_LESS=3`, see pgo.sh), and its
 counts are written here under the names of the other two as well. A function
-that has no counts would be compiled as code that never runs.
+that has no counts would be compiled as code that never runs. Only the trained
+size has the code that shares its values (`SH=true`), which is not copied.
 
 Needs llvm-profdata of the LLVM that reads the profile.
 """
@@ -52,7 +53,7 @@ def shared(text):
     out = [r for r in recs if not any(size(o).search(r[0]) for o in OTHERS)]
     copies = 0
     for r in recs:
-        if size(TRAINED).search(r[0]):
+        if size(TRAINED).search(r[0]) and ",SH=true" not in r[0]:
             for o in OTHERS:
                 out.append([size(TRAINED).sub(f",LESS={o}", r[0])] + r[1:])
                 copies += 1
