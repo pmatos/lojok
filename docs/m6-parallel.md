@@ -578,13 +578,54 @@ process still fills its own. Against that, a shared step costs about 5% more
 `zeta` without its shortcut that a value made earlier cannot contain a local
 made later). The memory at the peak is the same, 11.6 GB.
 
-**What is left.** The caches: one set for all processes, with the run inside
-each entry, which is what the sizing expected most of the gain from. The
-shared checker has no verify variant yet (`--verify-*` run on threads, never
-shared), so until then its check is the comparison of verdicts with and
-without sharing over all of `tests/` (`scripts/check_fixtures.sh` has it for
-five processes) and on the large files. `LOJOK_SHARE` becomes the default when
-it lowers `-j 8`.
+**Shared caches were measured and not built (2026-12-29).** The caches of
+evaluation (`evtab`), of inference (`inftab`) and of terms by the values of
+their variables (`wtab`) were put into shared memory at the size of one
+process, with no rule for the facts and no care for two processes at one
+entry. That is not sound; it shows the most that sharing them can give.
+Mathlib at `-j 8`, each build with a profile trained for it, two counts
+each:
+
+| | instructions |
+|---|---:|
+| main 5e28808 | 58.85 G |
+| values shared (`LOJOK_SHARE=1`) | 59.25 G |
+| and `evtab`, `inftab` | 58.77 G |
+| and `wtab` | 57.90 G |
+| and all three | 56.85 G |
+| `wtab` with a version in each entry | 60.24 G |
+| a second `wtab` for the bodies of applied functions only | 59.84 G |
+
+So all three together give 2.0 G, and most of it needs `wtab`, whose entry
+is 64 bytes. A shared run of mathlib has two sessions, so an entry is
+overwritten many times and cannot be written once and left alone. An entry
+that a process may overwrite while another reads it has to be read whole or
+not at all. x86 promises that only for an aligned move of 16 bytes, so
+`evtab` needs a vector load and two extractions where it now compares in
+memory (3 instructions more for a hit, 2 for a miss), `inftab` needs a key
+of 96 bits first, and `wtab` needs a version that is read before and after
+the entry and a locked instruction for each write (at least 1 more for a
+lookup, 3 for a hit, 6 for a write). The three caches have some 450 million
+lookups and 200 million writes (counted without sharing), so by this
+estimate exactness costs about 1.6 G of the 2.0 G. The one protocol that was
+built and counted, the version for `wtab` written with assembly that the
+compiler has to treat as a call, cost 2.3 G. Asking a shared table only
+where a function is applied costs a lookup there each time and finds too
+little.
+
+Besides the protocol, serving a fact to an item that comes before the one
+that found it needs two things that were read but not built. Literals and
+the quotient become usable at a fixed record (`_literals_end`), and the type
+of a literal is cached, so the items before that record would have to be
+checked before the processes share anything. And the order of names would
+carry the soundness that `find_const` carries now.
+
+**What is left.** The shared checker has no verify variant (`--verify-*` run
+on threads, never shared), so its check is the comparison of verdicts with
+and without sharing over all of `tests/` (`scripts/check_fixtures.sh` has it
+for five processes) and on the large files. `LOJOK_SHARE` stays off: by
+itself it costs 0.4 G, and the caches that would repay it cannot be shared
+exactly for less than they give.
 
 When the values or a table run full before all processes have reached the
 end of their items, the fast engine gives up on the item it is in and the
