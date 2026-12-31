@@ -88,6 +88,17 @@ def new_node[by: Int](base: Int) -> UInt32:
         return inlined_assembly["leal 4(${1:q}), $0", UInt32, constraints="=r,r", has_side_effect=False](base)
 
 
+comptime BEHIND = (
+    CompilationTarget.has_avx512f()
+    and CompilationTarget._has_feature["avx512vl"]()
+    and CompilationTarget._has_feature["avx512vbmi"]()
+    and CompilationTarget._has_feature["avx512bw"]()
+    and CompilationTarget._has_feature["avx512dq"]()
+    and CompilationTarget._has_feature["bmi2"]()
+)
+"""Whether a first node may have no place in the table: with the features
+that run512 needs, by which the loader then reads (lines.RUN512)."""
+
 comptime _LOOKS = 3
 """How many places of its own a node has in a table with NEAR."""
 
@@ -151,6 +162,8 @@ struct CopyTable[NEAR: Bool = False](TrivialRegisterPassable):
         # parts would take a register.
         if self._node(h)[] == 0:
             var e = new_node[by](base)
+            comptime if BEHIND and not Self.NEAR:
+                e = self._behind(e, pa, pb)
             self._put(h, e, pa, pb)
             return e
         while True:
@@ -159,8 +172,46 @@ struct CopyTable[NEAR: Bool = False](TrivialRegisterPassable):
                 return self._node(h)[]
             if self._node(h)[] == 0:
                 var e = new_node[by](base)
+                comptime if BEHIND and not Self.NEAR:
+                    e = self._behind(e, pa, pb)
                 self._put(h, e, pa, pb)
                 return e
+
+    @no_inline
+    def _behind(self, e: UInt32, pa: UInt64, pb: UInt64) -> UInt32:
+        """The first node with the parts of e, which have no place: run512
+        gives none to a node that comes right after an operand which is its
+        own first node, as no earlier node can be a copy of it. So a first
+        node without a place lies right after the later one of the operands'
+        first nodes, and that node is looked at here. Returns e if it is no
+        copy."""
+        var kind = pa & _PROJ
+        if kind == _PROJ:
+            return e
+        var c = Int(max(pa & ~_PROJ, pb) >> 32) + NODE_STEP
+        if c >= Int(e):
+            return e
+        var m = Masks()[unsafe_offset=c]
+        if Int64(m) <= 0:
+            return e
+        var words = node_ptr().unsafe_offset(c).unsafe_bitcast[UInt64]()
+        var w0 = words[unsafe_offset=0]
+        var kd = UInt32(w0) & KIND_BITS
+        var qa = _part(Int(w0 >> 32), m)
+        var b = Int(UInt32(words[unsafe_offset=1]))
+        var qb: UInt64
+        if kind == 0:
+            if kd != E_APP:
+                return e
+            qb = _part(b, m)
+        else:
+            if kd != UInt32(E_LAM if kind == _LAM else E_PI):
+                return e
+            qa |= kind
+            qb = _part(b, (m << 1) | 1)
+        if qa != pa or qb != pb:
+            return e
+        return Reps()[unsafe_offset=c]
 
     @always_inline
     def _put(self, h: UInt64, e: UInt32, pa: UInt64, pb: UInt64):

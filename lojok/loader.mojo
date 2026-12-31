@@ -39,10 +39,12 @@ comptime _DROP_BYTES = 64 * 1024 * 1024
 from lojok.json import JsonDoc, unescape, utf8_valid, T_OBJ
 from lojok.level import SPtr
 from lojok.lines import (
-    HAS512, Apps, Binders, Head, LamTypes, PiTypes, fit_tables, line_tables, constant, FIRSTS, STEPS, opaque,
+    HAS512, RUN512, Apps, Binders, Head, LamTypes, PiTypes, fit_tables, line_tables, constant, FIRSTS, STEPS, opaque,
     NameNumber, name_tables, APP1, APP2, ONE_APP, LAM, LAM_TYPE, PI, PI_TYPE,
+    shape_tables, S_P, S_N, S_PARTS, S_MASK, S_NEW, S_DUE,
 )
 from lojok.order import ItemKeys, KEYS_END
+from lojok.run512 import run512
 from lojok.store import (
     mix, key_ptr, node_ptr, NODES_AT, FIRST_NODE, NODE_STEP, node_id, node_number,
     BIG_NUM,
@@ -1028,6 +1030,11 @@ struct Parser[PAR: Bool](Movable):
     _HUNDRED is added too, unless it ends in 000."""
     var layouts: List[Bytes32]
     """line_tables for ids of id_len digits. Chunks use LineTables instead."""
+    var shapes: List[UInt8]
+    """shape_tables for the nodes from shape_from up to shape_to, or
+    nothing."""
+    var shape_from: Int
+    var shape_to: Int
     var in_text: Bytes32
     """How a name line starts whose id is in_of: `{"in":`, the id and
     `,"str":{"pre":`. str_mask covers that."""
@@ -1129,6 +1136,9 @@ struct Parser[PAR: Bool](Movable):
         self.big_mode = False
         self.id_of = 0
         self.ie_text = 0
+        self.shapes = List[UInt8]()
+        self.shape_from = 0
+        self.shape_to = 0
         self.layouts = List[Bytes32]()
         self.in_text = 0
         self.in_num = 0
@@ -1568,7 +1578,6 @@ struct Parser[PAR: Bool](Movable):
     @no_inline
     def _spell_ie(mut self, v: UInt64):
         """Spell out v, from 10 up, as the end of an app line."""
-        var t = SIMD[DType.uint8, 32](0)
         var n = 1
         var pow = UInt64(10)
         while v >= pow:
@@ -1580,16 +1589,28 @@ struct Parser[PAR: Bool](Movable):
             self.id_len = n
             return
         var s = 9 - n
-        var before = '},"ie":'.as_bytes()
-        for i in range(len(before)):
-            t[s + i] = before[i]
-        for i in range(n):
-            pow //= 10
-            t[s + 7 + i] = UInt8(48 + v // pow % 10)
-        var after = '}\n{"app":{"arg":'.as_bytes()
-        for i in range(len(after)):
-            t[16 + i] = after[i]
-        self.ie_text = t
+        # as four words: the digits end the second, with `},"ie":` before
+        # them
+        comptime BEFORE = _pat64['},"ie":']()
+        # the last 8 digits, the first one in the lowest byte: two numbers
+        # of 4 digits side by side, each split into two of 2, and these
+        # into digits
+        var top = v // 100_000_000
+        var low = v - top * 100_000_000
+        var hi = low // 10_000 | (low % 10_000) << 32
+        var tens = ((hi * 10486) >> 20) & 0x0000_007F_0000_007F
+        hi = tens | (hi - tens * 100) << 16
+        tens = ((hi * 103) >> 10) & 0x000F_000F_000F_000F
+        hi = (tens | (hi - tens * 10) << 8) + 0x3030_3030_3030_3030
+        var lo = UInt64(0)
+        if n == 9:
+            lo = BEFORE | (48 + top) << 56
+        else:
+            if s < 8:
+                lo = BEFORE << UInt64(8 * s)
+            hi = hi >> UInt64(8 * (s - 1)) << UInt64(8 * (s - 1)) | BEFORE >> UInt64(64 - 8 * s)
+        self.ie_text = bitcast[DType.uint8, 32](
+            SIMD[DType.uint64, 4](lo, hi, _pat64['}\n{"app"'](), _pat64[':{"arg":']()))
         self.ten = node_id(Int(v - v % 10 + 10))
         self.hundred = node_id(Int(v - v % 100 + 100))
         if n != self.id_len:
@@ -1636,6 +1657,7 @@ struct Parser[PAR: Bool](Movable):
         if self.id_of != UInt64(next):
             if self.id_of + 1 == UInt64(next) and next % 10 != 0:
                 self.ie_text += _ONE
+                self.id_of = UInt64(next)
             else:
                 self._spell_ie(UInt64(next))
         if st.cp_done < node_id(next):
@@ -1649,7 +1671,13 @@ struct Parser[PAR: Bool](Movable):
         var runs = stop - 1200
         while pos <= stop:
             var q = pos
-            comptime if _LAYOUTS:
+            comptime if RUN512 and not Self.PAR:
+                if pos <= runs:
+                    # it ends in front of a line that is not for it, which
+                    # is read below at once
+                    q = self._lines512(pos, runs, next)
+                    pos = q
+            elif _LAYOUTS:
                 if pos <= runs:
                     # Ids of up to 4 digits do not need LONG, but without
                     # them no small file would give it a profile.
@@ -1665,6 +1693,9 @@ struct Parser[PAR: Bool](Movable):
                         q = self._term_lines[False, False](pos, runs, next)
             if q == pos:
                 var c = p.unsafe_offset(pos).unsafe_bitcast[UInt32]()[]
+                comptime if RUN512 and not Self.PAR:
+                    if c != _pat32['{"th']() and c != _pat32['{"de']():
+                        self._text(next)
                 if c == _pat32['{"co']():
                     q = self._const_line(pos, node_id(next), self.ie_text)
                 elif c == _pat32['{"ap']():
@@ -1694,6 +1725,7 @@ struct Parser[PAR: Bool](Movable):
                 CopyTable(self.st).fill(node_id(next))
                 next += 1
                 self._next_text(next)
+                self.id_of = UInt64(next)
             pos = q
             if next + 110 >= (1 << st.cp_log2):
                 break
@@ -1706,7 +1738,9 @@ struct Parser[PAR: Bool](Movable):
         since there was `names`, up to the name next_n."""
         var n = next - Int(self.next_e) + Int(self.next_n - names)
         self.next_e = UInt64(next)
-        self.id_of = UInt64(next)
+        # _lines512 leaves ie_text behind, and id_of says where
+        comptime if not RUN512 or Self.PAR:
+            self.id_of = UInt64(next)
         ref st = self.st[]
         st.count = node_id(next)
         st.cp_done = st.count
@@ -1887,6 +1921,201 @@ struct Parser[PAR: Bool](Movable):
         put_loaded[E_APP](node_ptr(), st.masks, node_id(next), UInt64(node_id(Int(a))), UInt64(node_id(Int(b))))
         self.keys.pair(node_id(next), node_id(Int(a)), node_id(Int(b)))
         return r + m + self.id_len + 9
+
+    @no_inline
+    def _text(mut self, node: Int):
+        """Make ie_text that of `node`, which _lines512 does not keep."""
+        var v = UInt64(node)
+        if self.id_of + 1 == v and node % 10 != 0:
+            self.ie_text += _ONE
+            self.id_of = v
+        elif self.id_of != v:
+            if self.id_len >= 5 and self.id_len <= 9 and v // 10_000 == self.id_of // 10_000:
+                # only the last four digits differ: two numbers of 2 digits,
+                # then their digits, the first one in the lowest byte
+                var x = v % 10_000
+                var tens = (x * 10486) >> 20
+                x = tens | (x - tens * 100) << 16
+                tens = ((x * 103) >> 10) & 0x000F_000F
+                var words = bitcast[DType.uint32, 8](self.ie_text)
+                words[3] = UInt32((tens | (x - tens * 10) << 8) + 0x3030_3030)
+                self.ie_text = bitcast[DType.uint8, 32](words)
+                self.id_of = v
+                self.ten = node_id(Int(v - v % 10 + 10))
+                self.hundred = node_id(Int(v - v % 100 + 100))
+            else:
+                self._spell_ie(v)
+
+    def _shapes(mut self, node: Int):
+        """Make the tables of run512 for the lines from `node` on."""
+        var width = 1
+        var to = 10
+        while node >= to and width < 10:
+            to *= 10
+            width += 1
+        self.shape_from = to // 10
+        self.shape_to = to
+        if width > 9:
+            # no tables: the lines are read one by one
+            self.shape_from = node
+            self.shape_to = node
+            return
+        if width == 9:
+            # such a number begins with 1 there
+            self.shape_to = 200_000_000
+            if node >= self.shape_to:
+                self.shape_from = node
+                self.shape_to = node
+                return
+        self.shapes = shape_tables(width)
+
+    @no_inline
+    def _lines512(mut self, start: Int, end: Int, mut node: Int) -> Int:
+        """_term_lines with run512: read lines of terms from `start` on into
+        the nodes from `node` on, and the name lines between them, up to the
+        first line that is of a rare kind or not of the usual form, or to
+        where a table is full, or to a line after `end`. Returns where the
+        last one ends, and leaves `node` at the next node. ie_text is that of
+        the node id_of, which need not be `node`. There are nodes before
+        `node` (_node_lines reads none of the first 10)."""
+        var p = self.p
+        var pos = start
+        ref st = self.st[]
+        while pos <= end:
+            # name lines, of which any number may come before the next node,
+            # need none of what follows, and other lines are not read here
+            var first = p.unsafe_offset(pos).unsafe_bitcast[UInt32]()[]
+            if first == _pat32['{"in']():
+                var n = self._name_line(p.unsafe_offset(pos))
+                if n == 0:
+                    break
+                pos += n
+                continue
+            if not Self._for512(first) and first != _pat32['{"co']():
+                break
+            if node < self.shape_from or node >= self.shape_to:
+                self._shapes(node)
+            # how many lines run512 may read: none is longer than 128 bytes,
+            # ids have as many digits as the tables are for, and the tables
+            # of nodes, copies and keys have room
+            var left = min((end - pos) // 128 + 1, self.shape_to - node)
+            left = min(left, min(node_number(st.cap), 1_000_000_000) - node - 1)
+            left = min(left, (1 << st.cp_log2) - 110 - node)
+            var keys = self.keys.on and node_id(node) < KEYS_END
+            if keys:
+                left = min(left, node_number(KEYS_END) - node)
+            if left <= 0:
+                break
+            var copies = CopyTable(self.st)
+            var t = Int(self.shapes.unsafe_ptr())
+            var state = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=t)
+            state[unsafe_offset=S_N // 8] = UInt64(node_id(node))
+            state[unsafe_offset=S_PARTS // 8] = UInt64(Int(copies.parts))
+            state[unsafe_offset=S_MASK // 8] = copies.mask
+            var last = node_id(node - 1)
+            state[unsafe_offset=S_NEW // 8] = 1 if Int(Store.reps[unsafe_offset=last]) == last else 0
+            # the greatest numbers, times 4 and in the upper halves, that the
+            # next line and the one after it may have as their arg, their fn
+            # and their own id, then that of the name of a binder and the
+            # number of lines left, both with 2 more so that they are never
+            # met exactly. A binder has its body as an arg and its type as a
+            # fn.
+            var due = Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=t + S_DUE)
+            var before = UInt64(4 * (node - 1)) << 32
+            comptime FOUR = UInt64(4) << 32
+            due[unsafe_offset=0] = before
+            due[unsafe_offset=1] = before + FOUR
+            due[unsafe_offset=2] = before
+            due[unsafe_offset=3] = before + FOUR
+            due[unsafe_offset=4] = before + FOUR
+            due[unsafe_offset=5] = before + 2 * FOUR
+            due[unsafe_offset=7] = UInt64(4 * left + 2) << 32
+            var nine = node >= 100_000_000
+            while True:
+                var c = p.unsafe_offset(pos).unsafe_bitcast[UInt32]()[]
+                if Self._for512(c):
+                    due[unsafe_offset=6] = UInt64(4 * (self.next_n - 1) + 2) << 32
+                    state[unsafe_offset=S_P // 8] = UInt64(Int(p) + pos)
+                    if keys:
+                        if nine:
+                            run512[True, True](t)
+                        else:
+                            run512[True, False](t)
+                    elif nine:
+                        run512[False, True](t)
+                    else:
+                        run512[False, False](t)
+                    var read = node_number(Int(state[unsafe_offset=S_N // 8])) - node
+                    node += read
+                    left -= read
+                    pos = Int(state[unsafe_offset=S_P // 8]) - Int(p)
+                    c = p.unsafe_offset(pos).unsafe_bitcast[UInt32]()[]
+                # a line that is not for run512, or that it has left, counts
+                # as the lines that its bytes could be
+                var lines: Int
+                if c == _pat32['{"in']():
+                    var n = self._name_line(p.unsafe_offset(pos))
+                    if n == 0:
+                        return pos
+                    pos += n
+                    lines = (n + 127) >> 7
+                else:
+                    if left <= 0:
+                        break
+                    var q = self._slow512(pos, node, c)
+                    if q == 0:
+                        return pos
+                    lines = (q - pos + 127) >> 7
+                    pos = q
+                    var at = node_id(node)
+                    node += 1
+                    state[unsafe_offset=S_N // 8] = UInt64(node_id(node))
+                    state[unsafe_offset=S_NEW // 8] = 1 if Int(Store.reps[unsafe_offset=at]) == at else 0
+                    comptime for i in range(6):
+                        due[unsafe_offset=i] += FOUR
+                left -= lines
+                if left <= 0:
+                    break
+                due[unsafe_offset=7] -= UInt64(4 * lines) << 32
+        return pos
+
+    @always_inline
+    @staticmethod
+    def _for512(c: UInt32) -> Bool:
+        """Whether a line that starts with the bytes c is one for run512: an
+        app, forallE or lam line; some other kinds start like the last."""
+        return c == _pat32['{"ap']() or c == _pat32['{"ie']() or c == _pat32['{"fo']()
+
+    @no_inline
+    def _slow512(mut self, pos: Int, node: Int, c: UInt32) -> Int:
+        """Read the line at pos, which starts with the bytes c and which
+        run512 has left, into `node`, with its first copy. Returns where it
+        ends, or 0 if it is not of a usual form or wrong."""
+        var at = node_id(node)
+        var q = 0
+        if c == _pat32['{"co']():
+            self._text(node)
+            q = self._const_line(pos, at, self.ie_text)
+            if q != 0:
+                Store.reps[unsafe_offset=at] = UInt32(at)
+        elif c == _pat32['{"ap']():
+            self._text(node)
+            q = self._app_line(pos, node, self.ie_text)
+            if q != 0:
+                CopyTable(self.st).fill(at)
+        elif c == _pat32['{"ie']() or c == _pat32['{"fo']():
+            # `{"ie":`, the id and `,"lam"`, or another kind of node
+            self._text(node)
+            var lam = c == _pat32['{"fo']()
+            if not lam:
+                lam = self.p.unsafe_offset(pos + 6 + self.id_len).unsafe_bitcast[UInt32]()[] == _pat32[',"la']()
+            if lam:
+                q = self._binder_line(pos, node, self.ie_text)
+                if q != 0:
+                    CopyTable(self.st).fill(at)
+            if q == 0 and c == _pat32['{"ie']():
+                q = self._other_line(pos, at, self.ie_text)
+        return q
 
     @no_inline
     def _term_lines[KEYS: Bool, LONG: Bool](mut self, start: Int, end: Int, mut node: Int) -> Int:
