@@ -474,6 +474,61 @@ values, closures, argument lists and environments of the session), 0.16 GB of
 records of names, 0.15 GB of tables that find equal records, 0.03 GB of other
 memory.
 
+### Keeping the profile across a change (2026-12-29)
+
+Training the profile again moves the count of `-j 1` by about 0.4 G on
+mathlib, up or down, with no change to the source: every function gets other
+counts, and the compiled code differs everywhere. That hides what a change
+does, and a change that is worth less than that can look like a loss.
+
+`KEEP=OLD scripts/pgo.sh train FILE` trains as before and then keeps every
+record of the profile `OLD` whose function is still the same code, and takes
+only the others from the training (`scripts/keep_profile.py`). LLVM stores a
+hash of a function's control flow with its record, taken after the first
+inlining, so "the same code" is what the compiler will accept the record for.
+The new records are scaled to the old counts, by what the functions that both
+profiles know say, for each compiled checker and each of the two stages by
+itself. `KEEP=1 scripts/pgo-train.sh` does this for both profiles in `pgo/`.
+`PGO_WORK=DIR` keeps the intermediate files of either mode in `DIR`.
+
+On unchanged source (main 5e28808) such a training kept 3,497 of 3,576 records.
+Mathlib then counted 51.28 G at `-j 1` and 58.77 and 58.81 G at `-j 8`, by
+DynamoRIO, against 51.25 G and 58.85 G with the profile in `pgo/`. A plain
+training had given 51.69 G at `-j 1`.
+
+A function that should count as unchanged has to stay unchanged in the
+compiler's eyes. A new parameter of the checker's type renames all its
+functions, and their records then have to be carried over by name once. A
+callee that changes and is inlined changes its callers' hashes too.
+
+### One set of values and caches: measured, not built (2026-12-29)
+
+With more than four processes each one builds its own values and fills its own
+caches, and what one finds out the others find out again. Sharing them was
+built as far as it took to count it ([PR 45](https://github.com/pmatos/lojok/pull/45),
+closed without merging; its `docs/m6-parallel.md` has the design and all
+numbers). Mathlib at `-j 8`, instructions by DynamoRIO, each build with a
+profile kept as above:
+
+| | |
+|---|---:|
+| Main (5e28808) | 58.85 G |
+| Values, argument lists, closures and environments in shared memory, caches private | 59.25 G |
+| And the three caches shared with no protocol at all (not sound) | 56.85 G |
+| Only the cache of terms by the values of their variables shared, a version in each entry | 60.24 G |
+| A second shared cache for the bodies of applied functions only | 59.84 G |
+
+Shared values cost 0.4 G by themselves, and only shared caches repay it. The
+caches are lossy tables whose entries are overwritten all the time (a run of
+mathlib has two shared sessions, each with about 50 M writes into 8 M
+places), so a reader needs proof that the 16 to 64 bytes it read are one
+writer's. x86 promises
+that for an aligned 16-byte move and for nothing larger. An exact protocol
+costs at least three more instructions per hit on the small entries, and a
+version read before and after plus a locked instruction per write on the
+64-byte ones, which carry nearly all of the gain: about what the sharing
+gives. So the processes keep their own values and caches.
+
 ## Verification
 
 `scripts/compare_jobs.py` now compares the deterministic `--stats` lines

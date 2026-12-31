@@ -116,6 +116,7 @@ LOJOK_BLOCKS_ONLY=1 build/lojok FILE # check only inductive blocks and the quoti
 LOJOK_SHARD=K/N build/lojok FILE   # blocks, the quotient, and declarations whose index is K mod N
 scripts/pgo.sh build [OUT]          # profile-guided build for this processor, AVX-512 or x86-64-v3 (arena-build.sh does this)
 scripts/pgo-train.sh                # retrain the profiles in pgo/ with nixpkgs' LLVM 23 (D7), in Docker
+KEEP=1 scripts/pgo-train.sh         # the same, but unchanged functions keep their counts: `-j 1` then stays where it was
 build/lojok --prelude-digests FILE  # digests of the file's native operations
 scripts/test_nat.py                 # big-number arithmetic vs Python's integers
 scripts/prelude_table.py            # add the digests of Lean releases to lojok/prelude_table.mojo
