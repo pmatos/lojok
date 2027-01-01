@@ -132,6 +132,7 @@ scripts/gen_recursor_tests.py tests/recursors # types of rare forms with their r
 scripts/gen_compare_tests.py tests/compare   # comparisons and type inference
 scripts/gen_level_tests.py tests/levels       # universe levels that differ for few values
 scripts/gen_reader_tests.py tests/reader     # damaged lines; --all DIR writes some thousands to compare with leanchecker
+scripts/shape_bits.py [--search]             # the bit places that tell the shapes of run512's binder lines apart: check them, or find new ones
 scripts/gen_v436_tests.py tests/v436         # copies of tests/blocks and tests/compare in format 3.1
 LOJOK_X_HASH=6 LOJOK_X_SESSION=6 build/lojok --verify-shallow 1 FILE # record hashes of 6 bits, a new session for each declaration
 MOJO_FLAGS="-D LOJOK_SMALL=13" scripts/build.sh build/lojok-small # tiny lossy caches, for --verify-shallow 1

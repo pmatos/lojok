@@ -105,6 +105,40 @@ instructions, an increase of 0.04%.
   splits it up or loads what an instruction could read itself. `_unknown` and
   `_after` keep LLVM from working out a second copy of what the loop counts,
   for which it has no registers.
+- With AVX-512 VBMI and BMI2 (`lines.RUN512`) and one reading thread, app, `lam`
+  and `forallE` lines are read by `run512` (`run512.mojo`) and `_term_lines`
+  is not used. It takes the 64 bytes at the start of a line whole. One
+  comparison marks the bytes above '9', a few of these bits name the shape of
+  the line in a table (`shape_tables`), and the shape's shuffle brings every
+  byte to a place of its own, the last 8 digits of each number to 8 bytes.
+  One subtraction and one comparison then check all of the text, three
+  multiplications make all numbers, and one comparison bounds them. The bound
+  for a line's own id is the id that it must have, so a second comparison,
+  for equality, says whether the ids are right, and its bits pick from a jump
+  table the code that makes the nodes. Two app lines are read together, each
+  from its own 64 bytes, and a binder line as two halves with a shape each.
+  A line that is not exactly as lean4export writes it, that is wrong, or whose
+  node is of a rare kind ends the loop in front of it, and `_lines512` gives it
+  to the functions that read one line. Reading lines like this is leaner's way
+  (github.com/CarterT27/leaner-public, Apache-2.0); the code and the tables
+  are written anew for lojok's nodes. It is assembly in a string that
+  functions put together at compile time, because the compiler cannot be told
+  to jump by the bits of a vector comparison and keeps the many constants in
+  registers.
+- The shapes of a half of a binder line are told apart by 4 to 11 bit places
+  that a search found. `scripts/shape_bits.py` checks them and finds new ones
+  if the form of a line changes.
+- `run512` leaves out the search for a first copy where it cannot find one. A
+  node that has the node right before it as an operand, where that node is
+  its own first copy, has no earlier copy: the earlier one would have an
+  operand whose first copy comes after it. It gets no place in the table of
+  copies either. Whether the node before is such a new one is not a variable
+  but the place in the code: the loop is there twice. A later node with the
+  same parts then finds no place. Before it takes one, it looks behind
+  (`CopyTable._behind`, and the same in the assembly): the only node without
+  a place that can have its parts is the one after the later of the first
+  copies of its operands. On init, 3.1 M of 6.6 M searches go away so, and
+  1.5 M copies are found by looking behind.
 - The conversion takes 8 digits. A ninth is always 1 and comes in as a number
   that is added (`Layout.add`), which only the variant `LONG` of the loop does.
   So the tables for files with shorter ids must not accept 9 digits: the loop
@@ -295,6 +329,42 @@ Tried without a gain: a counter and an argument count packed differently into
 the node's info word, so that a node is made with fewer operations. An
 estimate for text loops with AVX-512 is 7 instructions less per line, 0.5%
 of mathlib, for a second version of the loops and a choice at run time.
+
+### A whole line at once, 2026-12-31
+
+leaner, the fastest checker in the arena that day, reads mathlib in 6.09 G
+instructions, lojok's main in 10.57 G. `run512` takes over its way of reading
+a line (see Parsing). Counts by DynamoRIO, with the committed profile, which
+was not trained again: the loop is assembly, and the functions around it are
+compiled without a profile until the next training.
+
+| Instructions | main 5e28808 | with `run512` |
+|---|---:|---:|
+| init, `-j 1` | 3.070 G | 2.981 G |
+| init, `-j 8` | 3.651 G | 3.534 G |
+| mathlib, `-j 1` | 51.277 G | 49.887 G |
+| of that, the thread that reads | 10.44 G | 9.04 G |
+| mathlib, `-j 8`, two runs each | 58.82 G, 58.89 G | 57.44 G, 57.47 G |
+
+That is about 13 instructions less for each of mathlib's 111.5 M app, `lam`
+and `forallE` lines, of about 75, where leaner needs 42 for a line. Reading
+the text was only 17 or 18 of the 75, and a first version that only read it
+in the new way counted 3.096 G on init. The rest comes from the search for a
+first copy, which is left out for nearly half of the nodes that had one
+(3.1 M of 6.6 M on init), and from fewer steps between the loop and the lines
+that it leaves to others. What a line still costs is what lojok keeps
+for a node: a record of 32 bytes with the mask of its loose variables, the
+count of the uses of a head, the key of the item it belongs to, and its first
+copy. Outside the loop, mathlib's 4.8 M name lines take 0.67 G.
+
+The tables that the loader leaves behind are those of main: on init, std and
+mathlib (113 M nodes, 820,355 items) a checksum of all records, first copies
+and item keys is the same. The test of Parsing above, every byte and every
+number of each kind of line damaged in files that start at ids of 3 to 9
+digits, compared with main's reader on over 650,000 files, found one wrong accept
+before the loop was done: a binder name of 9 digits lost its first digit in
+files with shorter ids, for which the tables now have no shape
+(`tests/loader/run_lam_name_9_digits`, `run_pi_name_9_digits`).
 
 ## Decisions
 

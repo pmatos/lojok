@@ -11,7 +11,7 @@ from std.bit import count_trailing_zeros, pop_count
 from std.memory import bitcast, pack_bits
 from std.sys import CompilationTarget, llvm_intrinsic
 
-from lojok.copies import ranks
+from lojok.copies import BEHIND, ranks
 from lojok.store import FIRST_NODE
 
 comptime Bytes32 = SIMD[DType.uint8, 32]
@@ -19,6 +19,14 @@ comptime Bytes32 = SIMD[DType.uint8, 32]
 
 comptime HAS512 = CompilationTarget.has_avx512f() and CompilationTarget._has_feature["avx512vl"]() and CompilationTarget._has_feature["avx512vbmi"]()
 """Whether the reader uses AVX-512."""
+
+comptime RUN512 = (
+    HAS512
+    and CompilationTarget._has_feature["avx512bw"]()
+    and CompilationTarget._has_feature["avx512dq"]()
+    and CompilationTarget._has_feature["bmi2"]()
+)
+"""Whether whole lines are read by run512.mojo."""
 
 
 struct Layout(Copyable, TrivialRegisterPassable):
@@ -406,4 +414,511 @@ def name_tables() -> List[Bytes32]:
             t[at] = l.low
             t[at + 1] = l.span
             t[at + 2] = l.pick
+    return t^
+
+
+# ----------------------------------------------------------------------
+# The tables of run512.mojo, which reads a whole line with AVX-512 VBMI.
+#
+# One instruction brings each byte of a line to a place that depends only on
+# what it is, with constants where the line has none. After one subtraction
+# the text is right if no byte is above its span. The last 8 digits of a
+# number have 8 bytes to themselves, and three multiplications make of each
+# such group 4 times its number, which is what an id adds to FIRST_NODE, in
+# the upper half of a word of 64 bits. For app lines the groups are
+#
+#     0  the arg       1  that of a second app line
+#     2  the fn        3  that of a second one
+#     4  the own id    5  that of a second one
+#     6  nothing       7  1 for the line, in its last byte
+#
+# and a lam or forallE line has its body in 0, its type in 2 and its name in
+# 6, so that the same numbers bound both kinds. Such a line is read in two
+# halves, up to the number of `body` and from there, each with a shape of its
+# own. A ninth digit is text, always a 1, and a shape says where its value is
+# to be added; the first digit of a number of several is also checked, in a
+# place of its own, not to be 0. This way of reading is leaner's
+# (github.com/CarterT27/leaner-public, Apache-2.0); the tables are written
+# anew for lojok's lines and nodes.
+
+comptime K_NINES = 0
+"""'9' in all bytes."""
+comptime K_LOW = 64
+"""The constants that a shape can pick: 0, '0', '1' and what no text is."""
+comptime K_BOTH = 128
+"""The shuffle that brings the numbers of two app lines together."""
+comptime K_TEXT = 192
+"""What an app line has at each place, '0' for a digit."""
+comptime K_SPAN = 256
+"""How much larger each place may be."""
+comptime K_TENS = 320
+comptime K_HUNDREDS = 384
+comptime K_MYRIADS = 448
+comptime K_TWO = 512
+"""What two lines add to the greatest numbers that a line may have."""
+comptime K_ONE = 576
+comptime K_IDX = 640
+"""Where the numbers of two app lines go in their nodes."""
+comptime K_FADD = 704
+"""What their nodes have besides."""
+comptime K_REC = 768
+"""What an application has from both operands, and the bits of an info that
+hold the lbr, of which it has the greater."""
+comptime K_BITS = 832
+"""The places that tell the shapes of app lines apart."""
+comptime K_SEEN = 840
+comptime K_UPPER = 848
+comptime K_NOTC = 851
+comptime K_FIELDS = 852
+comptime K_SOLO = 856
+"""The numbers of one line, and that it is one."""
+comptime S_P = 864
+"""What run512 goes on from and leaves: where the next line starts, the id of
+its node, the parts of the table of copies and its mask, and the greatest
+numbers that the next line and the one after it may have."""
+comptime S_N = 872
+comptime S_PARTS = 880
+comptime S_MASK = 888
+comptime S_NEW = 928
+"""Whether the node before the next line is known to be its own first copy."""
+comptime K_HEAD_BITS = 896
+"""The places that tell the shapes of the halves of a lam line apart, and
+at + 16 those of a forallE line."""
+comptime K_REST_BITS = 904
+comptime S_DUE = 960
+comptime K_LAM_BOTH = 1024
+"""The shuffle that brings the numbers of both halves of a lam line together,
+and at + 64 that of a forallE line."""
+comptime K_LAM_ADD = 1152
+"""What a lam node has besides its operands, and at + 32 a forallE."""
+comptime K_UNDER = 1216
+"""What an lbr is less under a binder, as part of an info."""
+comptime K_KEEP = 1232
+"""What a binder has of its operands' infos."""
+comptime SH_APPS = 2048
+"""The shapes of app lines: 256 bytes each, the shuffle, what a ninth digit
+adds as the first line of two and as the second, and the line's length."""
+comptime SH_NEXT = 192
+comptime SH_COUNT = 1 << 11
+comptime SH_HEADS = SH_APPS + 256 * SH_COUNT
+"""The shapes of the first halves of lam lines, and after them those of
+forallE lines: 512 bytes each, the shuffle, the text, the spans, what a ninth
+digit adds, and the length."""
+comptime HEAD_COUNT = 1 << 9
+comptime SH_RESTS = SH_HEADS + 2 * 512 * HEAD_COUNT
+"""The same for the second halves."""
+comptime REST_COUNT = 1 << 11
+comptime SH_SIZE = SH_RESTS + 2 * 512 * REST_COUNT
+comptime B_TEXT = 64
+comptime B_SPAN = 128
+comptime B_NINE = 192
+comptime B_NEXT = 256
+comptime LAM_FROM = 6
+"""Where the first half of a lam line is read from: after `{"ie":`."""
+comptime SH_BITS: UInt64 = (
+    (1 << 18) | (1 << 20) | (1 << 23) | (1 << 25) | (1 << 28) | (1 << 29) | (1 << 30) | (1 << 34) | (1 << 35)
+    | (1 << 36) | (1 << 40) | 0x3F
+)
+"""The bytes whose being above '9' gives the index of an app line's shape,
+and six of the first bytes, which are not looked at, so that the index is 64
+times a number: an address can hold 4 or 8 times that."""
+
+comptime _LOW_ZERO: UInt8 = 0
+comptime _LOW_DIGIT: UInt8 = 1
+comptime _LOW_ONE: UInt8 = 2
+comptime _LOW_NONE: UInt8 = 3
+
+comptime G_ARG = 0
+comptime G_FN = 2
+comptime G_OWN = 4
+comptime G_NAME = 6
+comptime G_LEFT = 7
+
+
+def _bits_of(kind: Int, width: Int) -> UInt64:
+    """The places that tell apart the shapes of a half of a binder line whose
+    own id has `width` digits: the first half of a lam line (0) or of a
+    forallE line (1), or the second half (2, 3). A search found them, and
+    scripts/shape_bits.py checks that no two shapes are alike at all of them."""
+    var bits: List[UInt64] = [
+        0x42000280000000, 0x10b020000000000, 0x250a10000000000, 0x10b1840000000000,
+        0x2529280000000000, 0x94a6200000000000, 0xf0b4002000000000, 0x7858400000000000,
+        0x204040400000000, 0x216040000000000, 0x42e020000000000, 0xf0a01000000000,
+        0x1e2c20000000000, 0x1294c20000000000, 0x2529400200000000, 0x94a9420000000000,
+        0x10d22000, 0xc94a000, 0x1a94a000, 0x3a52a000,
+        0x12aea1000, 0xe554a000, 0x1aab49000, 0x35554a000,
+        0x80928000, 0xc170000, 0xe04e0000, 0xe05e0000,
+        0x990270000, 0x8b8078000, 0xc70170000, 0xc702e0000,
+    ]
+    return bits[8 * kind + width - 2] | 0x3F
+
+
+def _put32(mut t: List[UInt8], at: Int, v: UInt32):
+    for i in range(4):
+        t[at + i] = UInt8((v >> UInt32(8 * i)) & 0xFF)
+
+
+def _put64(mut t: List[UInt8], at: Int, v: UInt64):
+    for i in range(8):
+        t[at + i] = UInt8((v >> UInt64(8 * i)) & 0xFF)
+
+
+def _text_at(i: Int) -> Int:
+    """The i-th place for the text of an app line."""
+    if i < 28:
+        return 8 + 16 * (i // 7) + i % 7
+    return 48 + i - 28
+
+
+struct LineShape(Movable):
+    """The shuffle for one kind of app line with numbers of certain lengths,
+    and the line with '0' for every digit."""
+
+    var pick: List[UInt8]
+    var line: List[UInt8]
+    var texts: Int
+
+    def __init__(out self):
+        self.pick = List[UInt8](length=64, fill=_LOW_ZERO)
+        self.line = List[UInt8]()
+        self.texts = 0
+        for g in [G_ARG, G_FN, G_OWN]:
+            for i in range(8):
+                self.pick[8 * g + i] = _LOW_DIGIT
+        self.pick[8 * G_ARG + 15] = _LOW_ONE
+        self.pick[8 * G_FN + 15] = _LOW_ONE
+        self.pick[8 * G_LEFT + 7] = _LOW_ONE
+
+    def text(mut self, s: StaticString):
+        for c in s.as_bytes():
+            self.pick[_text_at(self.texts)] = UInt8(64 + len(self.line))
+            self.texts += 1
+            self.line.append(c)
+
+    def number(mut self, group: Int, n: Int):
+        """A number of n digits comes next. Its ninth digit from the end is
+        text, and so is the first digit of several where the group has a place
+        for that."""
+        var at = len(self.line)
+        self.pick[_text_at(self.texts)] = UInt8(64 + at) if n == 9 else _LOW_ONE
+        self.texts += 1
+        for i in range(min(n, 8)):
+            self.pick[8 * group + 7 - i] = UInt8(64 + at + n - 1 - i)
+        if n > 1 and group != G_OWN:
+            self.pick[8 * group + 15] = UInt8(64 + at)
+        for _ in range(n):
+            self.line.append(48)
+
+
+def _high(line: List[UInt8]) -> UInt64:
+    """Which of the first 64 bytes come after '9'."""
+    var r = UInt64(0)
+    for i in range(min(len(line), 64)):
+        if line[i] > 57:
+            r |= UInt64(1) << UInt64(i)
+    return r
+
+
+def _below(n: Int) -> UInt64:
+    """The first n bits."""
+    return ~UInt64(0) if n >= 64 else (UInt64(1) << UInt64(n)) - 1
+
+
+def _app_shape(mut t: List[UInt8], a: Int, f: Int, width: Int):
+    """Enter the shape of an app line with so many digits."""
+    var s = LineShape()
+    s.text('{"app":{"arg":')
+    s.number(G_ARG, a)
+    s.text(',"fn":')
+    s.number(G_FN, f)
+    s.text('},"ie":')
+    s.number(G_OWN, width)
+    s.text("}\n")
+    var size = len(s.line)
+    # what comes after the line can be anything
+    var free = SH_BITS & ~_below(size)
+    var some = UInt64(0)
+    while True:
+        var at = SH_APPS + 4 * Int(ranks(((_high(s.line) & ~UInt64(0x3F)) | some) & SH_BITS, SH_BITS))
+        for i in range(64):
+            t[at + i] = s.pick[i]
+        for second in range(2):
+            var nine = at + 64 + 64 * second
+            if a == 9:
+                _put32(t, nine + 8 * (G_ARG + second) + 4, 400_000_000)
+            if f == 9:
+                _put32(t, nine + 8 * (G_FN + second) + 4, 400_000_000)
+            if width == 9:
+                _put32(t, nine + 8 * (G_OWN + second) + 4, 400_000_000)
+        _put64(t, at + SH_NEXT, UInt64(size))
+        if some == free:
+            break
+        some = (some - free) & free
+
+
+struct HalfShape(Movable):
+    """The shape of one half of a lam or forallE line: where each of its bytes
+    goes, what they have to be there and how much more they may be."""
+
+    var pick: List[UInt8]
+    var text: List[UInt8]
+    var span: List[UInt8]
+    var nine: List[UInt32]
+    var line: List[UInt8]
+    """The half with '0' for every digit."""
+    var taken: UInt64
+    """The places that have something."""
+    var ok: Bool
+    """All of it has a place."""
+
+    def __init__(out self):
+        self.pick = List[UInt8](length=64, fill=_LOW_ZERO)
+        self.text = List[UInt8](length=64, fill=0)
+        self.span = List[UInt8](length=64, fill=0)
+        self.nine = List[UInt32](length=8, fill=0)
+        self.line = List[UInt8]()
+        self.taken = 0
+        self.ok = True
+
+    def keep(mut self, group: Int, n: Int):
+        """A number of n digits will be in that group."""
+        for i in range(min(n, 8)):
+            self.taken |= UInt64(1) << UInt64(8 * group + 7 - i)
+
+    def place(mut self, apart: Bool = False) -> Int:
+        """A free place, for one byte of text. One that need not be 0 there
+        is kept `apart` from the numbers."""
+        for i in range(64):
+            if apart and (i // 8) % 2 == 0:
+                continue
+            if (self.taken >> UInt64(i)) & 1 == 0:
+                self.taken |= UInt64(1) << UInt64(i)
+                return i
+        self.ok = False
+        return 0
+
+    def chars(mut self, s: StaticString):
+        for c in s.as_bytes():
+            var to = self.place()
+            self.pick[to] = UInt8(64 + len(self.line))
+            self.text[to] = c
+            self.line.append(c)
+
+    def number(mut self, group: Int, n: Int, checked: Bool):
+        """A number of n digits comes next, which keep() has told. If it is
+        `checked`, its first digit of several must not be 0."""
+        var at = len(self.line)
+        if n == 9:
+            var to = self.place()
+            self.pick[to] = UInt8(64 + at)
+            self.text[to] = 49
+            self.nine[group] = 400_000_000
+        elif n > 1 and checked:
+            var to = self.place(True)
+            self.pick[to] = UInt8(64 + at)
+            self.text[to] = 49
+            self.span[to] = 8
+        for i in range(min(n, 8)):
+            var to = 8 * group + 7 - i
+            self.pick[to] = UInt8(64 + at + n - 1 - i)
+            self.text[to] = 48
+            self.span[to] = 9
+        for _ in range(n):
+            self.line.append(48)
+
+    def enter(self, mut t: List[UInt8], table: Int, bits: UInt64, after: StaticString, before: Int):
+        """Put the shape into the table at every index that such a half can
+        have, if what follows it begins with `after`. It starts `before` bytes
+        into what run512 goes past."""
+        if not self.ok or len(self.line) > 64:
+            return
+        var seen = self.line.copy()
+        for c in after.as_bytes():
+            seen.append(c)
+        var free = bits & ~_below(len(seen))
+        var some = UInt64(0)
+        while True:
+            var at = table + 8 * Int(ranks(((_high(seen) & ~UInt64(0x3F)) | some) & bits, bits))
+            for i in range(64):
+                t[at + i] = self.pick[i]
+                t[at + B_TEXT + i] = self.text[i]
+                t[at + B_SPAN + i] = self.span[i]
+            for g in range(8):
+                _put32(t, at + B_NINE + 8 * g + 4, self.nine[g])
+            _put64(t, at + B_NEXT, UInt64(len(self.line) + before))
+            if some == free:
+                break
+            some = (some - free) & free
+
+
+def _info(i: Int) -> StaticString:
+    if i == 0:
+        return "default"
+    if i == 1:
+        return "implicit"
+    if i == 2:
+        return "strictImplicit"
+    return "instImplicit"
+
+
+def _head_shape(mut t: List[UInt8], pi: Bool, width: Int, info: Int, b: Int):
+    """Enter the shape of the first half of a binder line: up to the number
+    of `body`, which has b digits. That of a lam line starts after
+    `{"ie":`."""
+    var s = HalfShape()
+    s.keep(G_ARG, b)
+    if pi:
+        s.chars('{"forallE":{"binderInfo":"')
+    else:
+        s.keep(G_OWN, width)
+        s.number(G_OWN, width, False)
+        s.chars(',"lam":{"binderInfo":"')
+    s.chars(_info(info))
+    s.chars('","body":')
+    s.number(G_ARG, b, True)
+    # the other half must tell where the number ends, within the 64 bytes
+    if len(s.line) + 3 > 64:
+        return
+    var kind = 1 if pi else 0
+    s.enter(t, SH_HEADS + 512 * HEAD_COUNT * kind, _bits_of(kind, width), ',"name":0', 0 if pi else LAM_FROM)
+
+
+def _rest_shape(mut t: List[UInt8], pi: Bool, width: Int, m: Int, ty: Int):
+    """Enter the shape of the second half of a binder line, whose name has m
+    digits and whose type has ty."""
+    var s = HalfShape()
+    s.keep(G_NAME, m)
+    s.keep(G_FN, ty)
+    if pi:
+        s.keep(G_OWN, width)
+    # that it is a line, and a place that is 0 for sure
+    s.taken |= UInt64(3) << 62
+    s.pick[63] = _LOW_ONE
+    s.text[63] = 48
+    s.span[63] = 1
+    s.chars(',"name":')
+    s.number(G_NAME, m, True)
+    s.chars(',"type":')
+    s.number(G_FN, ty, True)
+    if pi:
+        s.chars('},"ie":')
+        s.number(G_OWN, width, False)
+        s.chars("}\n")
+    else:
+        s.chars("}}\n")
+    var kind = 3 if pi else 2
+    # most lines are followed by another
+    s.enter(t, SH_RESTS + 512 * REST_COUNT * (kind - 2), _bits_of(kind, width), '{"', 0)
+
+
+def _fill_none(mut t: List[UInt8], table: Int, count: Int, size: Int):
+    """Make every shape of a table one that no line has."""
+    for i in range(count):
+        for j in range(64):
+            t[table + size * i + j] = _LOW_NONE
+
+
+def shape_tables(width: Int) -> List[UInt8]:
+    """The tables of run512.mojo for lines whose own ids have so many digits,
+    from 2 to 9. A number of 9 digits begins with 1."""
+    # copies.mojo looks behind for the nodes that run512 leaves out of its table
+    comptime assert RUN512 == BEHIND
+    var t = List[UInt8](length=SH_SIZE, fill=0)
+    for i in range(64):
+        t[K_NINES + i] = 57
+        t[K_LOW + i] = 0xFF
+        t[K_TENS + i] = 10 if i % 2 == 0 else 1
+    t[K_LOW + Int(_LOW_ZERO)] = 0
+    t[K_LOW + Int(_LOW_DIGIT)] = 48
+    t[K_LOW + Int(_LOW_ONE)] = 49
+    # the last group counts the lines
+    t[K_TENS + 62] = 1
+    for i in range(16):
+        _put32(t, K_HUNDREDS + 4 * i, 100 | 1 << 16)
+    for i in range(8):
+        _put64(t, K_MYRIADS + 8 * i, UInt64(40000) << 32 | 4)
+    # both: the numbers of the first line from the second table, which has
+    # the places 64 to 127, and those of the second line beside them
+    for g in [G_ARG, G_FN, G_OWN]:
+        for i in range(8):
+            t[K_BOTH + 8 * g + i] = UInt8(64 + 8 * g + i)
+            t[K_BOTH + 8 * g + 8 + i] = UInt8(8 * g + i)
+    for i in range(48, 62):
+        t[K_BOTH + i] = 64 + 52
+    t[K_BOTH + 62] = 64 + 63
+    t[K_BOTH + 63] = 63
+    # the halves of a binder line: the first has the body, and the own id of
+    # a lam line; all else is in the second, where place 62 is 0
+    for kind in range(2):
+        var both = K_LAM_BOTH + 64 * kind
+        for i in range(64):
+            t[both + i] = 62
+        for i in range(8):
+            t[both + 8 * G_ARG + i] = UInt8(64 + 8 * G_ARG + i)
+            t[both + 8 * G_FN + i] = UInt8(8 * G_FN + i)
+            t[both + 8 * G_OWN + i] = UInt8(8 * G_OWN + i + (64 if kind == 0 else 0))
+            t[both + 8 * G_NAME + i] = UInt8(8 * G_NAME + i)
+        t[both + 63] = 63
+        _put32(t, K_LAM_ADD + 32 * kind, (UInt32(4) if kind == 0 else UInt32(5)) | 0x800)
+        _put32(t, K_LAM_ADD + 32 * kind + 4, UInt32(FIRST_NODE))
+        _put32(t, K_LAM_ADD + 32 * kind + 8, UInt32(FIRST_NODE))
+        _put64(t, K_HEAD_BITS + 16 * kind, _bits_of(kind, width))
+        _put64(t, K_REST_BITS + 16 * kind, _bits_of(2 + kind, width))
+    _put32(t, K_UNDER, 0x1000)
+    _put32(t, K_KEEP, 0xFFFF_F300)
+    # the text of an app line, in the order of its places
+    var text = '{"app":{"arg":1,"fn":1},"ie":1}\n'.as_bytes()
+    for i in range(32):
+        t[K_TEXT + _text_at(i)] = text[i]
+    for g in [G_ARG, G_FN, G_OWN]:
+        for i in range(8):
+            t[K_TEXT + 8 * g + i] = 48
+            t[K_SPAN + 8 * g + i] = 9
+    for g in [G_ARG, G_FN]:
+        t[K_TEXT + 8 * g + 15] = 49
+        t[K_SPAN + 8 * g + 15] = 8
+    t[K_TEXT + 63] = 48
+    t[K_SPAN + 63] = 1
+    for g in range(6):
+        _put32(t, K_TWO + 8 * g + 4, 8)
+        _put32(t, K_ONE + 8 * g + 4, 4)
+    _put32(t, K_TWO + 8 * G_LEFT + 4, 0xFFFF_FFF8)
+    _put32(t, K_ONE + 8 * G_LEFT + 4, 0xFFFF_FFFC)
+    # a node's a is the fn and its b the arg
+    for second in range(2):
+        _put32(t, K_IDX + 32 * second + 4, UInt32(2 * (G_FN + second) + 1))
+        _put32(t, K_IDX + 32 * second + 8, UInt32(2 * (G_ARG + second) + 1))
+        _put32(t, K_FADD + 32 * second, 3)
+        _put32(t, K_FADD + 32 * second + 4, UInt32(FIRST_NODE))
+        _put32(t, K_FADD + 32 * second + 8, UInt32(FIRST_NODE))
+        _put32(t, K_FADD + 32 * second + 12, 1)
+        # and its own id, as the first node with its parts until one is found
+        _put32(t, K_IDX + 32 * second + 28, UInt32(2 * (G_OWN + second) + 1))
+        _put32(t, K_FADD + 32 * second + 28, UInt32(FIRST_NODE))
+    _put32(t, K_REC, 0x300)
+    for i in range(16, 24):
+        t[K_REC + i] = 0xFF
+    _put32(t, K_REC + 32, 0xFFFF_F000)
+    _put64(t, K_BITS, SH_BITS)
+    _put64(t, K_SEEN, ~UInt64(0x3F))
+    t[K_UPPER] = 0xAA
+    t[K_UPPER + 1] = 0xAA
+    t[K_NOTC] = 0xF7
+    t[K_FIELDS] = 0x86
+    t[K_FIELDS + 1] = 0x86
+    _put64(t, K_SOLO, 0x80FF_00FF_00FF_00FF)
+    _fill_none(t, SH_APPS, SH_COUNT, 256)
+    _fill_none(t, SH_HEADS, 2 * HEAD_COUNT, 512)
+    _fill_none(t, SH_RESTS, 2 * REST_COUNT, 512)
+    # a line names earlier ones, whose numbers are no longer
+    for a in range(1, width + 1):
+        for f in range(1, width + 1):
+            _app_shape(t, a, f, width)
+    for kind in range(2):
+        for b in range(1, width + 1):
+            for info in range(4):
+                _head_shape(t, kind == 1, width, info, b)
+            # a ninth digit is only added by the code for ids of 9 digits
+            for m in range(1, 10 if width == 9 else 9):
+                _rest_shape(t, kind == 1, width, m, b)
     return t^
