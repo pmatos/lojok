@@ -171,8 +171,8 @@ comptime NODES_AT = 0x3_B000_0000
 has one. An x86 address can hold a constant below 2^31, so with the ids below
 reaching a node takes no pointer from memory."""
 comptime NODE_BYTES = 32
-"""What a node takes: a Node, its mask (Store.masks), its hash and the first
-node that it is a copy of (Store.reps)."""
+"""What a node takes: a Node, its mask (Store.masks), the first node that it is
+a copy of (Store.reps) and its hash, where its key is while the loader runs."""
 comptime NODE_STEP = NODE_BYTES // 8
 comptime FIRST_NODE = (NODES_AT - 0x7000_0000) // 8 + 1
 """The ids of the nodes go on from here in steps of NODE_STEP. An address can hold an id times
@@ -211,8 +211,10 @@ def node_ptr() -> NodePart[Node, 0]:
 
 
 comptime Masks = NodePart[UInt64, 16]
-comptime Hashes = NodePart[UInt32, 24]
-comptime Reps = NodePart[UInt32, 28]
+comptime Reps = NodePart[UInt32, 24]
+comptime Hashes = NodePart[UInt32, 28]
+comptime HASHED: UInt32 = 1 << 31
+"""Every hash has this bit, and what else its place may have does not."""
 
 
 comptime COPIES_LOG2 = 29
@@ -240,28 +242,15 @@ def node_number(id: Int) -> Int:
 
 
 comptime KEYS_AT = 0x8000_0000
-"""In the place of the only checker of a process (FastChecker.claim), which is
-made once the file is read."""
+"""Room that no longer holds keys, in the place of the only checker of a process
+(FastChecker.claim)."""
 comptime KEYS_BYTES = 0x3800_0000
 
 
-struct NodeKeys(TrivialRegisterPassable):
-    """For each of the first nodes, by id, its key while the loader runs (see
-    order.ItemKeys). As NODE_STEP is the size of a key, an id is an offset."""
-
-    @always_inline
-    def __init__(out self):
-        comptime assert NODE_STEP == 4
-
-    @always_inline
-    def unsafe_offset(self, id: Int) -> Pointer[UInt32, MutUntrackedOrigin]:
-        return Pointer[UInt8, MutUntrackedOrigin](
-            unsafe_from_address=KEYS_AT - FIRST_NODE
-        ).unsafe_offset(id).unsafe_bitcast[UInt32]()
-
-    @always_inline
-    def __getitem__(self, *, unsafe_offset: Int) -> ref[MutUntrackedOrigin] UInt32:
-        return self.unsafe_offset(unsafe_offset)[]
+comptime NodeKeys = NodePart[UInt32, 28]
+"""The key of each node while the loader runs (see order.ItemKeys), below
+HASHED. It is in the place of the hash, so that the loader makes it along with
+the rest of a node's record."""
 
 
 @always_inline
@@ -987,7 +976,7 @@ struct Store(Movable):
     @always_inline
     def hash(self, e: UInt32) -> UInt32:
         var h = Atomic[UInt32].load[ordering=Ordering.relaxed](self.hashes.unsafe_offset(Int(e)))
-        if h != 0:
+        if h >= HASHED:
             return h
         return self._hash_lazy(e)
 
@@ -996,7 +985,7 @@ struct Store(Movable):
         """Hash a node, operands first. Threads that share the store may do
         this for the same node at once: they write the same value."""
         if self.loading:
-            # the loader takes the hash and the rep of a node for one word
+            # the place of a hash has the key of the node
             print("internal: a hash while loading")
             exit(3)
         var n = node_ptr()[unsafe_offset=Int(e)]
@@ -1011,7 +1000,7 @@ struct Store(Movable):
             h = mix(h, UInt64(n.a))
         else:
             h = self._hash_other(h, n)
-        var r = _nz(fold(h))
+        var r = fold(h) | HASHED
         Atomic[UInt32].store[ordering=Ordering.relaxed](self.hashes.unsafe_offset(Int(e)), r)
         return r
 
@@ -1055,7 +1044,7 @@ struct Store(Movable):
     def hash_all(self, e0: Int, e1: Int):
         """Compute every hash still pending in [e0, e1)."""
         for e in range(e0, e1, NODE_STEP):
-            if self.hashes[unsafe_offset=e] == 0:
+            if self.hashes[unsafe_offset=e] < HASHED:
                 _ = self._hash_lazy(UInt32(e))
 
     @always_inline

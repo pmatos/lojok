@@ -46,7 +46,7 @@ from lojok.lines import (
 from lojok.order import ItemKeys, KEYS_END
 from lojok.run512 import run512
 from lojok.store import (
-    mix, key_ptr, node_ptr, NODES_AT, FIRST_NODE, NODE_STEP, node_id, node_number,
+    mix, key_ptr, node_ptr, Masks, NodePart, Reps, NODES_AT, FIRST_NODE, NODE_STEP, node_id, node_number,
     BIG_NUM,
     Store, Name, str_hash, num_hash, NONE, N_STR, N_NUM, L_SUCC, L_MAX, L_IMAX, L_PARAM, E_BVAR, E_SORT,
     put_loaded, Node, E_CONST, E_APP, E_LAM, E_PI, E_LET, E_NAT, E_STR, E_BYTES, E_PROJ, E_COPY, MAX_LBR, NONDEP_INFO, _LBR_SHIFT, _LBR_BITS, _FLAG_SHIFT, F_INHERITED, SHARED_INFO, USED_INFO,
@@ -659,14 +659,15 @@ struct TermTables[KEYS: Bool, NEAR: Bool = False](TrivialRegisterPassable):
 
     var copies: CopyTable[Self.NEAR]
     comptime Record = SIMD[DType.uint32, 8]
-    """All that a node has: its Node, its mask, its hash and its copy."""
+    """All that a node has: its Node, its mask, its copy and its key."""
     var app: Self.Record
     """In each half, what an app node has besides its operands: its kind, and
     one argument more than its function."""
     var both: Self.Record
     """What an app has from both operands."""
     var lbr: Self.Record
-    """The bits of an info that hold the lbr."""
+    """What an app has the greater of: the bits of an info that hold the lbr,
+    and the key."""
     var not_c: SIMD[DType.bool, 8]
     """All words of a record but c."""
     var half: SIMD[DType.bool, 8]
@@ -681,8 +682,8 @@ struct TermTables[KEYS: Bool, NEAR: Bool = False](TrivialRegisterPassable):
         self.copies = copies
         comptime ALL = UInt32(0xFFFF_FFFF)
         self.app = _unknown["=v,0"](Self.Record(E_APP, 0, 0, 1, E_APP, 0, 0, 1))
-        self.both = _unknown["=v,0"](Self.Record(F_INHERITED << _FLAG_SHIFT, 0, 0, 0, ALL, ALL, ALL, ALL))
-        self.lbr = _unknown["=v,0"](Self.Record(_LBR_BITS, 0, 0, 0, 0, 0, 0, 0))
+        self.both = _unknown["=v,0"](Self.Record(F_INHERITED << _FLAG_SHIFT, 0, 0, 0, ALL, ALL, 0, 0))
+        self.lbr = _unknown["=v,0"](Self.Record(_LBR_BITS, 0, 0, 0, 0, 0, 0, ALL))
         self.not_c = _some(0xF7)
         self.half = _some(0x0F)
 
@@ -694,9 +695,10 @@ struct TermTables[KEYS: Bool, NEAR: Bool = False](TrivialRegisterPassable):
     @staticmethod
     @always_inline
     def rep(e: Int) -> UInt64:
-        """The entry in Store.reps, in the high half. The low half is the hash,
-        which is 0 until everything is loaded."""
-        return Store.hashes.unsafe_offset(e).unsafe_bitcast[UInt64]()[]
+        """The entry in Store.reps, in the high half. The low half is the upper
+        half of the mask, which must be 0."""
+        comptime assert Masks.AT + 8 == Reps.AT
+        return NodePart[UInt64, Reps.AT - 4]()[unsafe_offset=e]
 
     @always_inline
     def put_app[by: Int = 0, HALF: Bool = False](self, base: Int, ab: Ids, fields: Self.Record = 0):
@@ -725,7 +727,7 @@ struct TermTables[KEYS: Bool, NEAR: Bool = False](TrivialRegisterPassable):
         # where zeros would do, they would cost another instruction
         comptime ALL = UInt32(0xFFFF_FFFF)
         var r = max(x, y.unsafe_load[width=8]()) & Self.Record(_LBR_BITS, ALL, ALL, ALL, ALL, ALL, ALL, ALL)
-        r |= (x | y.unsafe_load[width=8, volatile=True]()) & Self.Record(INHERITED, ALL, ALL, ALL, ALL, ALL, ALL, ALL)
+        r |= (x | y.unsafe_load[width=8, volatile=True]()) & Self.Record(INHERITED, ALL, ALL, ALL, ALL, ALL, ALL, 0)
         r = r.shuffle[0, 1, 2, 11, 4, 5, 6, 7](x)
         r += Self.Record(E_APP, 0, 0, 1, 0, 0, 0, 0)
         self.info(at).unsafe_store(r.shuffle[0, 9, 10, 3, 4, 5, 6, 7](ab.join(ab)))
@@ -758,9 +760,7 @@ struct TermTables[KEYS: Bool, NEAR: Bool = False](TrivialRegisterPassable):
 
     @always_inline
     def _put_app_rest[by: Int](self, base: Int, a: Int, b: Int):
-        """The key and the copy of an application whose record is made."""
-        var at = base + by
-        self.put_key(at, a, b)
+        """The copy of an application whose record is made."""
         var ma = Store.masks[unsafe_offset=a]
         var mb = Store.masks[unsafe_offset=b]
         # volatile, or the compiler takes it from the record's vector
@@ -785,12 +785,9 @@ struct TermTables[KEYS: Bool, NEAR: Bool = False](TrivialRegisterPassable):
     @staticmethod
     @always_inline
     def put_key(at: Int, a: Int, b: Int):
-        """ItemKeys.pair, if the keys are wanted. Reading three more keys than
-        needed saves instructions."""
+        """ItemKeys.pair, if the keys are wanted."""
         comptime if Self.KEYS:
-            var x = key_ptr().unsafe_offset(a).unsafe_load[width=4]()
-            var y = key_ptr().unsafe_offset(b).unsafe_load[width=4]()
-            key_ptr()[unsafe_offset=at] = max(x, y)[0]
+            key_ptr()[unsafe_offset=at] = max(key_ptr()[unsafe_offset=a], key_ptr()[unsafe_offset=b])
 
     @always_inline
     def fill(self, at: Int):
@@ -2001,9 +1998,6 @@ struct Parser[PAR: Bool](Movable):
             var left = min((end - pos) // 128 + 1, self.shape_to - node)
             left = min(left, min(node_number(st.cap), 1_000_000_000) - node - 1)
             left = min(left, (1 << st.cp_log2) - 110 - node)
-            var keys = self.keys.on and node_id(node) < KEYS_END
-            if keys:
-                left = min(left, node_number(KEYS_END) - node)
             if left <= 0:
                 break
             var copies = CopyTable(self.st)
@@ -2036,15 +2030,10 @@ struct Parser[PAR: Bool](Movable):
                 if Self._for512(c):
                     due[unsafe_offset=6] = UInt64(4 * (self.next_n - 1) + 2) << 32
                     state[unsafe_offset=S_P // 8] = UInt64(Int(p) + pos)
-                    if keys:
-                        if nine:
-                            run512[True, True](t)
-                        else:
-                            run512[True, False](t)
-                    elif nine:
-                        run512[False, True](t)
+                    if nine:
+                        run512[True](t)
                     else:
-                        run512[False, False](t)
+                        run512[False](t)
                     var read = node_number(Int(state[unsafe_offset=S_N // 8])) - node
                     node += read
                     left -= read

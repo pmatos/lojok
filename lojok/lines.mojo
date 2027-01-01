@@ -462,8 +462,8 @@ comptime K_IDX = 640
 comptime K_FADD = 704
 """What their nodes have besides."""
 comptime K_REC = 768
-"""What an application has from both operands, and the bits of an info that
-hold the lbr, of which it has the greater."""
+"""What an application has from both operands, and that of which it has the
+greater: the bits of an info that hold the lbr, and the key."""
 comptime K_BITS = 832
 """The places that tell the shapes of app lines apart."""
 comptime K_SEEN = 840
@@ -493,8 +493,8 @@ comptime K_LAM_ADD = 1152
 """What a lam node has besides its operands, and at + 32 a forallE."""
 comptime K_UNDER = 1216
 """What an lbr is less under a binder, as part of an info."""
-comptime K_KEEP = 1232
-"""What a binder has of its operands' infos."""
+comptime K_KEEP = 1248
+"""What a binder has of what its operands have."""
 comptime SH_APPS = 2048
 """The shapes of app lines: 256 bytes each, the shuffle, what a ninth digit
 adds as the first line of two and as the second, and the line's length."""
@@ -862,10 +862,13 @@ def shape_tables(width: Int) -> List[UInt8]:
         _put32(t, K_LAM_ADD + 32 * kind, (UInt32(4) if kind == 0 else UInt32(5)) | 0x800)
         _put32(t, K_LAM_ADD + 32 * kind + 4, UInt32(FIRST_NODE))
         _put32(t, K_LAM_ADD + 32 * kind + 8, UInt32(FIRST_NODE))
+        _put32(t, K_LAM_ADD + 32 * kind + 24, UInt32(FIRST_NODE))
         _put64(t, K_HEAD_BITS + 16 * kind, _bits_of(kind, width))
         _put64(t, K_REST_BITS + 16 * kind, _bits_of(2 + kind, width))
     _put32(t, K_UNDER, 0x1000)
     _put32(t, K_KEEP, 0xFFFF_F300)
+    _put64(t, K_KEEP + 16, ~UInt64(0))
+    _put32(t, K_KEEP + 28, 0xFFFF_FFFF)
     # the text of an app line, in the order of its places
     var text = '{"app":{"arg":1,"fn":1},"ie":1}\n'.as_bytes()
     for i in range(32):
@@ -893,19 +896,20 @@ def shape_tables(width: Int) -> List[UInt8]:
         _put32(t, K_FADD + 32 * second + 8, UInt32(FIRST_NODE))
         _put32(t, K_FADD + 32 * second + 12, 1)
         # and its own id, as the first node with its parts until one is found
-        _put32(t, K_IDX + 32 * second + 28, UInt32(2 * (G_OWN + second) + 1))
-        _put32(t, K_FADD + 32 * second + 28, UInt32(FIRST_NODE))
+        _put32(t, K_IDX + 32 * second + 24, UInt32(2 * (G_OWN + second) + 1))
+        _put32(t, K_FADD + 32 * second + 24, UInt32(FIRST_NODE))
     _put32(t, K_REC, 0x300)
     for i in range(16, 24):
         t[K_REC + i] = 0xFF
     _put32(t, K_REC + 32, 0xFFFF_F000)
+    _put32(t, K_REC + 60, 0xFFFF_FFFF)
     _put64(t, K_BITS, SH_BITS)
     _put64(t, K_SEEN, ~UInt64(0x3F))
     t[K_UPPER] = 0xAA
     t[K_UPPER + 1] = 0xAA
     t[K_NOTC] = 0xF7
-    t[K_FIELDS] = 0x86
-    t[K_FIELDS + 1] = 0x86
+    t[K_FIELDS] = 0x46
+    t[K_FIELDS + 1] = 0x46
     _put64(t, K_SOLO, 0x80FF_00FF_00FF_00FF)
     _fill_none(t, SH_APPS, SH_COUNT, 256)
     _fill_none(t, SH_HEADS, 2 * HEAD_COUNT, 512)
