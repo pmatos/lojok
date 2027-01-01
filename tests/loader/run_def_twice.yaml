@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok with a definition that has the name of an earlier one.

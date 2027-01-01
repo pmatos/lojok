@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok with a universe level for a constant that has none.

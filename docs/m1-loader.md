@@ -128,6 +128,32 @@ instructions, an increase of 0.04%.
 - The shapes of a half of a binder line are told apart by 4 to 11 bit places
   that a search found. `scripts/shape_bits.py` checks them and finds new ones
   if the form of a line changes.
+- `run512` also reads const lines. The text of the level list, up to 31 bytes
+  with its bracket, is looked up in a table of the lists that were met before
+  (`LevelText`), which has the node that such a constant gets but for its name.
+  Only a name that is declared already is taken, as the node's key needs the
+  declaration's.
+- The third byte of a line says its kind, so the next line is a jump through a
+  table of 256 places. So is what a line needs by the bits of the comparison
+  of its numbers. Each end of a pair of app lines has its own copy of the code
+  that reads the next two.
+- A node's key (`order.mojo`) is in the last word of its record while reading,
+  in the place of the hash, which nobody needs until later. `_make_app` and
+  `run512` make it along with the lbr, as the greater of the operands' keys.
+- Name lines are read by `_names512` and theorems and definitions by
+  `_decl512` in the same way, with shapes of their own (`name_shapes`,
+  `_decl_shapes`) through `Pieces`, which checks up to 64 bytes at a time and
+  gives the numbers of all pieces of a line together. A name's hash is a
+  CRC-32C of its bytes, with the processor's instruction. The first digit of a
+  number is checked apart from the number, also where a name's number has more
+  than 8 digits and is in two groups: that was missed at first, and a 9-digit
+  number with a leading zero was accepted.
+- `_inductive_line` reads the line of an inductive type by comparing the text
+  between its numbers with what lean4export writes (`Cursor`). All errors are
+  ORed together and asked for once for each entry of a list. It needs 1,024
+  bytes behind the line. Anything unusual takes back what was added to the
+  lists and leaves the line to the strict parser, which also finds the message
+  for a wrong line. `_string` does the same for string literals in ASCII.
 - `run512` leaves out the search for a first copy where it cannot find one. A
   node that has the node right before it as an operand, where that node is
   its own first copy, has no earlier copy: the earlier one would have an
@@ -216,7 +242,9 @@ while loading continues.
   node below it, so the info words are checked too. The output of
   `lojok --dump` is identical to it on every small test and fixture that
   loads, and on all eight corpora, with both the sequential and the
-  parallel loader:
+  parallel loader. Format 3.2 has no reflexive flag, and for its inductive
+  types lojok prints five more flags (`impred` to `large`) that the Python
+  loader leaves out, so cut them before comparing:
 
   | Corpus | Declarations |
   |---|---|

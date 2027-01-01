@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok with a constructor of 2 fields said to have 1.

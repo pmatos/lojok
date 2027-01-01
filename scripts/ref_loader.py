@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Independent reference for lojok's loader.
+r"""Independent reference for lojok's loader.
 
     scripts/ref_loader.py FILE.ndjson > ref.txt
-    build/lojok --dump FILE.ndjson | head -n -1 > ours.txt
+    build/lojok --dump FILE.ndjson | head -n -1 |
+      sed -E 's/^(induct .*) impred=[01] k=[01] proj=[01] eta=[01] large=[01]/\1/' > ours.txt
     diff ref.txt ours.txt
 
 It parses the export with Python's json module and prints one line per
@@ -35,6 +36,29 @@ def fold(h):
     return (x ^ (x >> 32)) & 0xFFFFFFFF
 
 
+CRC = [0] * 256
+for _i in range(256):
+    _r = _i
+    for _ in range(8):
+        _r = (_r >> 1) ^ (0x82F63B78 if _r & 1 else 0)
+    CRC[_i] = _r
+
+
+def crc(h, data):
+    """The CRC-32C h with more bytes, without the usual inversions."""
+    for x in data:
+        h = (h >> 8) ^ CRC[(h ^ x) & 0xFF]
+    return h
+
+
+def str_hash(parent, b):
+    return crc(parent ^ len(b), b + bytes(-len(b) % 32))
+
+
+def num_hash(parent, v):
+    return crc(parent, v.to_bytes(8, "little"))
+
+
 class Tab:
     """Dense id -> hash table that grows as needed."""
 
@@ -48,6 +72,11 @@ class Tab:
 
     def __getitem__(self, i):
         return self.a[i]
+
+
+def expr_hash(h):
+    """A computed hash has its top bit set: store.HASHED."""
+    return fold(h) | 1 << 31
 
 
 def level_list_hash(lh, us):
@@ -126,54 +155,54 @@ def main():
                 i = o["ie"]
                 if "app" in o:
                     a = o["app"]
-                    eh.set(i, fold(mix(mix(mix(0xB0, 3), eh[a["fn"]]), eh[a["arg"]])))
+                    eh.set(i, expr_hash(mix(mix(mix(0xB0, 3), eh[a["fn"]]), eh[a["arg"]])))
                     f, x = a["fn"], a["arg"]
                     info(i, max(lb[f], lb[x]), (fl[f] | fl[x]) & 3, f, x)
                 elif "lam" in o or "forallE" in o:
                     k, b = (4, o["lam"]) if "lam" in o else (5, o["forallE"])
-                    eh.set(i, fold(mix(mix(mix(0xB0, k), eh[b["type"]]), eh[b["body"]])))
+                    eh.set(i, expr_hash(mix(mix(mix(0xB0, k), eh[b["type"]]), eh[b["body"]])))
                     t, y = b["type"], b["body"]
                     info(i, max(lb[t], max(lb[y] - 1, 0)), (fl[t] | fl[y]) & 3, t, y)
                 elif "const" in o:
                     c = o["const"]
                     h = mix(mix(0xB0, 2), nh[c["name"]])
-                    eh.set(i, fold(mix(h, level_list_hash(lh, c["us"]))))
+                    eh.set(i, expr_hash(mix(h, level_list_hash(lh, c["us"]))))
                     info(i, 0, 1 if any(lp[u] for u in c["us"]) else 0)
                 elif "bvar" in o:
-                    eh.set(i, fold(mix(mix(0xB0, 0), o["bvar"])))
+                    eh.set(i, expr_hash(mix(mix(0xB0, 0), o["bvar"])))
                     info(i, o["bvar"] + 1, 0)
                 elif "sort" in o:
-                    eh.set(i, fold(mix(mix(0xB0, 1), lh[o["sort"]])))
+                    eh.set(i, expr_hash(mix(mix(0xB0, 1), lh[o["sort"]])))
                     info(i, 0, lp[o["sort"]])
                 elif "letE" in o:
                     l = o["letE"]
-                    h = mix(mix(0xB0, 6), eh[l["type"]])
+                    h = mix(mix(0xB0, 8), eh[l["type"]])
                     h = mix(mix(h, eh[l["value"]]), eh[l["body"]])
                     # nondep is the let's own flag (4) and is not inherited
                     nd = 4 if l["nondep"] else 0
                     if nd:
                         h = mix(h, 1)
-                    eh.set(i, fold(h))
+                    eh.set(i, expr_hash(h))
                     t, v, y = l["type"], l["value"], l["body"]
                     info(i, max(lb[t], lb[v], max(lb[y] - 1, 0)), ((fl[t] | fl[v] | fl[y]) & 3) | nd, t, v, y)
                 elif "proj" in o:
                     p = o["proj"]
-                    h = mix(mix(0xB0, 9), nh[p["typeName"]])
-                    eh.set(i, fold(mix(mix(h, sat(p["idx"])), eh[p["struct"]])))
+                    h = mix(mix(0xB0, 17), nh[p["typeName"]])
+                    eh.set(i, expr_hash(mix(mix(h, sat(p["idx"])), eh[p["struct"]])))
                     info(i, lb[p["struct"]], fl[p["struct"]] & 3, p["struct"])
                 elif "natVal" in o:
                     limbs = nat_limbs(o["natVal"])
-                    h = mix(mix(0xB0, 7), len(limbs))
+                    h = mix(mix(0xB0, 9), len(limbs))
                     for x in limbs:
                         h = mix(h, x)
-                    eh.set(i, fold(h))
+                    eh.set(i, expr_hash(h))
                     info(i, 0, 0)
                 elif "strVal" in o:
                     b = o["strVal"].encode("utf-8")
-                    h = mix(mix(0xB0, 8), len(b))
+                    h = mix(mix(0xB0, 16), len(b))
                     for x in b:
                         h = mix(h, x)
-                    eh.set(i, fold(h))
+                    eh.set(i, expr_hash(h))
                     info(i, 0, 0)
                 elif "mdata" in o:
                     x = o["mdata"]["expr"]
@@ -186,15 +215,12 @@ def main():
                 if "str" in o:
                     s = o["str"]
                     b = s["str"].encode("utf-8")
-                    h = mix(nh[s["pre"]], 1)
-                    for x in b:
-                        h = mix(h, x)
-                    nh.set(i, fold(mix(h, len(b))))
+                    nh.set(i, str_hash(nh[s["pre"]], b))
                     names[i] = s["str"]
                     names_parent[i] = s["pre"]
                 else:
                     s = o["num"]
-                    nh.set(i, fold(mix(mix(nh[s["pre"]], 2), s["i"])))
+                    nh.set(i, num_hash(nh[s["pre"]], s["i"]))
                     names[i] = s["i"]
                     names_parent[i] = s["pre"]
             elif "il" in o:
@@ -229,7 +255,9 @@ def main():
                 for t in ind["types"]:
                     emit(5, t, unsafe(t), True,
                          f" params={sat(t['numParams'])} indices={sat(t['numIndices'])} nested={sat(t['numNested'])}"
-                         f" rec={b01(t['isRec'])} refl={b01(t['isReflexive'])} ctors={names_of(t['ctors'])}")
+                         f" rec={b01(t['isRec'])}"
+                         + (f" refl={b01(t['isReflexive'])}" if "isReflexive" in t else "")
+                         + f" ctors={names_of(t['ctors'])}")
                 for c in ind["ctors"]:
                     emit(6, c, unsafe(c), False,
                          f" induct={name_str(c['induct'])} cidx={sat(c['cidx'])}"

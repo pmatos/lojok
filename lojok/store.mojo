@@ -20,6 +20,7 @@ those take memory.
 
 from std.atomic import Atomic, Ordering
 from std.sys.intrinsics import prefetch
+from std.sys._assembly import inlined_assembly
 
 from std.bit import byte_swap
 from std.sys import CompilationTarget, size_of, exit
@@ -131,9 +132,9 @@ def mix(h: UInt64, v: UInt64) -> UInt64:
 
 
 @always_inline
-def _nz(h: UInt32) -> UInt32:
-    """A computed hash is never 0, which marks one not computed yet."""
-    return h if h != 0 else 1
+def const_info(has_param: Bool) -> UInt32:
+    """The info of a constant whose levels have a parameter or not."""
+    return E_CONST | SHARED_INFO | (F_LPARAM << _FLAG_SHIFT if has_param else 0)
 
 
 def fold(h: UInt64) -> UInt32:
@@ -321,30 +322,46 @@ struct Name(TrivialRegisterPassable):
 
 
 @always_inline
-def str_hash[room: Bool](parent: UInt32, p: BytePtr, n: Int) -> UInt32:
-    """The hash of a name with the n bytes at p after one with that hash. With
-    `room`, n is not 0 and 8 bytes can be read there even if it is less."""
-    var h = mix(UInt64(parent), 1)
-    var last = UInt64(0)
-    if n >= 8:
-        var i = 0
-        while i + 8 <= n:
-            h = mix(h, _word8(p, i))
-            i += 8
-        # the last 8 bytes, some of them again
-        last = _word8(p, n - 8)
-    elif room:
-        last = byte_swap(_word8(p, 0)) >> UInt64(64 - 8 * n)
+def crc(h: UInt64, x: UInt64) -> UInt64:
+    """The CRC-32C h with the 8 bytes of x added to it."""
+    comptime if CompilationTarget._has_feature["sse4.2"]():
+        return inlined_assembly["crc32q $1, $0", UInt64, constraints="=r,r,0", has_side_effect=False](x, h)
     else:
-        for i in range(n):
-            last = last << 8 | UInt64(p[unsafe_offset=i])
-    return fold(mix(mix(h, last), UInt64(n)))
+        var r = h ^ x
+        for _ in range(64):
+            r = (r >> 1) ^ (0x82F63B78 & (0 - (r & 1)))
+        return r
+
+
+@always_inline
+def str_hash[room: Bool](parent: UInt32, p: BytePtr, n: Int) -> UInt32:
+    """The hash of a name with the n bytes at p after one with that hash: a
+    CRC of them, with zeros up to a multiple of 32. With `room`, 31 more bytes
+    can be read."""
+    var h = UInt64(parent ^ UInt32(n))
+    var i = 0
+    while i + 8 <= n:
+        h = crc(h, _word8(p, i))
+        i += 8
+    if i < n:
+        var last = UInt64(0)
+        comptime if room:
+            last = _word8(p, i) & ((UInt64(1) << UInt64(8 * (n - i))) - 1)
+        else:
+            for j in range(i, n):
+                last |= UInt64(p[unsafe_offset=j]) << UInt64(8 * (j - i))
+        h = crc(h, last)
+        i += 8
+    while i % 32 != 0:
+        h = crc(h, 0)
+        i += 8
+    return UInt32(h & 0xFFFF_FFFF)
 
 
 @always_inline
 def num_hash(parent: UInt32, v: UInt64) -> UInt32:
     """The hash of a name with the number v after one with that hash."""
-    return fold(mix(mix(UInt64(parent), 2), v))
+    return UInt32(crc(UInt64(parent), v) & 0xFFFF_FFFF)
 
 
 struct Names(Copyable, Movable):
@@ -1057,7 +1074,7 @@ struct Store(Movable):
     def put_const(mut self, e: Int, name: UInt32, list: UInt32, has_param: Bool):
         """set_node and finish for a constant with a level list that has a
         parameter or not."""
-        node_ptr()[unsafe_offset=e] = Node(E_CONST | SHARED_INFO | (F_LPARAM << _FLAG_SHIFT if has_param else 0), name, list, 0)
+        node_ptr()[unsafe_offset=e] = Node(const_info(has_param), name, list, 0)
         self.masks[unsafe_offset=e] = 0
 
     @always_inline
