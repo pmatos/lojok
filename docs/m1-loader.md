@@ -394,6 +394,28 @@ before the loop was done: a binder name of 9 digits lost its first digit in
 files with shorter ids, for which the tables now have no shape
 (`tests/loader/run_lam_name_9_digits`, `run_pi_name_9_digits`).
 
+### The other lines, 2027-01-01
+
+Next to its applications and binders, mathlib has 4.8 M name lines, 1.5 M
+constants and 0.8 M declarations. Counts by DynamoRIO, with the committed
+profile for both:
+
+| Instructions | main f8b7d8f | this |
+|---|---:|---:|
+| init, `-j 1` | 2.981 G | 2.887 G |
+| mathlib, `-j 1` | 49.889 G | 48.049 G |
+| of that, the thread that reads | 9.063 G | 7.231 G |
+| mathlib, `-j 8` | 57.447 G | 55.669 G |
+
+The steps, each counted on mathlib's reading alone (9.22 G with what
+`--only` costs): keys in the records 8.83 G, constants in `run512` 8.52 G,
+theorems and definitions 8.15 G, names 7.97 G, inductive types, strings and
+the jump tables 7.41 G.
+
+Not taken: making 16 nodes at a time with gathers. Many nodes have the node
+right before them as an operand, and the search for a first copy needs a
+scalar `pext` for each operand. Training the profile again gave 48.056 G.
+
 ## Decisions
 
 - **D5: load NDJSON directly.** A packed binary form would have to be
