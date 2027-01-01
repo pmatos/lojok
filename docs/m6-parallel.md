@@ -304,9 +304,10 @@ With `-j N`, a file with at least 65,536 items (or any with
    so the terms exist once. Each one has its own checker, with caches a half, a
    quarter or an eighth as large as those of `-j 1` (see "Caches by the number
    of processes" below).
-4. Each takes runs of up to 16,384 neighbours in the order of names from a
-   shared counter, always forward, and stops at the first item that does not
-   pass.
+4. Each takes a part of the items, always forward, and stops at the first item
+   that does not pass. The parts were runs of up to 16,384 neighbours in the
+   order of names, from a shared counter. Now each is the items of some
+   namespaces over the whole order (see "Parts by namespace" below).
 5. The file is accepted if all N processes report that everything passed.
    Anything else ends them all, and lojok starts again in file order, with the
    threads described above. This includes a failure, an item the engines cannot
@@ -316,12 +317,12 @@ With `-j N`, a file with at least 65,536 items (or any with
 **Why it is sound.** A process knows three things about an item before the one
 that it checks: that it is there, that a block's metadata can be trusted, and
 what its caches hold. An item counts as there only from its place in the order
-on: `Env.done` and `block_ok` are empty after the fork, each process fills them
-as it passes the places, and `find_const` refuses what is not there, as at
-`-j 1`. So an item may rest on earlier places only, whichever process checked
+on: `Env.place` has the place of each record, `Env.at` that of the item that is
+checked now, `block_ok` is empty after the fork and filled as the process passes
+the blocks' places, and `find_const` refuses what is not there, as at `-j 1`. So an item may rest on earlier places only, whichever process checked
 those, and two items can never rest on each other. The caches start empty in
 each process and serve only later places. Records that nothing checks (unsafe
-ones, and the parts of the quotient) leave the order at the start, so they are
+ones, and the parts of the quotient) get no place at the start, so they are
 never there. If a block lacks a constant that its inductive type generates, the
 constant has no place in the order, and lojok uses file order.
 
@@ -431,7 +432,7 @@ The processes' checker had caches an eighth as large as those of `-j 1`,
 whatever their number, so two or four processes together used a quarter or a
 half of the memory that one process gets for them. Now two processes have
 caches half as large, three or four a quarter, and more an eighth, as before
-(`forked_less` in `fast.mojo`). The sessions already had lengths like that.
+(`forked_less` in `fast.mojo`; since 2027-01-01 up to eight have a quarter). The sessions already had lengths like that.
 
 The size is a parameter of the type (`FastChecker[False, True, LESS]`), so there
 are three compiled checkers for the processes. They are the same code, and the
@@ -500,6 +501,66 @@ A function that should count as unchanged has to stay unchanged in the
 compiler's eyes. A new parameter of the checker's type renames all its
 functions, and their records then have to be carried over by name once. A
 callee that changes and is inlined changes its callers' hashes too.
+
+### Parts by namespace (2027-01-01)
+
+The processes took runs of 16,384 neighbours in the order of names. That order
+has many sweeps over the library: first all that rests on nothing, then what
+rests on that, and so on, each sweep going through the namespaces again
+(mathlib has 92). A process that takes every eighth run meets each namespace
+only now and then, and what it finds out about one is found out again by the
+seven others.
+
+Now each process gets whole namespaces, and follows them through all sweeps.
+`order.Parts` weighs each namespace by the nodes that the file has for its
+items, walks over the tree of names, so that `Foo.Bar` and `Foo.Baz` are
+neighbours, and cuts the walk into ranges of the same weight. There are two
+parts for each process, the heaviest first, and a new process for each part, of
+which N run at a time. That makes the ends meet, and a second part would gain
+little from the caches of the first.
+
+Nothing changes in why it is sound: the parts are only a choice of who checks
+what, and a wrong choice costs time. Every item has one place in the order
+for all processes, and a record counts as there only at later places.
+
+Each process now holds fewer records of names, since it meets fewer, but they
+are scattered, and with large pages they still took 0.15 GB. Without them it is
+0.04 GB. With the memory that this saves, up to eight processes have caches a
+quarter as large as those of `-j 1` instead of an eighth.
+
+Mathlib, instructions by DynamoRIO, profiles not trained again:
+
+| | Before (f8b7d8f) | After |
+|---|---:|---:|
+| `-j 1` | 49.87 G | 49.87 G |
+| `-j 2` | 53.11 G | 51.64 G |
+| `-j 4` | 55.37 G | 53.13 G |
+| `-j 8` | 57.46 G | 53.53 G |
+| `-j 8`, caches an eighth as large | 57.46 G | 54.19 G |
+
+The peak of all processes' memory at `-j 8` is 11.6 GB, as before (the sum of
+`Pss`, sampled).
+
+What else was counted, at `-j 8` on prototypes whose own work makes them about
+0.3 G too high:
+
+| | |
+|---|---:|
+| Namespaces dealt out by their number, 8 parts | 56.04 G |
+| By the place in the file | 57.93 G |
+| Ranges of the tree of names, 8, 12, 16 or 20 parts | 55.27 to 55.49 G |
+| Groups found by a greedy search over what the items share | 54.85 G |
+| Ranges of the tree, sessions of 2^23 or 2^24 values instead of 2^22 | 54.33, 54.15 G |
+| And with the caches of `-j 2` | 52.85 G |
+| Runs of neighbours, but each process starts with the values of the first items | 58.06 to 58.55 G |
+| Ranges of the tree, after one process has checked what all parts use | 53.99 G |
+
+So the tree of names is within 0.5 G of the best grouping that was found, and
+most of what is left is the size of caches and sessions, which is memory: on the
+final version sessions of 2^23 values give 53.21 G and take 1.0 GB more. To
+keep the namespaces of one root together in the order itself as well gained
+0.3 G on a prototype and nothing when built (54.17 G, and 0.1 G more at `-j 1`),
+because its parts were of very different weights.
 
 ### One set of values and caches: measured, not built (2026-12-29)
 

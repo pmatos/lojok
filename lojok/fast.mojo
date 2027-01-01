@@ -103,7 +103,7 @@ so that their entries meet; 13 is the most."""
 comptime FORKED = 3
 """The same for each of the processes that check together, as they need memory
 of their own for these caches: 2^FORKED times smaller when there are more than
-four of them (see forked_less)."""
+eight of them (see forked_less)."""
 
 comptime V_SORT: UInt8 = 0
 comptime V_PI: UInt8 = 1
@@ -305,13 +305,12 @@ def env_int(name: StringSlice, dflt: Int) -> Int:
 
 def forked_less(processes: Int) -> Int:
     """The LESS of the FastChecker of each of that many processes that check
-    together: 1 for two and 2 for up to four, so that their caches together
-    take as much memory as those of a single process, and FORKED for more.
+    together: 1 for two and 2 for up to eight, so that their caches together
+    take at most twice the memory of those of a single process, and FORKED for
+    more.
     LOJOK_X_LESS sets it, as scripts/pgo.sh does to train the smallest with
     four processes."""
-    var less = 1
-    while (1 << less) < processes and less < FORKED:
-        less += 1
+    var less = 1 if processes <= 2 else 2 if processes <= 8 else FORKED
     return max(1, min(FORKED, env_int("LOJOK_X_LESS", less)))
 
 
@@ -538,10 +537,11 @@ def _pair(p: Pointer[UInt32, MutUntrackedOrigin], i: Int) -> UInt64:
     return bitcast[DType.uint64, 1](p.unsafe_offset(i).unsafe_load[width=2]())
 
 
-def _zmap(bytes: Int) -> Int:
-    """Zeroed, lazily faulted memory: no user-space fill."""
+def _zmap(bytes: Int, huge: Bool = True) -> Int:
+    """Zeroed, lazily faulted memory: no user-space fill. See io.reserve for
+    huge."""
     try:
-        return reserve(bytes)
+        return reserve(bytes, huge)
     except:
         print("resource: cannot reserve memory")
         exit(3)
@@ -725,10 +725,10 @@ struct Recs[T: TrivialRegisterPassable](Movable, Sized):
     var n: Int
     var cap: Int
 
-    def __init__(out self, cap: Int):
+    def __init__(out self, cap: Int, huge: Bool = True):
         self.cap = cap
         self.n = 0
-        self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(cap * size_of[Self.T]()))
+        self.p = Pointer[Self.T, MutUntrackedOrigin](unsafe_from_address=_zmap(cap * size_of[Self.T](), huge))
 
     def __deinit__(deinit self):
         release(Int(self.p), self.cap * size_of[Self.T]())
@@ -1969,7 +1969,9 @@ struct FastChecker[V: Bool, ONE: Bool, LESS: Int = 0](Movable):
         self.elimit = FIRST_ENV + ENV_LIMIT * self.envs.WORDS
         self.eager = False
         self.reltab = Tab[](8)
-        self.names = Recs[NRec](1 << 32)
+        # each of several processes meets the names of some namespaces, which
+        # lie scattered
+        self.names = Recs[NRec](1 << 32, huge=workers == 1)
         self.names_gen = 0
         self.rel_masks = List[UInt64]()
         self.cltab = {}

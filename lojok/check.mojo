@@ -30,7 +30,7 @@ from lojok.io import fork, kill, leave, monotonic_ns, release, restart, share, t
 from lojok.inductive import IndDecl, IndFlags, add_inductive, check_name
 from lojok.kernel import TypeChecker, EPtr, stack_limit
 from lojok.level import SPtr
-from lojok.order import IN_FILE_ORDER, names_order
+from lojok.order import IN_FILE_ORDER, Parts, names_order
 from lojok.prelude import inspect
 from lojok.quick import quick_block
 from lojok.quot import add_quot, check_quot
@@ -638,7 +638,7 @@ def _review(mut tc: TypeChecker, mut status: Int, mut err: String, forward: Bool
             status = UNKNOWN
             tc.reason = "reference to a generated constant of an undecided type, which the export lacks"
         return
-    if not forward or len(env[].done) != 0:
+    if not forward or len(env[].place) != 0:
         return
     # what follows may unfold a circle of definitions without end
     if not tc.circle_known:
@@ -845,8 +845,9 @@ comptime RUN = 4096
 """How many declarations a worker takes at a time (LOJOK_X_RUN). A
 declaration shares most work with its neighbours in the file, and only the
 worker that did the work has it in its caches."""
-comptime FORKED_RUN = 16384
-"""The same for the processes of _check_forked."""
+comptime PARTS = 2
+"""How many parts _check_forked makes for each process. More of them end closer
+together, but each starts with empty caches."""
 comptime DROP_NODES = 1 << 22
 """A worker returns the pages of its scratch nodes above this many after a
 declaration that used more."""
@@ -959,10 +960,10 @@ def _par_worker(ctx: Int, t: Int):
             _lower_stop(job, i)
 
 
-def _task_runs(ntasks: Int, workers: Int, run: Int = RUN) -> List[Int]:
+def _task_runs(ntasks: Int, workers: Int) -> List[Int]:
     """Split the tasks into runs of neighbours: where each run starts, then
     ntasks. The last runs get shorter, so that the workers finish together."""
-    var most = max(env_int("LOJOK_X_RUN", run), 1)
+    var most = max(env_int("LOJOK_X_RUN", RUN), 1)
     var runs = List[Int]()
     var at = 0
     while at < ntasks:
@@ -1081,7 +1082,7 @@ def _check_seq[V: Bool](
     var order = List[UInt32]()
     if not (trace or keep_going or sel.only.byte_length() > 0 or sel.blocks_only or sel.shard_n > 1) and len(env[].items) > 0:
         order = names_order(env[], _literals_end(env, tc))
-        env[].done = List[Bool](length=n, fill=False)
+        env[].place = List[UInt32](length=n, fill=NONE)
         if tc.fast_log:
             print("in the order of names:", len(order), "items")
     var in_names = len(order) > 0
@@ -1091,9 +1092,11 @@ def _check_seq[V: Bool](
     while k < len(order) if in_names else i < n:
         if in_names:
             i = Int(order.unsafe_get(k))
+            env[].at = UInt32(k)
             while plain and _accept_plain[V](tc, i, res):
-                env[].done[i] = True
+                env[].place.unsafe_set(i, UInt32(k))
                 k += 1
+                env[].at = UInt32(k)
                 if k == len(order):
                     break
                 i = Int(order.unsafe_get(k))
@@ -1122,7 +1125,7 @@ def _check_seq[V: Bool](
                     print("not in the order of names:", s[].name_to_string(d.name), o.err, o.reason)
                 return _in_file_order()
             for j in range(i, next):
-                env[].done[j] = True
+                env[].place[j] = UInt32(k - 1)
         _record(tc, d, o.status, block_status, quot_status)
         if _absorb(res, o, s, d, i, next, keep_going, failures):
             return res^
@@ -1153,13 +1156,13 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     this one has read.
 
     This process first checks the inductive blocks and the quotient, each as if
-    everything before it in the order were checked. The others take runs of the
-    remaining items, each one in ascending order. A record counts as checked
-    from its place in the order on, and until then find_const refuses it, as in
-    _check_seq. So whatever a process knows when it checks an item came from
-    items before that one, and no two items can rest on each other. The file is
-    accepted if every item passed in some process. Anything else is decided in
-    file order."""
+    everything before it in the order were checked. The others each take a part
+    of the remaining items, those of some namespaces, in ascending order. A
+    record counts as checked from its place in the order on, and until then
+    find_const refuses it, as in _check_seq. So whatever a process knows when it
+    checks an item came from items before that one, and no two items can rest on
+    each other. The file is accepted if every item passed in some process.
+    Anything else is decided in file order."""
     var t0 = monotonic_ns()
     var n = len(env[].decls)
     var res = CheckResult()
@@ -1173,13 +1176,14 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     tc.fast = Int(FastChecker[False, True, FORKED].place(at))
     tc.persist = True
     var order = names_order(env[], _literals_end(env, tc))
-    env[].done = List[Bool](length=n, fill=False)
+    env[].place = List[UInt32](length=n, fill=NONE)
     if tc.fast_log:
         print("in the order of names:", len(order), "items")
     var t1 = monotonic_ns()
     tc.slow_tick = True
-    # what nothing has to check counts as checked nowhere, so it leaves the order
-    var kept = 0
+    # what nothing has to check counts as checked nowhere, so it gets no place
+    var rest = List[UInt32](capacity=len(order))
+    var passed = List[UInt32]()
     for k in range(len(order)):
         var i = Int(order[k])
         ref r = env[].decls[i]
@@ -1188,13 +1192,13 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
         if how != SEL_CHECK:
             res.skipped += Int(how == SEL_SKIP)
             continue
-        order[kept] = UInt32(i)
-        kept += 1
         if not is_block and r.kind != D_QUOT:
-            env[].done[i] = True
+            env[].place[i] = UInt32(k)
+            rest.append(UInt32(k))
             continue
         var d = r
         var next = _block_end(env, i) if is_block else i + 1
+        env[].at = UInt32(k)
         tc.polls_left = BLOCK_POLLS
         tc.give_up_at = monotonic_ns() + BLOCK_NS
         var o = _check_item(tc, i, next, d, False)
@@ -1205,8 +1209,8 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
         _record(tc, d, o.status, block_status, quot_status)
         _ = _absorb(res, o, s, d, i, next, False, failures)
         for j in range(i, next):
-            env[].done[j] = True
-    order.shrink(kept)
+            env[].place[j] = UInt32(k)
+        passed.append(UInt32(k))
     if len(env[].generated) > 0:
         # a constant that the file lacks has no place in the order
         return _in_file_order()
@@ -1215,8 +1219,6 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     var quot = tc.quot_init
     var block_ok = env[].block_ok.copy()
     tc.quot_init = False
-    for j in range(n):
-        env[].done[j] = False
     for j in range(len(block_ok)):
         env[].block_ok[j] = False
     # the blocks' checker leaves nothing behind for the processes
@@ -1224,39 +1226,47 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     FastChecker[False, True, FORKED].vacate()
     var w = min(processes, PROCESSES)
     tc.less = forked_less(w)
-    var runs = _task_runs(len(order), w, FORKED_RUN)
-    var shared = share(64 + 8 * _COUNTS * w)
-    var next = I64Ptr(unsafe_from_address=shared)
-    var counts = I64Ptr(unsafe_from_address=shared + 64)
+    var parts = Parts(s, env[], order, rest, PARTS * w)
+    # room for one more, as there may be no part
+    var shared = share(8 * _COUNTS * (len(parts) + 1))
+    var counts = I64Ptr(unsafe_from_address=shared)
     var t2 = monotonic_ns()
+    var idle = 0
+    var ended_at = List[Int]()
     var pids = List[Int]()
-    for p in range(w):
-        var pid = fork()
-        if pid == 0:
-            var ok = False
-            try:
-                res = CheckResult()
-                if tc.less == FORKED:
-                    ok = _forked_runs[FORKED](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
-                elif tc.less == 2:
-                    ok = _forked_runs[2](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
-                else:
-                    ok = _forked_runs[1](s, env, tc, at, w, order, runs, block_ok, quot, next, res)
-                _give_counts(res, counts.unsafe_offset(_COUNTS * p))
-            except:
-                pass
-            leave(0 if ok else 1)
-        if pid < 0:
-            break
-        pids.append(pid)
-    var good = len(pids) == w
-    while good and len(pids) > 0:
+    var q = 0
+    var good = True
+    while good and (q < len(parts) or len(pids) > 0):
+        if q < len(parts) and len(pids) < w:
+            var pid = fork()
+            if pid == 0:
+                var ok = False
+                try:
+                    res = CheckResult()
+                    var mine = parts.part(q)
+                    if tc.less == FORKED:
+                        ok = _check_part[FORKED](s, env, tc, at, w, order, mine, passed, block_ok, quot, res)
+                    elif tc.less == 2:
+                        ok = _check_part[2](s, env, tc, at, w, order, mine, passed, block_ok, quot, res)
+                    else:
+                        ok = _check_part[1](s, env, tc, at, w, order, mine, passed, block_ok, quot, res)
+                    _give_counts(res, counts.unsafe_offset(_COUNTS * q))
+                except:
+                    pass
+                leave(0 if ok else 1)
+            good = pid > 0
+            if good:
+                pids.append(pid)
+            q += 1
+            continue
         var ended = wait_any()
         good = ended[1]
         for k in range(len(pids)):
             if pids[k] == ended[0]:
                 _ = pids.pop(k)
                 break
+        if q == len(parts):
+            ended_at.append(monotonic_ns())
     if not good:
         for pid in pids:
             kill(pid)
@@ -1264,10 +1274,12 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
             _ = wait_any()
         return _in_file_order()
     var t3 = monotonic_ns()
-    res.par_ms = [(t1 - t0) // 1_000_000, (t2 - t1) // 1_000_000, (t3 - t0) // 1_000_000, 0, 0, 0]
-    for p in range(w):
-        _take_counts(res, counts.unsafe_offset(_COUNTS * p), t3)
-    release(shared, 64 + 8 * _COUNTS * w)
+    for t in ended_at:
+        idle += t3 - t
+    res.par_ms = [(t1 - t0) // 1_000_000, (t2 - t1) // 1_000_000, (t3 - t0) // 1_000_000, 0, idle // 1_000_000, 0]
+    for p in range(len(parts)):
+        _take_counts(res, counts.unsafe_offset(_COUNTS * p))
+    release(shared, 8 * _COUNTS * (len(parts) + 1))
     env[].block_ok = block_ok^
     tc.quot_init = quot
     var r = _finish(res^, s, env, tc, block_status, quot_status, True, False, failures)
@@ -1276,66 +1288,53 @@ def _check_forked(s: SPtr, env: EPtr, mut tc: TypeChecker, sel: _Selection, proc
     return r^
 
 
-def _forked_runs[LESS: Int](
-    s: SPtr, env: EPtr, mut tc: TypeChecker, at: TPtr, processes: Int, order: List[UInt32], runs: List[Int],
-    block_ok: List[Bool], quot: Bool, next: I64Ptr, mut res: CheckResult,
+@no_inline
+def _check_part[LESS: Int](
+    s: SPtr, env: EPtr, mut tc: TypeChecker, at: TPtr, processes: Int, order: List[UInt32], mine: Span[UInt32, _],
+    passed: List[UInt32], block_ok: List[Bool], quot: Bool, mut res: CheckResult,
 ) raises -> Bool:
-    """_check_runs with a new checker for one of that many processes, whose
-    caches are 2^LESS times smaller than those of a single process."""
+    """The work of one process: check the items at the places `mine`, which
+    ascend, with a new checker for one of that many processes, whose caches are
+    2^LESS times smaller than those of a single process. Whether all of them
+    passed. The blocks and the quotient, at the places `passed`, have passed
+    already, and count from their places on."""
     tc.fast = Int(FastChecker[False, True, LESS].place(at, processes))
-    var ok = _check_runs[LESS](s, env, tc, order, runs, block_ok, quot, next, res)
+    var next = 0
+    for k in mine:
+        while next < len(passed) and passed.unsafe_get(next) < k:
+            ref b = env[].decls[Int(order[Int(passed.unsafe_get(next))])]
+            if b.kind == D_QUOT:
+                tc.quot_init = quot
+            else:
+                env[].block_ok[Int(b.block)] = block_ok[Int(b.block)]
+            next += 1
+        env[].at = k
+        var i = Int(order.unsafe_get(Int(k)))
+        if not _accept_plain[False, LESS](tc, i, res):
+            var d = env[].decls[i]
+            var o = _check_item(tc, i, i + 1, d, False)
+            if o.status != OK:
+                if tc.fast_log:
+                    print("not in the order of names:", s[].name_to_string(d.name), o.err, o.reason)
+                return False
+            var failures = 0
+            _ = _absorb(res, o, s, d, i, i + 1, False, failures)
     if tc.fast_log:
         FastChecker[False, True, LESS].named(tc.fast)[].report()
-    return ok
-
-
-@no_inline
-def _check_runs[LESS: Int](
-    s: SPtr, env: EPtr, mut tc: TypeChecker, order: List[UInt32], runs: List[Int], block_ok: List[Bool], quot: Bool,
-    next: I64Ptr, mut res: CheckResult,
-) raises -> Bool:
-    """The work of one process: take runs until none is left. Whether all of
-    their items passed. The blocks have passed already, and with them the
-    quotient if `quot`."""
-    var at = 0
-    while True:
-        var q = Int(Atomic[Int64].fetch_add(next, 1))
-        if q >= len(runs) - 1:
-            return True
-        for k in range(at, runs[q + 1]):
-            var i = Int(order[k])
-            ref d = env[].decls.unsafe_get(i)
-            if d.kind == D_INDUCT or d.kind == D_CTOR or d.kind == D_REC:
-                env[].block_ok[Int(d.block)] = block_ok[Int(d.block)]
-                for j in range(i, _block_end(env, i)):
-                    env[].done[j] = True
-                continue
-            if d.kind == D_QUOT:
-                tc.quot_init = quot
-            elif k >= runs[q] and not _accept_plain[False, LESS](tc, i, res):
-                var c = d
-                var o = _check_item(tc, i, i + 1, c, False)
-                if o.status != OK:
-                    if tc.fast_log:
-                        print("not in the order of names:", s[].name_to_string(c.name), o.err, o.reason)
-                    return False
-                var failures = 0
-                _ = _absorb(res, o, s, c, i, i + 1, False, failures)
-            env[].done[i] = True
-        at = runs[q + 1]
+    return True
 
 
 def _give_counts(res: CheckResult, to: I64Ptr):
     var all = [
         res.checked, res.fast_accepts, res.fast_fallbacks, res.nat_ops, res.nat_big_ops, res.forward_refs, res.peak_nodes,
-        res.peak_at, monotonic_ns(), thread_cpu_ns(),
+        res.peak_at, thread_cpu_ns(),
     ]
     for k in range(len(all)):
         to[unsafe_offset=k] = Int64(all[k])
 
 
-def _take_counts(mut res: CheckResult, of: I64Ptr, end: Int):
-    """Add what a process reported. The last one ended at `end`."""
+def _take_counts(mut res: CheckResult, of: I64Ptr):
+    """Add what a process reported."""
     res.checked += Int(of[unsafe_offset=0])
     res.fast_accepts += Int(of[unsafe_offset=1])
     res.fast_fallbacks += Int(of[unsafe_offset=2])
@@ -1345,8 +1344,7 @@ def _take_counts(mut res: CheckResult, of: I64Ptr, end: Int):
     if Int(of[unsafe_offset=6]) > res.peak_nodes:
         res.peak_nodes = Int(of[unsafe_offset=6])
         res.peak_at = Int(of[unsafe_offset=7])
-    res.par_ms[4] += (end - Int(of[unsafe_offset=8])) // 1_000_000
-    res.par_ms[5] += Int(of[unsafe_offset=9]) // 1_000_000
+    res.par_ms[5] += Int(of[unsafe_offset=8]) // 1_000_000
 
 
 @always_inline

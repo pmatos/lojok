@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The verdicts of all tracked fixtures, then the same in the order of names, in
 # which only large files are checked otherwise, in one process and in two, three
-# and five, which each have a checker with caches of another size, then
+# and nine, which each have a checker with caches of another size, then
 # those of the files that are about caches with every cache hit recomputed. The
 # next runs make faults show that need two entries to meet: one cuts record
 # hashes to a few bits and starts a new session at every declaration, the other
@@ -16,7 +16,7 @@ python3 scripts/run_tests.py --jobs "$jobs" $caches \
   tests/copies tests/hunt tests/limits tests/loader tests/order tests/parallel tests/prelude tests/reader tests/v436 tests/v438
 # the trimming that otherwise starts only in long declarations
 LOJOK_X_WIDE=0 python3 scripts/run_tests.py --jobs "$jobs" tests/deep tests/keys
-for j in 1 2 3 5; do
+for j in 1 2 3 9; do
   # shellcheck disable=SC2086
   python3 scripts/compare_orders.py --jobs "$jobs" --args "-j $j" $caches tests/copies tests/hunt tests/order tests/parallel tests/prelude
 done
