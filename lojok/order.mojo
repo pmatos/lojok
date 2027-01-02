@@ -24,10 +24,9 @@ from std.memory import bitcast
 from std.os import getenv
 
 from lojok.env import Env, D_REC
-from lojok.io import release_pages
 from lojok.level import SPtr
 from lojok.store import (
-    E_APP, E_CONST, E_LAM, E_LET, E_PI, E_PROJ, FIRST_NODE, KEYS_AT, KEYS_BYTES, KIND_BITS, N_NUM, NODE_STEP, NONE, Names, key_ptr,
+    E_APP, E_CONST, E_LAM, E_LET, E_PI, E_PROJ, FIRST_NODE, HASHED, KEYS_BYTES, KIND_BITS, N_NUM, NODE_STEP, NONE, Names, key_ptr,
     node_id, node_ptr,
 )
 
@@ -41,7 +40,8 @@ comptime _LEAST = 65536
 """A file with fewer items is checked in file order."""
 comptime _GROUP_BITS = 23
 comptime _GROUPS: UInt32 = (1 << _GROUP_BITS) - 1
-comptime _LAST_SWEEP: UInt32 = (1 << (32 - _GROUP_BITS)) - 1
+comptime _LAST_SWEEP: UInt32 = (1 << (31 - _GROUP_BITS)) - 1
+"""A key is below store.HASHED."""
 
 comptime KEYS_END = node_id(KEYS_BYTES // 4 - 16384)
 """A file with nodes from this id on is checked in file order. One run of
@@ -90,8 +90,6 @@ struct ItemKeys(Movable):
             env.items = self.items^
             self.items = List[UInt64]()
         self.decls = List[UInt32]()
-        if self.used:
-            release_pages(KEYS_AT, KEYS_BYTES)
 
     @always_inline
     def pair(self, e: Int, a: Int, b: Int):
@@ -185,15 +183,8 @@ struct ItemKeys(Movable):
     def raise_to(self, key: UInt32, end: Int):
         """What the block's own constants add to its terms, the nodes from
         `start` to `end`."""
-        var keys = key_ptr()
-        var e = self.start
-        while e + 8 * NODE_STEP <= end:
-            var x = keys.unsafe_offset(e)
-            x.unsafe_store(max(x.unsafe_load[width=8](), SIMD[DType.uint32, 8](key)))
-            e += 8 * NODE_STEP
-        while e < end:
-            keys[unsafe_offset=e] = max(keys[unsafe_offset=e], key)
-            e += NODE_STEP
+        for e in range(self.start, end, NODE_STEP):
+            key_ptr()[unsafe_offset=e] = max(key_ptr()[unsafe_offset=e], key)
 
     @always_inline
     def _key(self, s: SPtr, name: UInt32, last: UInt32) -> UInt32:
@@ -210,7 +201,7 @@ def key_after(last: UInt32, group: UInt32) -> UInt32:
     if (last & _GROUPS) > group:
         sweep += 1
         if sweep > _LAST_SWEEP:
-            return 0xFFFF_FFFF
+            return HASHED - 1
     return sweep << _GROUP_BITS | group
 
 

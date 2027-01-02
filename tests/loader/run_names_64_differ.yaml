@@ -1,0 +1,3 @@
+outcome: accept
+description: |
+  run_all_ok and two definitions whose names of 64 characters differ in the last one.

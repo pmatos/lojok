@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok and a definition by a name with a number that has a leading zero.
