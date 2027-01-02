@@ -538,6 +538,9 @@ Mathlib, instructions by DynamoRIO, profiles not trained again:
 | `-j 8` | 57.46 G | 53.53 G |
 | `-j 8`, caches an eighth as large | 57.46 G | 54.19 G |
 
+On main a9883e4, whose reader takes less, it is 48.05 and 48.04 G at `-j 1` and
+55.67 and 51.72 G at `-j 8`.
+
 The peak of all processes' memory at `-j 8` is 11.6 GB, as before (the sum of
 `Pss`, sampled).
 

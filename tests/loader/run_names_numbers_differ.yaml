@@ -1,0 +1,3 @@
+outcome: accept
+description: |
+  run_all_ok and definitions whose names end in numbers of 8 to 10 digits with the same last ones, or the same last 32 bits.

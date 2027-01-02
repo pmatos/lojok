@@ -27,9 +27,10 @@ from lojok.lines import (
     K_NINES, K_LOW, K_BOTH, K_TEXT, K_SPAN, K_TENS, K_HUNDREDS, K_MYRIADS, K_TWO, K_ONE, K_IDX, K_FADD, K_REC, K_BITS,
     K_SEEN, K_UPPER, K_NOTC, K_FIELDS, K_SOLO, S_P, S_N, S_PARTS, S_MASK, S_NEW, S_DUE, SH_APPS, SH_NEXT,
     K_HEAD_BITS, K_REST_BITS, K_LAM_BOTH, K_LAM_ADD, K_UNDER, K_KEEP, SH_HEADS, SH_RESTS, HEAD_COUNT, REST_COUNT,
-    B_TEXT, B_SPAN, B_NINE, B_NEXT, LAM_FROM,
+    B_TEXT, B_SPAN, B_NINE, B_NEXT, LAM_FROM, CONST_NAME, SH_NAMED, SH_LISTED,
+    S_NAMES, S_DECLARED, S_DECLARED_LEN, S_KEYS, S_LISTS, S_LISTS_MASK,
 )
-from lojok.store import E_APP, E_LAM, E_LET, E_PI, E_STR, FIRST_NODE, KEYS_AT, KIND_BITS, NODES_AT, PARTS_AT, SHARED_INFO, USED_INFO
+from lojok.store import E_APP, E_LAM, E_LET, E_PI, E_STR, FIRST_NODE, KIND_BITS, NODES_AT, PARTS_AT, Masks, NodeKeys, Reps, SHARED_INFO, USED_INFO
 
 # Registers:
 #   rdi          where the next line starts
@@ -126,22 +127,12 @@ def _numbers(nine: String) -> String:
     )
 
 
-def _key(by: Int, keys: Bool) -> String:
-    """TermTables.put_key for the node r11 + by."""
-    if not keys:
-        return ""
-    return (
-        "vmovd 0x17FFFFFF(%rdx), %xmm6\n"
-        "vpmaxud 0x17FFFFFF(%rsi), %xmm6, %xmm6\n"
-        "vmovd %xmm6, " + String(0x17FF_FFFF + by) + "(%r11)\n"
-    )
-
-
 def _probe(i: String, by: Int) -> String:
     """CopyTable.first for the node r11 + by with the parts r12 and r13, as
     far as it finds them: the node gets the one that is there. _probe_rest
     has the rest."""
     return (
+        _l("probe" + i) + ":\n"
         "rorxq $$32, %r12, %rbx\n"
         "crc32q %r13, %rbx\n"
         "andq %r10, %rbx\n"
@@ -152,8 +143,26 @@ def _probe(i: String, by: Int) -> String:
         + _l("found" + i) + ":\n"
         "movl -0x80000000(%r9,%rbx), %edx\n"
         + _l("copy" + i) + ":\n"
-        "movl %edx, " + _rec(8 * by + 28, "r11") + "\n"
+        "movl %edx, " + _rec(8 * by + 24, "r11") + "\n"
     )
+
+
+def _parts(to: String, mask: StaticString) -> String:
+    """The parts in r12 and r13, which have the masks of the operands, where
+    these may be longer than 32 bits. In the usual case they are not, and the
+    upper half of an operand's mask is 0: one instruction then reads it
+    together with the operand's first node. The mask for r13 is another one
+    under a binder, in r14."""
+    var r = String("")
+    for k in range(2):
+        var part = String("r12") if k == 0 else String("r13")
+        r += (
+            "pextq %" + (String("rbx") if k == 0 else String(mask)) + ", %" + part + ", %" + part + "\n"
+            "movl " + (_rec(24, "rdx") if k == 0 else _rec(24, "rsi")) + ", %eax\n"
+            "shlq $$32, %rax\n"
+            "orq %rax, %" + part + "\n"
+        )
+    return r + "jmp " + _l(to) + "\n"
 
 
 def _probe_rest(i: String, by: Int, kind: Int, new_to: String) -> String:
@@ -192,15 +201,15 @@ def _probe_rest(i: String, by: Int, kind: Int, new_to: String) -> String:
         "cmovbq %r13, %r14\n"
         "shrq $$32, %r14\n"
         + even
-        + "movl " + _rec(32, "r14") + ", %eax\n"
-        "andl $$" + String(Int(KIND_BITS)) + ", %eax\n"
-        "cmpl $$" + String(3 + kind) + ", %eax\n"
+        + "cmpb $$" + String(3 + kind) + ", " + _rec(32, "r14") + "\n"
         "jne " + _l("none" + i) + "\n"
         "movq " + _rec(48, "r14") + ", %rsi\n"
         "movl " + _rec(36, "r14") + ", %eax\n"
         "movq " + _rec(16, "rax") + ", %rdx\n"
         "pextq %rsi, %rdx, %rdx\n"
-        "orq " + _rec(24, "rax") + ", %rdx\n"
+        "movl " + _rec(24, "rax") + ", %eax\n"
+        "shlq $$32, %rax\n"
+        "orq %rax, %rdx\n"
         + mark
         + "cmpq %rdx, %r12\n"
         "jne " + _l("none" + i) + "\n"
@@ -210,10 +219,12 @@ def _probe_rest(i: String, by: Int, kind: Int, new_to: String) -> String:
         "movq " + _rec(16, "rax") + ", %rdx\n"
         + wide
         + "pextq %rsi, %rdx, %rdx\n"
-        "orq " + _rec(24, "rax") + ", %rdx\n"
+        "movl " + _rec(24, "rax") + ", %eax\n"
+        "shlq $$32, %rax\n"
+        "orq %rax, %rdx\n"
         "cmpq %rdx, %r13\n"
         "jne " + _l("none" + i) + "\n"
-        "movl " + _rec(60, "r14") + ", %edx\n"
+        "movl " + _rec(56, "r14") + ", %edx\n"
         "movl %edx, -0x80000000(%r9,%rbx)\n"
         "jmp " + _l("copy" + i) + "\n"
         + _l("none" + i) + ":\n"
@@ -223,7 +234,7 @@ def _probe_rest(i: String, by: Int, kind: Int, new_to: String) -> String:
     )
 
 
-def _app(id: StaticString, by: Int, x: StaticString, keys: Bool) -> String:
+def _app(id: StaticString, by: Int, x: StaticString) -> String:
     """Make the node r11 + by of the application whose fields are in the
     vector x: TermTables.put_app without the search for its first copy. The
     record has the node itself as that."""
@@ -242,7 +253,6 @@ def _app(id: StaticString, by: Int, x: StaticString, keys: Bool) -> String:
         "vpternlogd $$0xF8, " + _at(K_REC + 32) + ", %ymm6, %ymm5\n"
         "vpaddd %ymm" + String(x) + ", %ymm5, %ymm5\n"
         "vmovdqu %ymm5, " + _rec(8 * by, "r11") + "\n"
-        + _key(by, keys)
     )
 
 
@@ -258,10 +268,10 @@ def _look(id: StaticString, by: Int) -> String:
         + _l("look" + i) + ":\n"
         "movq " + _rec(16, "rdx") + ", %r12\n"
         "pextq %rbx, %r12, %r12\n"
-        "orq " + _rec(24, "rdx") + ", %r12\n"
+        "orq " + _rec(20, "rdx") + ", %r12\n"
         "movq " + _rec(16, "rsi") + ", %r13\n"
         "pextq %rbx, %r13, %r13\n"
-        "orq " + _rec(24, "rsi") + ", %r13\n"
+        "orq " + _rec(20, "rsi") + ", %r13\n"
         + _probe(i, by)
     )
 
@@ -290,11 +300,13 @@ def _look_rest(id: StaticString, by: Int, new_to: String) -> String:
         "popcntq %rbx, %r12\n"
         "cmpq $$30, %r12\n"
         "ja " + _l(new_to) + "\n"
-        "jmp " + _l("look" + i) + "\n"
+        "movq " + _rec(16, "rdx") + ", %r12\n"
+        "movq " + _rec(16, "rsi") + ", %r13\n"
+        + _parts("probe" + i, "rbx")
     )
 
 
-def _binder(pi: Bool, new: Bool, keys: Bool, nine: Bool) -> String:
+def _binder(pi: Bool, new: Bool, nine: Bool) -> String:
     """Read the lam or forallE line at rdi and make its node:
     TermTables.put_binder. `new` says that the node before it is its own
     first copy."""
@@ -311,8 +323,11 @@ def _binder(pi: Bool, new: Bool, keys: Bool, nine: Bool) -> String:
         )
     var r = _l(i) + ":\n"
     if not pi:
-        # the dispatch saw `{"ie`
-        r += "cmpw $$0x3A22, 4(%rdi)\njne " + _l("end" + s) + "\n"
+        # the shape does not have `{"ie":`
+        r += (
+            "cmpl $$0x6569227B, (%rdi)\njne " + _l("end" + s) + "\n"
+            "cmpw $$0x3A22, 4(%rdi)\njne " + _l("end" + s) + "\n"
+        )
     r += (
         _half(heads, K_HEAD_BITS + 16 * kind, 0 if pi else LAM_FROM, "rax", "zmm0", "k1")
         + _half(rests, K_REST_BITS + 16 * kind, 0, "rcx", "zmm1", "k2")
@@ -323,70 +338,63 @@ def _binder(pi: Bool, new: Bool, keys: Bool, nine: Bool) -> String:
         "vpcmpnltuq %zmm19, %zmm2, %k2\n"
         "vpaddd " + _at(K_ONE) + ", %zmm19, %zmm19\n"
         "kmovw %k2, %edx\n"
-        "testb $$0x10, %dl\n"
-        "je " + _l("odd" + i) + "\n"
+        "jmpq *" + _binders_at(new, pi) + "(%r15,%rdx,8)\n"
+        + _l("far" + i) + ":\n"
     )
-    # the info: the type's lbr or the body's less one, and the flags of both;
-    # then the mask: the type's variables, and the body's but its own. The
-    # node is its own first copy until another is found.
+    # The record: the variables of the body's mask move one down, and its lbr,
+    # as a number with a sign. Then the greater of both lbr and of both keys,
+    # and all flags and variables that are in one of them. The node is its own
+    # first copy until another is found.
     var made = (
         "vpermd %zmm2, %zmm20, %zmm3{%k4}{z}\n"
-        "vpaddd " + _at(K_LAM_ADD + 32 * kind) + ", %xmm3, %xmm3\n"
+        "vpaddd " + _at(K_LAM_ADD + 32 * kind) + ", %ymm3, %ymm3\n"
         "vpextrd $$1, %xmm3, %edx\n"
         "vpextrd $$2, %xmm3, %esi\n"
-        "vmovdqu " + _rec(0, "rdx") + ", %xmm5\n"
-        "vmovdqu " + _rec(0, "rsi") + ", %xmm6\n"
-        "vpsubd " + _at(K_UNDER) + ", %xmm6, %xmm7\n"
-        "vpmaxsd %xmm7, %xmm5, %xmm7\n"
-        "vpor %xmm6, %xmm5, %xmm5\n"
-        "vpternlogd $$0xD8, " + _at(K_REC + 32) + ", %xmm7, %xmm5\n"
-        "vpternlogd $$0xEC, " + _at(K_KEEP) + ", %xmm3, %xmm5\n"
-        "vmovdqu %xmm5, " + _rec(0, "r11") + "\n"
-        + _key(0, keys)
-        + "movq " + _rec(16, "rdx") + ", %r12\n"
+        "vmovdqu " + _rec(0, "rdx") + ", %ymm5\n"
+        "vmovdqu " + _rec(0, "rsi") + ", %ymm6\n"
+        "vpsraq $$1, %ymm6, %ymm6{%k4}\n"
+        "vpsubd " + _at(K_UNDER) + ", %ymm6, %ymm7\n"
+        "vpmaxsd %ymm7, %ymm5, %ymm7\n"
+        "vpor %ymm6, %ymm5, %ymm5\n"
+        "vpternlogd $$0xD8, " + _at(K_REC + 32) + ", %ymm7, %ymm5\n"
+        "vpternlogd $$0xEC, " + _at(K_KEEP) + ", %ymm3, %ymm5\n"
+        "vmovdqu %ymm5, " + _rec(0, "r11") + "\n"
+    )
+    r += (
+        made
+        + "movq " + _rec(16, "r11") + ", %rbx\n"
+        "leaq -1(%rbx), %r14\n"
+        "cmpq $$0x3FFFFFFE, %r14\n"
+        "ja " + _l("rare" + i) + "\n"
+        + _l("look" + i) + ":\n"
+        "movq " + _rec(16, "rdx") + ", %r12\n"
+        "pextq %rbx, %r12, %r12\n"
+        "orq " + _rec(20, "rdx") + ", %r12\n"
+        "leaq 1(%rbx,%rbx), %rbx\n"
         "movq " + _rec(16, "rsi") + ", %r13\n"
-        "movq %r13, %rbx\n"
-        "sarq $$1, %rbx\n"
-        "orq %r12, %rbx\n"
-        "movq %rbx, " + _rec(16, "r11") + "\n"
-        "movl %r11d, " + _rec(28, "r11") + "\n"
+        "pextq %rbx, %r13, %r13\n"
+        "orq " + _rec(20, "rsi") + ", %r13\n"
+        + _l("mark" + i) + ":\n"
+        "btsq $$" + String(33 if pi else 31) + ", %r12\n"
+        + _probe(i, 0)
+        + "addq $$4, %r11\n"
+        + _next(False)
     )
     if new:
         # its body or its type is the node before it, which no earlier node
         # has: no search. A mask that is not exact is left to
         # TermTables.odd_binder.
         r += (
-            "testb $$5, %dl\n"
-            "jne " + _l("near" + i) + "\n"
-        )
-    r += (
-        made
-        + "leaq -1(%rbx), %r14\n"
-        "cmpq $$0x3FFFFFFE, %r14\n"
-        "ja " + _l("rare" + i) + "\n"
-        + _l("look" + i) + ":\n"
-        "pextq %rbx, %r12, %r12\n"
-        "orq " + _rec(24, "rdx") + ", %r12\n"
-        "btsq $$" + String(33 if pi else 31) + ", %r12\n"
-        "leaq 1(%rbx,%rbx), %rbx\n"
-        "pextq %rbx, %r13, %r13\n"
-        "orq " + _rec(24, "rsi") + ", %r13\n"
-        + _probe(i, 0)
-        + "addq $$4, %r11\n"
-        "jmp " + _l("next_copy") + "\n"
-    )
-    if new:
-        r += (
             _l("near" + i) + ":\n"
             + made
-            + "testq %rbx, %rbx\n"
+            + "cmpl $$0, " + _rec(20, "r11") + "\n"
             "js " + _l("odd" + i) + "\n"
         )
     return (
         r
         + _l("first" + i) + ":\n"
         "addq $$4, %r11\n"
-        "jmp " + _l("next_new") + "\n"
+        + _next(True)
         + _probe_rest(i, 0, 1 + kind, "first" + i)
         # a closed node is its own first copy, and so is one with many
         # variables
@@ -397,13 +405,98 @@ def _binder(pi: Bool, new: Bool, keys: Bool, nine: Bool) -> String:
         "popcntq %rbx, %r14\n"
         "cmpq $$30, %r14\n"
         "ja " + _l("first" + i) + "\n"
-        "jmp " + _l("look" + i) + "\n"
+        "leaq 1(%rbx,%rbx), %r14\n"
+        "movq " + _rec(16, "rdx") + ", %r12\n"
+        "movq " + _rec(16, "rsi") + ", %r13\n"
+        + _parts("mark" + i, "r14")
         + _l("odd" + i) + ":\n"
         "vpsubd " + _at(K_ONE) + ", %zmm19, %zmm19\n"
         + _l("back" + i) + ":\n"
         "subq " + _half_of(rests, B_NEXT, "rcx") + ", %rdi\n"
         "subq " + _half_of(heads, B_NEXT, "rax") + ", %rdi\n"
         "jmp " + _l("end" + s) + "\n"
+    )
+
+
+def _const(new: Bool, nine: Bool) -> String:
+    """Read the const line at rdi and make its node, if its level list is one
+    whose text was met before and its name is declared. The first bytes after
+    '9' behind the start of its name are u, s, a colon, the bracket that opens
+    the list and, as a list has only digits and commas, the one that closes it. Nothing
+    changes until all is known to be right."""
+    var s = String("_new") if new else String("_copy")
+    var end = _l("end" + s) + "\n"
+    var nines = String("")
+    if nine:
+        nines = "vpaddd " + _at(SH_LISTED + B_NINE) + ", %zmm2, %zmm2\n"
+    var rest = String(CONST_NAME) + "(%rdi,%rcx)"
+    return (
+        _l("const" + s) + ":\n"
+        "vpcmpltub (%rdi), %zmm16, %k1\n"
+        "kmovq %k1, %rdx\n"
+        "shrq $$" + String(CONST_NAME) + ", %rdx\n"
+        "tzcntq %rdx, %rax\n"
+        "blsrq %rdx, %rdx\n"
+        "blsrq %rdx, %rdx\n"
+        "blsrq %rdx, %rdx\n"
+        "blsrq %rdx, %rdx\n"
+        "tzcntq %rdx, %rcx\n"
+        # the text of the list with its last bracket, then zeros
+        "blsmskq %rdx, %rdx\n"
+        "leal 5(%rax), %ebx\n"
+        "shrxq %rbx, %rdx, %rdx\n"
+        "kmovd %edx, %k2\n"
+        "vmovdqu8 " + String(CONST_NAME + 5) + "(%rdi,%rax), %ymm4{%k2}{z}\n"
+        # LevelText.place
+        "vextracti128 $$1, %ymm4, %xmm5\n"
+        "vaesenc %xmm5, %xmm4, %xmm5\n"
+        "vaesenc %xmm4, %xmm5, %xmm5\n"
+        "vmovq %xmm5, %rbx\n"
+        "andq " + _at(S_LISTS_MASK) + ", %rbx\n"
+        "addq " + _at(S_LISTS) + ", %rbx\n"
+        "vpcmpneqd (%rbx), %ymm4, %k2\n"
+        "shll $$6, %eax\n"
+        "vmovdqu64 " + _half_of(SH_NAMED, 0, "rax") + ", %zmm0\n"
+        "vpermi2b (%rdi), %zmm17, %zmm0\n"
+        "vpsubb " + _half_of(SH_NAMED, B_TEXT, "rax") + ", %zmm0, %zmm0\n"
+        "vpcmpnleub " + _half_of(SH_NAMED, B_SPAN, "rax") + ", %zmm0, %k1\n"
+        "korq %k1, %k2, %k1\n"
+        "vmovdqu64 " + _at(SH_LISTED) + ", %zmm1\n"
+        "vpermi2b " + rest + ", %zmm17, %zmm1\n"
+        "vpsubb " + _at(SH_LISTED + B_TEXT) + ", %zmm1, %zmm1\n"
+        "vpcmpnleub " + _at(SH_LISTED + B_SPAN) + ", %zmm1, %k2\n"
+        "korq %k1, %k2, %k1\n"
+        "vpaddb %zmm0, %zmm1, %zmm1{%k3}{z}\n"
+        + _numbers(nines)
+        + "jne " + end
+        + "vpcmpnltuq %zmm19, %zmm2, %k2\n"
+        "kmovw %k2, %edx\n"
+        "testb $$0x10, %dl\n"
+        "je " + end
+        # the name, what declares it and the key of that
+        + "vextracti32x4 $$3, %zmm2, %xmm3\n"
+        "vpextrd $$1, %xmm3, %edx\n"
+        "movq " + _at(S_NAMES) + ", %rsi\n"
+        "movl (%rsi,%rdx), %edx\n"
+        "cmpq " + _at(S_DECLARED_LEN) + ", %rdx\n"
+        "jae " + end
+        + "movq " + _at(S_DECLARED) + ", %rsi\n"
+        "movl (%rsi,%rdx,4), %esi\n"
+        "cmpl $$-1, %esi\n"
+        "je " + end
+        + "movq " + _at(S_KEYS) + ", %rax\n"
+        "movl (%rax,%rsi,4), %eax\n"
+        "vmovdqu 32(%rbx), %xmm3\n"
+        "vpinsrd $$1, %edx, %xmm3, %xmm3\n"
+        "vmovdqu %xmm3, " + _rec(0, "r11") + "\n"
+        "movq $$0, " + _rec(16, "r11") + "\n"
+        "movl %r11d, " + _rec(24, "r11") + "\n"
+        "movl %eax, " + _rec(28, "r11") + "\n"
+        "vpaddd " + _at(K_ONE) + ", %zmm19, %zmm19\n"
+        "addq " + _at(SH_LISTED + B_NEXT) + ", %rdi\n"
+        "addq %rcx, %rdi\n"
+        "addq $$4, %r11\n"
+        + _next(True)
     )
 
 
@@ -438,34 +531,102 @@ def _one(new: Bool) -> String:
     return r
 
 
-def _lines(new: Bool, keys: Bool, nine: Bool) -> String:
-    """The loop where the node before the next line is its own first copy,
-    or where it is not or need not be: the lines are read, and the nodes
-    made by the code that the tables name."""
+def _kinds(new: Bool, app: Bool) -> String:
+    """The jump table for the next line, by its third byte. An app line goes
+    to the end if it is not for the code that reads two lines."""
     var s = String("_new") if new else String("_copy")
-    var at = 0 if new else 768
-    var nine1 = String("")
-    var nine2 = String("")
-    if nine:
-        nine1 = "vpaddd " + _shape(64, "rax") + ", %zmm2, %zmm2\n"
-        nine2 = "vpaddd " + _shape(128, "rcx") + ", %zmm2, %zmm2\n"
-    var fields = String("vpermd %zmm2, %zmm20, %zmm3{%k4}{z}\nvpaddd ") + _at(K_FADD) + ", %zmm3, %zmm3\n"
+    var r = String("")
+    for c in range(256):
+        var to = String("end")
+        if c == 97 and app:
+            to = String("lines")
+        elif c == 105:
+            to = String("lam")
+        elif c == 102:
+            to = String("pi")
+        elif c == 99:
+            to = String("const")
+        r += ".quad " + _l(to + s) + "\n"
+    return r
+
+
+def _binders(new: Bool, pi: Bool) -> String:
+    """The jump table for a binder line, by the bits of _one."""
+    var i = (String("pi") if pi else String("lam")) + (String("_new") if new else String("_copy"))
+    var r = String("")
+    for k in range(32):
+        var to = String("odd")
+        if k & 0x10 != 0:
+            to = String("near") if new and k & 5 != 0 else String("far")
+        r += ".quad " + _l(to + i) + "\n"
+    return r
+
+
+# The tables at r15: for each `new`, those of _two, _one, _kinds with and
+# without app lines, and _binders for lam and forallE.
+comptime _TABLES = 8 * (64 + 32 + 256 + 256 + 32 + 32)
+
+
+def _tables(new: Bool) -> String:
+    return _two(new) + _one(new) + _kinds(new, True) + _kinds(new, False) + _binders(new, False) + _binders(new, True)
+
+
+def _tables_at(new: Bool) -> Int:
+    return 0 if new else _TABLES
+
+
+def _binders_at(new: Bool, pi: Bool) -> String:
+    return String(_tables_at(new) + 8 * (64 + 32 + 2 * 256 + (32 if pi else 0)))
+
+
+def _next(new: Bool, app: Bool = True) -> String:
+    """Go on to the next line, whatever its kind."""
     return (
-        # two app lines
-        _l("lines" + s) + ":\n"
-        + _line("rax", "zmm0")
+        "movzbl 2(%rdi), %eax\n"
+        "jmpq *" + String(_tables_at(new) + 8 * (64 + 32 + (0 if app else 256))) + "(%r15,%rax,8)\n"
+    )
+
+
+def _nine(shape: StaticString, second: Bool, nine: Bool) -> String:
+    """Add what the ninth digits of an app line are worth."""
+    if not nine:
+        return String("")
+    return "vpaddd " + _shape(128 if second else 64, shape) + ", %zmm2, %zmm2\n"
+
+
+comptime _FIELDS = "vpermd %zmm2, %zmm20, %zmm3{%k4}{z}\nvpaddd " + _at(K_FADD) + ", %zmm3, %zmm3\n"
+
+
+def _pair(new: Bool, nine: Bool) -> String:
+    """Read two app lines, and go to the code for their nodes."""
+    return (
+        _line("rax", "zmm0")
         + _line("rcx", "zmm1")
         + "vpmaxub %zmm0, %zmm1, %zmm2\n"
         "vpcmpnleub " + _at(K_SPAN) + ", %zmm2, %k1\n"
         "vpermt2b %zmm0, %zmm18, %zmm1\n"
-        + _numbers(nine1 + nine2)
-        + "jne " + _l("line" + s) + "\n"
+        + _numbers(_nine("rax", False, nine) + _nine("rcx", True, nine))
+        + "jne " + _l("line" + (String("_new") if new else String("_copy"))) + "\n"
         "vpcmpnltuq %zmm19, %zmm2, %k2\n"
         "vpaddd " + _at(K_TWO) + ", %zmm19, %zmm19\n"
         "kmovw %k2, %edx\n"
-        + fields
+        + _FIELDS
         + "vextracti64x4 $$1, %zmm3, %ymm4\n"
-        "jmpq *" + String(at) + "(%r15,%rdx,8)\n"
+        "jmpq *" + String(_tables_at(new)) + "(%r15,%rdx,8)\n"
+    )
+
+
+def _lines(new: Bool, nine: Bool) -> String:
+    """The loop where the node before the next line is its own first copy,
+    or where it is not or need not be: the lines are read, and the nodes
+    made by the code that the tables name."""
+    var s = String("_new") if new else String("_copy")
+    return (
+        _l("next" + s) + ":\n"
+        + _next(new)
+        # two app lines
+        + _l("lines" + s) + ":\n"
+        + _pair(new, nine)
         # the second own id is not the next one, or the first: undo, and
         # try the first line
         + _l("no_two" + s) + ":\n"
@@ -477,43 +638,35 @@ def _lines(new: Bool, keys: Bool, nine: Bool) -> String:
         "je " + _l("other" + s) + "\n"
         "vpcmpnleub " + _at(K_SPAN) + ", %zmm0, %k1\n"
         "vmovdqu8 %zmm0, %zmm1{%k3}{z}\n"
-        + _numbers(nine1)
+        + _numbers(_nine("rax", False, nine))
         + "jne " + _l("back" + s) + "\n"
         "vpcmpnltuq %zmm19, %zmm2, %k2\n"
         "vpaddd " + _at(K_ONE) + ", %zmm19, %zmm19\n"
         "kmovw %k2, %edx\n"
-        + fields
-        + "jmpq *" + String(at + 512) + "(%r15,%rdx,8)\n"
+        + _FIELDS
+        + "jmpq *" + String(_tables_at(new) + 512) + "(%r15,%rdx,8)\n"
         + _l("no_one" + s) + ":\n"
         "vpsubd " + _at(K_ONE) + ", %zmm19, %zmm19\n"
         + _l("back" + s) + ":\n"
         "subq " + _shape(SH_NEXT, "rax") + ", %rdi\n"
         "jmp " + _l("end" + s) + "\n"
-        # which kind of line is next
-        + _l("next" + s) + ":\n"
-        "cmpl $$0x7061227B, (%rdi)\n"
-        "je " + _l("lines" + s) + "\n"
         + _l("other" + s) + ":\n"
-        "cmpl $$0x6569227B, (%rdi)\n"
-        "je " + _l("lam" + s) + "\n"
-        "cmpl $$0x6F66227B, (%rdi)\n"
-        "je " + _l("pi" + s) + "\n"
+        + _next(new, False)
         + _l("end" + s) + ":\n"
         "movq $$" + String(1 if new else 0) + ", " + _at(S_NEW) + "\n"
         "jmp " + _l("end") + "\n"
-        + _binder(False, new, keys, nine)
-        + _binder(True, new, keys, nine)
+        + _binder(False, new, nine)
+        + _binder(True, new, nine)
+        + _const(new, nine)
     )
 
 
-def _code(keys: Bool, nine: Bool) -> String:
+def _code(nine: Bool) -> String:
     return (
         ".pushsection .data.rel.ro,\"aw\",@progbits\n.p2align 3\n"
         + _l("to") + ":\n"
-        + _two(True)
-        + _one(True)
-        + _two(False)
-        + _one(False)
+        + _tables(True)
+        + _tables(False)
         + ".popsection\n"
         "movq " + _at(S_P) + ", %rdi\n"
         "movq " + _at(S_N) + ", %r11\n"
@@ -536,46 +689,49 @@ def _code(keys: Bool, nine: Bool) -> String:
         "cmpq $$0, " + _at(S_NEW) + "\n"
         "je " + _l("next_copy") + "\n"
         "jmp " + _l("next_new") + "\n"
-        + _lines(True, keys, nine)
-        + _lines(False, keys, nine)
+        + _lines(True, nine)
+        + _lines(False, nine)
         # Two app lines. Both nodes come after their operands' first nodes:
         # no search.
         + _l("two_ss") + ":\n"
-        + _app("1a", 0, "3", keys)
+        + _app("1a", 0, "3")
         + _l("skip2") + ":\n"
-        + _app("2a", 4, "4", keys)
+        + _app("2a", 4, "4")
         + _l("two_new") + ":\n"
         "addq $$8, %r11\n"
-        "jmp " + _l("lines_new") + "\n"
+        + _pair(True, nine)
         # only the first does
         + _l("two_sl") + ":\n"
-        + _app("1b", 0, "3", keys)
+        + _app("1b", 0, "3")
         + "jmp " + _l("look2") + "\n"
         # only the second does, if the first is new
         + _l("two_lx") + ":\n"
-        + _app("1c", 0, "3", keys)
+        + _app("1c", 0, "3")
         + _look("1c", 0)
-        + "jmp " + _l("look2") + "\n"
+        + _app("2c", 4, "4")
+        + _look("2c", 4)
+        + "addq $$8, %r11\n"
+        + _pair(False, nine)
         # neither
         + _l("two_ll") + ":\n"
-        + _app("1d", 0, "3", keys)
+        + _app("1d", 0, "3")
         + _look("1d", 0)
         + _l("look2") + ":\n"
-        + _app("2b", 4, "4", keys)
+        + _app("2b", 4, "4")
         + _look("2b", 4)
         + "addq $$8, %r11\n"
-        "jmp " + _l("lines_copy") + "\n"
+        + _pair(False, nine)
         # one app line
         + _l("one_s") + ":\n"
-        + _app("3a", 0, "3", keys)
+        + _app("3a", 0, "3")
         + _l("one_new") + ":\n"
         "addq $$4, %r11\n"
-        "jmp " + _l("next_new") + "\n"
+        + _next(True)
         + _l("one_l") + ":\n"
-        + _app("3b", 0, "3", keys)
+        + _app("3b", 0, "3")
         + _look("3b", 0)
         + "addq $$4, %r11\n"
-        "jmp " + _l("next_copy") + "\n"
+        + _next(False)
         # the ways out in front of an app line that was gone past: its
         # function may not be used. What the node before is, is not kept
         # here.
@@ -596,6 +752,8 @@ def _code(keys: Bool, nine: Bool) -> String:
         + _app_rest("1b", "odd1")
         + _app_rest("1c", "odd1")
         + _look_rest("1c", 0, "skip2")
+        + _app_rest("2c", "odd2")
+        + _look_rest("2c", 4, "two_new")
         + _app_rest("1d", "odd1")
         + _look_rest("1d", 0, "look2")
         + _app_rest("2b", "odd2")
@@ -610,31 +768,23 @@ def _code(keys: Bool, nine: Bool) -> String:
     )
 
 
-comptime _KEYS = _code(True, False)
-comptime _KEYS_NINE = _code(True, True)
-comptime _PLAIN = _code(False, False)
-comptime _PLAIN_NINE = _code(False, True)
+comptime _EIGHT = _code(False)
+comptime _NINE = _code(True)
 
 
 @no_inline
-def run512[KEYS: Bool, NINE: Bool](tables: Int):
+def run512[NINE: Bool](tables: Int):
     """Read app, lam and forallE lines from S_P of the tables on, for as long
     as they are as lean4export writes them and S_DUE allows, into the nodes
-    from S_N on. Both then say where that ended. With KEYS the nodes get
-    their ItemKeys; numbers of 9 digits need NINE."""
+    from S_N on. Both then say where that ended. Numbers of 9 digits need
+    NINE."""
     # the numbers that the code has
     comptime assert NODES_AT - 8 * FIRST_NODE == 0x6FFF_FFF8
-    comptime assert KEYS_AT - FIRST_NODE == 0x17FF_FFFF
+    comptime assert Masks.AT == 16 and Reps.AT == 24 and NodeKeys.AT == 28
     comptime assert PARTS_AT == 0x8000_0000
     comptime assert SHARED_INFO == 0x800 and USED_INFO == 0x400 and (E_LET | E_STR) == 0x18
-    comptime assert E_APP == 3 and E_LAM == 4 and E_PI == 5
-    comptime if KEYS:
-        comptime if NINE:
-            inlined_assembly[_KEYS_NINE, NoneType, constraints="{r8}," + _CLOBBERS, has_side_effect=True](tables)
-        else:
-            inlined_assembly[_KEYS, NoneType, constraints="{r8}," + _CLOBBERS, has_side_effect=True](tables)
+    comptime assert E_APP == 3 and E_LAM == 4 and E_PI == 5 and KIND_BITS == 0x7F
+    comptime if NINE:
+        inlined_assembly[_NINE, NoneType, constraints="{r8}," + _CLOBBERS, has_side_effect=True](tables)
     else:
-        comptime if NINE:
-            inlined_assembly[_PLAIN_NINE, NoneType, constraints="{r8}," + _CLOBBERS, has_side_effect=True](tables)
-        else:
-            inlined_assembly[_PLAIN, NoneType, constraints="{r8}," + _CLOBBERS, has_side_effect=True](tables)
+        inlined_assembly[_EIGHT, NoneType, constraints="{r8}," + _CLOBBERS, has_side_effect=True](tables)

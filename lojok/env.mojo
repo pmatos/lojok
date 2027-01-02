@@ -6,6 +6,8 @@ offset and length. Each record of an `inductive` line becomes one
 declaration, and all of them share a block id.
 """
 
+from std.sys import size_of
+
 from lojok.store import NONE
 
 comptime D_AXIOM: UInt8 = 0
@@ -200,6 +202,29 @@ struct Env(Copyable, Movable):
         self.by_name[n] = idx
         self.decls.append(d^)
         return idx
+
+    @always_inline
+    def takes(self, name: UInt32) -> Bool:
+        """Whether append() may declare this name."""
+        return Int(name) < len(self.by_name) and self.by_name.unsafe_get(Int(name)) == NONE
+
+    @always_inline
+    def append(mut self, name: UInt32, like: List[Decl]) -> Pointer[Decl, MutUntrackedOrigin]:
+        """add() for a name that takes() allows, with the first record of
+        `like` copied as bytes. The caller writes the fields that differ."""
+        var n = len(self.decls)
+        if n == self.decls.capacity():
+            self.decls.reserve(2 * n + 64)
+        comptime assert size_of[Decl]() == 80
+        var to = Pointer[Decl, MutUntrackedOrigin](unsafe_from_address=Int(self.decls.unsafe_ptr()) + 80 * n)
+        var bytes = to.unsafe_bitcast[UInt8]()
+        var of = like.unsafe_ptr().unsafe_bitcast[UInt8]()
+        bytes.unsafe_store(of.unsafe_load[width=64]())
+        bytes.unsafe_offset(64).unsafe_store(of.unsafe_offset(64).unsafe_load[width=16]())
+        self.decls.resize(unsafe_uninit_length=n + 1)
+        self.by_name.unsafe_set(Int(name), UInt32(n))
+        to[].name = name
+        return to
 
     def lookup(self, name: UInt32) -> UInt32:
         if Int(name) >= len(self.by_name):

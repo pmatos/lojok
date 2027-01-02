@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok with the constructors of Bool listed in the other order.

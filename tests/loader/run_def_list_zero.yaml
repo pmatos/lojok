@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok with a leading zero in the list of universe parameters.
