@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok and two definitions by the same name with a number of 10 digits, which the file has twice.

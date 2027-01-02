@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok with the first rule of Bool.rec for the second constructor.

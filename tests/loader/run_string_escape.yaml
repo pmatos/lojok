@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok and an unused string literal with an escape that JSON does not have.

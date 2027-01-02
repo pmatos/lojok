@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok with a Bool.rec that says it has rule K.

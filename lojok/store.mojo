@@ -20,6 +20,7 @@ those take memory.
 
 from std.atomic import Atomic, Ordering
 from std.sys.intrinsics import prefetch
+from std.sys._assembly import inlined_assembly
 
 from std.bit import byte_swap
 from std.sys import CompilationTarget, size_of, exit
@@ -131,9 +132,9 @@ def mix(h: UInt64, v: UInt64) -> UInt64:
 
 
 @always_inline
-def _nz(h: UInt32) -> UInt32:
-    """A computed hash is never 0, which marks one not computed yet."""
-    return h if h != 0 else 1
+def const_info(has_param: Bool) -> UInt32:
+    """The info of a constant whose levels have a parameter or not."""
+    return E_CONST | SHARED_INFO | (F_LPARAM << _FLAG_SHIFT if has_param else 0)
 
 
 def fold(h: UInt64) -> UInt32:
@@ -171,8 +172,8 @@ comptime NODES_AT = 0x3_B000_0000
 has one. An x86 address can hold a constant below 2^31, so with the ids below
 reaching a node takes no pointer from memory."""
 comptime NODE_BYTES = 32
-"""What a node takes: a Node, its mask (Store.masks), its hash and the first
-node that it is a copy of (Store.reps)."""
+"""What a node takes: a Node, its mask (Store.masks), the first node that it is
+a copy of (Store.reps) and its hash, where its key is while the loader runs."""
 comptime NODE_STEP = NODE_BYTES // 8
 comptime FIRST_NODE = (NODES_AT - 0x7000_0000) // 8 + 1
 """The ids of the nodes go on from here in steps of NODE_STEP. An address can hold an id times
@@ -211,8 +212,10 @@ def node_ptr() -> NodePart[Node, 0]:
 
 
 comptime Masks = NodePart[UInt64, 16]
-comptime Hashes = NodePart[UInt32, 24]
-comptime Reps = NodePart[UInt32, 28]
+comptime Reps = NodePart[UInt32, 24]
+comptime Hashes = NodePart[UInt32, 28]
+comptime HASHED: UInt32 = 1 << 31
+"""Every hash has this bit, and what else its place may have does not."""
 
 
 comptime COPIES_LOG2 = 29
@@ -240,28 +243,15 @@ def node_number(id: Int) -> Int:
 
 
 comptime KEYS_AT = 0x8000_0000
-"""In the place of the only checker of a process (FastChecker.claim), which is
-made once the file is read."""
+"""Room that no longer holds keys, in the place of the only checker of a process
+(FastChecker.claim)."""
 comptime KEYS_BYTES = 0x3800_0000
 
 
-struct NodeKeys(TrivialRegisterPassable):
-    """For each of the first nodes, by id, its key while the loader runs (see
-    order.ItemKeys). As NODE_STEP is the size of a key, an id is an offset."""
-
-    @always_inline
-    def __init__(out self):
-        comptime assert NODE_STEP == 4
-
-    @always_inline
-    def unsafe_offset(self, id: Int) -> Pointer[UInt32, MutUntrackedOrigin]:
-        return Pointer[UInt8, MutUntrackedOrigin](
-            unsafe_from_address=KEYS_AT - FIRST_NODE
-        ).unsafe_offset(id).unsafe_bitcast[UInt32]()
-
-    @always_inline
-    def __getitem__(self, *, unsafe_offset: Int) -> ref[MutUntrackedOrigin] UInt32:
-        return self.unsafe_offset(unsafe_offset)[]
+comptime NodeKeys = NodePart[UInt32, 28]
+"""The key of each node while the loader runs (see order.ItemKeys), below
+HASHED. It is in the place of the hash, so that the loader makes it along with
+the rest of a node's record."""
 
 
 @always_inline
@@ -332,30 +322,46 @@ struct Name(TrivialRegisterPassable):
 
 
 @always_inline
-def str_hash[room: Bool](parent: UInt32, p: BytePtr, n: Int) -> UInt32:
-    """The hash of a name with the n bytes at p after one with that hash. With
-    `room`, n is not 0 and 8 bytes can be read there even if it is less."""
-    var h = mix(UInt64(parent), 1)
-    var last = UInt64(0)
-    if n >= 8:
-        var i = 0
-        while i + 8 <= n:
-            h = mix(h, _word8(p, i))
-            i += 8
-        # the last 8 bytes, some of them again
-        last = _word8(p, n - 8)
-    elif room:
-        last = byte_swap(_word8(p, 0)) >> UInt64(64 - 8 * n)
+def crc(h: UInt64, x: UInt64) -> UInt64:
+    """The CRC-32C h with the 8 bytes of x added to it."""
+    comptime if CompilationTarget._has_feature["sse4.2"]():
+        return inlined_assembly["crc32q $1, $0", UInt64, constraints="=r,r,0", has_side_effect=False](x, h)
     else:
-        for i in range(n):
-            last = last << 8 | UInt64(p[unsafe_offset=i])
-    return fold(mix(mix(h, last), UInt64(n)))
+        var r = h ^ x
+        for _ in range(64):
+            r = (r >> 1) ^ (0x82F63B78 & (0 - (r & 1)))
+        return r
+
+
+@always_inline
+def str_hash[room: Bool](parent: UInt32, p: BytePtr, n: Int) -> UInt32:
+    """The hash of a name with the n bytes at p after one with that hash: a
+    CRC of them, with zeros up to a multiple of 32. With `room`, 31 more bytes
+    can be read."""
+    var h = UInt64(parent ^ UInt32(n))
+    var i = 0
+    while i + 8 <= n:
+        h = crc(h, _word8(p, i))
+        i += 8
+    if i < n:
+        var last = UInt64(0)
+        comptime if room:
+            last = _word8(p, i) & ((UInt64(1) << UInt64(8 * (n - i))) - 1)
+        else:
+            for j in range(i, n):
+                last |= UInt64(p[unsafe_offset=j]) << UInt64(8 * (j - i))
+        h = crc(h, last)
+        i += 8
+    while i % 32 != 0:
+        h = crc(h, 0)
+        i += 8
+    return UInt32(h & 0xFFFF_FFFF)
 
 
 @always_inline
 def num_hash(parent: UInt32, v: UInt64) -> UInt32:
     """The hash of a name with the number v after one with that hash."""
-    return fold(mix(mix(UInt64(parent), 2), v))
+    return UInt32(crc(UInt64(parent), v) & 0xFFFF_FFFF)
 
 
 struct Names(Copyable, Movable):
@@ -987,7 +993,7 @@ struct Store(Movable):
     @always_inline
     def hash(self, e: UInt32) -> UInt32:
         var h = Atomic[UInt32].load[ordering=Ordering.relaxed](self.hashes.unsafe_offset(Int(e)))
-        if h != 0:
+        if h >= HASHED:
             return h
         return self._hash_lazy(e)
 
@@ -996,7 +1002,7 @@ struct Store(Movable):
         """Hash a node, operands first. Threads that share the store may do
         this for the same node at once: they write the same value."""
         if self.loading:
-            # the loader takes the hash and the rep of a node for one word
+            # the place of a hash has the key of the node
             print("internal: a hash while loading")
             exit(3)
         var n = node_ptr()[unsafe_offset=Int(e)]
@@ -1011,7 +1017,7 @@ struct Store(Movable):
             h = mix(h, UInt64(n.a))
         else:
             h = self._hash_other(h, n)
-        var r = _nz(fold(h))
+        var r = fold(h) | HASHED
         Atomic[UInt32].store[ordering=Ordering.relaxed](self.hashes.unsafe_offset(Int(e)), r)
         return r
 
@@ -1055,7 +1061,7 @@ struct Store(Movable):
     def hash_all(self, e0: Int, e1: Int):
         """Compute every hash still pending in [e0, e1)."""
         for e in range(e0, e1, NODE_STEP):
-            if self.hashes[unsafe_offset=e] == 0:
+            if self.hashes[unsafe_offset=e] < HASHED:
                 _ = self._hash_lazy(UInt32(e))
 
     @always_inline
@@ -1068,7 +1074,7 @@ struct Store(Movable):
     def put_const(mut self, e: Int, name: UInt32, list: UInt32, has_param: Bool):
         """set_node and finish for a constant with a level list that has a
         parameter or not."""
-        node_ptr()[unsafe_offset=e] = Node(E_CONST | SHARED_INFO | (F_LPARAM << _FLAG_SHIFT if has_param else 0), name, list, 0)
+        node_ptr()[unsafe_offset=e] = Node(const_info(has_param), name, list, 0)
         self.masks[unsafe_offset=e] = 0
 
     @always_inline
