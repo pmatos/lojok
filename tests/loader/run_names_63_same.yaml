@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok and two definitions by the same name of 63 characters, which the file has twice.

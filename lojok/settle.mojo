@@ -6,12 +6,12 @@ of names (order.ItemKeys)."""
 
 from lojok.copies import CopyTable
 from lojok.env import Env, D_INDUCT, D_CTOR, D_REC
-from lojok.io import release, release_pages, reserve
+from lojok.io import release, reserve
 from lojok.level import SPtr
 from lojok.loader import Ids, TermTables
 from lojok.order import ItemKeys, KEYS_END, key_after, name_group
 from lojok.store import (
-    COPIES_LOG2, E_APP, E_CONST, E_LAM, E_LET, E_PI, E_PROJ, FIRST_NODE, KEYS_AT, KEYS_BYTES, KIND_BITS, NODE_STEP, NONE, PARTS_AT,
+    COPIES_LOG2, E_APP, E_CONST, E_LAM, E_LET, E_PI, E_PROJ, FIRST_NODE, KIND_BITS, NODE_STEP, NONE, PARTS_AT,
     copies_bytes, key_ptr, node_number, node_ptr,
 )
 
@@ -104,8 +104,6 @@ struct Settler(Movable):
         if self.keys.on and len(self.keys.items) >= self.keys.least:
             out = self.keys.items^
             self.keys.items = List[UInt64]()
-        if self.keys.used:
-            release_pages(KEYS_AT, KEYS_BYTES)
         return out^
 
     def chunk(mut self, feed: Feed, end: Int) raises:

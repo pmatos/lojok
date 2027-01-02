@@ -1,0 +1,3 @@
+outcome: reject
+description: |
+  run_all_ok with the right side of the second rule of Bool.rec in the first too.

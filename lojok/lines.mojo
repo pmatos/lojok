@@ -462,8 +462,8 @@ comptime K_IDX = 640
 comptime K_FADD = 704
 """What their nodes have besides."""
 comptime K_REC = 768
-"""What an application has from both operands, and the bits of an info that
-hold the lbr, of which it has the greater."""
+"""What an application has from both operands, and that of which it has the
+greater: the bits of an info that hold the lbr, and the key."""
 comptime K_BITS = 832
 """The places that tell the shapes of app lines apart."""
 comptime K_SEEN = 840
@@ -493,8 +493,17 @@ comptime K_LAM_ADD = 1152
 """What a lam node has besides its operands, and at + 32 a forallE."""
 comptime K_UNDER = 1216
 """What an lbr is less under a binder, as part of an info."""
-comptime K_KEEP = 1232
-"""What a binder has of its operands' infos."""
+comptime K_KEEP = 1248
+"""What a binder has of what its operands have."""
+comptime S_NAMES = 1280
+"""For a const line: the names by their ids in the file, what declares each
+name and how many names have that, the keys of the declarations, and the level
+lists by their text (see LevelText) with the mask for a place there."""
+comptime S_DECLARED = 1288
+comptime S_DECLARED_LEN = 1296
+comptime S_KEYS = 1304
+comptime S_LISTS = 1312
+comptime S_LISTS_MASK = 1320
 comptime SH_APPS = 2048
 """The shapes of app lines: 256 bytes each, the shuffle, what a ninth digit
 adds as the first line of two and as the second, and the line's length."""
@@ -508,11 +517,25 @@ comptime HEAD_COUNT = 1 << 9
 comptime SH_RESTS = SH_HEADS + 2 * 512 * HEAD_COUNT
 """The same for the second halves."""
 comptime REST_COUNT = 1 << 11
-comptime SH_SIZE = SH_RESTS + 2 * 512 * REST_COUNT
+comptime SH_NAMED = SH_RESTS + 2 * 512 * REST_COUNT
+"""The shapes of a const line up to its level list, by the number of digits
+of its name, with 2 more, and then that of the rest of the line."""
+comptime SH_LISTED = SH_NAMED + 65 * 512
+comptime SH_THM = SH_LISTED + 512
+"""For a declaration, each table by what shape_of or ends_of says of its
+piece: a theorem or a definition up to its list of parameters or its hint,
+then from the end of that list to its type, and the last one from there."""
+comptime SH_DEF = SH_THM + 65 * 512
+comptime SH_THM_NAME = SH_DEF + 65 * 512
+comptime SH_DEF_NAME = SH_THM_NAME + 65 * 512
+comptime SH_ENDS = SH_DEF_NAME + 65 * 512
+comptime SH_SIZE = SH_ENDS + 256 * 512
 comptime B_TEXT = 64
 comptime B_SPAN = 128
 comptime B_NINE = 192
 comptime B_NEXT = 256
+comptime CONST_NAME = 17
+"""Where the name of a const line is: after `{"const":{"name":`."""
 comptime LAM_FROM = 6
 """Where the first half of a lam line is read from: after `{"ie":`."""
 comptime SH_BITS: UInt64 = (
@@ -533,6 +556,8 @@ comptime G_FN = 2
 comptime G_OWN = 4
 comptime G_NAME = 6
 comptime G_LEFT = 7
+comptime _NUMBERS: UInt64 = 0x00FF_00FF_00FF_00FF
+"""The places of the groups 0, 2, 4 and 6."""
 
 
 def _bits_of(kind: Int, width: Int) -> UInt64:
@@ -704,6 +729,13 @@ struct HalfShape(Movable):
             self.text[to] = c
             self.line.append(c)
 
+    def not_zero(mut self):
+        """The next byte is a digit from 1 to 9."""
+        var to = self.place(True)
+        self.pick[to] = UInt8(64 + len(self.line))
+        self.text[to] = 49
+        self.span[to] = 8
+
     def number(mut self, group: Int, n: Int, checked: Bool):
         """A number of n digits comes next, which keep() has told. If it is
         `checked`, its first digit of several must not be 0."""
@@ -714,10 +746,7 @@ struct HalfShape(Movable):
             self.text[to] = 49
             self.nine[group] = 400_000_000
         elif n > 1 and checked:
-            var to = self.place(True)
-            self.pick[to] = UInt8(64 + at)
-            self.text[to] = 49
-            self.span[to] = 8
+            self.not_zero()
         for i in range(min(n, 8)):
             var to = 8 * group + 7 - i
             self.pick[to] = UInt8(64 + at + n - 1 - i)
@@ -737,18 +766,19 @@ struct HalfShape(Movable):
             seen.append(c)
         var free = bits & ~_below(len(seen))
         var some = UInt64(0)
-        while True:
+        for _ in range(1 << Int(pop_count(free))):
             var at = table + 8 * Int(ranks(((_high(seen) & ~UInt64(0x3F)) | some) & bits, bits))
-            for i in range(64):
-                t[at + i] = self.pick[i]
-                t[at + B_TEXT + i] = self.text[i]
-                t[at + B_SPAN + i] = self.span[i]
-            for g in range(8):
-                _put32(t, at + B_NINE + 8 * g + 4, self.nine[g])
-            _put64(t, at + B_NEXT, UInt64(len(self.line) + before))
-            if some == free:
-                break
+            self.put(t, at, before)
             some = (some - free) & free
+
+    def put(self, mut t: List[UInt8], at: Int, before: Int):
+        for i in range(64):
+            t[at + i] = self.pick[i]
+            t[at + B_TEXT + i] = self.text[i]
+            t[at + B_SPAN + i] = self.span[i]
+        for g in range(8):
+            _put32(t, at + B_NINE + 8 * g + 4, self.nine[g])
+        _put64(t, at + B_NEXT, UInt64(len(self.line) + before))
 
 
 def _info(i: Int) -> StaticString:
@@ -811,11 +841,140 @@ def _rest_shape(mut t: List[UInt8], pi: Bool, width: Int, m: Int, ty: Int):
     s.enter(t, SH_RESTS + 512 * REST_COUNT * (kind - 2), _bits_of(kind, width), '{"', 0)
 
 
+def _const_shapes(mut t: List[UInt8], width: Int):
+    """Enter the shapes of const lines. All text has places outside the
+    numbers of both halves, so that run512 can add the two."""
+    for n in range(1, 9):
+        var s = HalfShape()
+        s.taken = _NUMBERS | UInt64(3) << 62
+        s.chars('{"const":{"name":')
+        s.number(G_NAME, n, True)
+        s.chars(',"us":[')
+        s.put(t, SH_NAMED + 512 * (n + 2), 0)
+    var s = HalfShape()
+    s.taken = _NUMBERS | UInt64(3) << 62
+    s.pick[63] = _LOW_ONE
+    s.text[63] = 48
+    s.span[63] = 1
+    s.chars(']},"ie":')
+    s.number(G_OWN, width, False)
+    s.chars("}\n")
+    s.put(t, SH_LISTED, CONST_NAME)
+
+
+def _decl_shapes(mut t: List[UInt8], width: Int):
+    """Enter the shapes of the pieces of a theorem's or definition's line.
+    Only the numbers, and the first digits that are apart from them, are not
+    0 once the text is subtracted, so the pieces can be added."""
+    for n in range(1, 9):
+        for thm in range(2):
+            var s = HalfShape()
+            s.keep(G_OWN, n)
+            if thm == 1:
+                s.chars('{"thm":{"all":[')
+            else:
+                s.chars('{"def":{"all":[')
+            s.number(G_OWN, n, True)
+            if thm == 1:
+                s.chars('],"levelParams":[')
+            else:
+                s.chars('],"hints":')
+            s.put(t, (SH_THM if thm == 1 else SH_DEF) + 512 * n, 0)
+            s = HalfShape()
+            s.keep(G_NAME, n)
+            s.chars('],"name":')
+            s.number(G_NAME, n, True)
+            if thm == 0:
+                s.chars(',"safety":"safe"')
+            s.chars(',"type":')
+            s.put(t, (SH_THM_NAME if thm == 1 else SH_DEF_NAME) + 512 * (n + 2), 0)
+    for a in range(1, width + 1):
+        for b in range(1, width + 1):
+            var s = HalfShape()
+            s.keep(G_FN, a)
+            s.keep(G_ARG, b)
+            s.number(G_FN, a, True)
+            s.chars(',"value":')
+            s.number(G_ARG, b, True)
+            s.chars("}}\n")
+            s.put(t, SH_ENDS + 512 * (16 * (a + 2) + b), 0)
+
+
+comptime N_NUM_LINES = SH_APPS
+"""In a table of name_shapes, the shapes of name lines with a number, by the
+number of its digits and 2, times 16, and the number of the parent's digits."""
+comptime N_STR_LINES = N_NUM_LINES + 256 * 512
+"""The shapes of those with a string, up to it, by the number of the parent's
+digits and 2."""
+comptime N_SIZE = N_STR_LINES + 16 * 512
+comptime NG_PARENT = 0
+comptime NG_OWN = 1
+comptime NG_NUM = 2
+comptime NG_HIGH = 3
+
+
+def name_shapes(width: Int) -> List[UInt8]:
+    """The shapes of name lines whose own ids have so many digits, up to 8. An
+    entry is that of a HalfShape, with the numbers in the groups NG_PARENT,
+    NG_NUM and NG_OWN. What a number of 9 or 10 digits has before its last 8
+    is in NG_HIGH."""
+    var t = List[UInt8](length=N_SIZE, fill=0)
+    _constants(t)
+    _fill_none(t, N_NUM_LINES, 256 + 16, 512)
+    for b in range(1, width + 1):
+        for a in range(1, 11):
+            var s = _name_shape(width, b)
+            s.chars(',"num":{"i":')
+            if a > 8:
+                s.not_zero()
+                s.number(NG_HIGH, a - 8, False)
+            s.number(NG_NUM, min(a, 8), a <= 8)
+            s.chars(',"pre":')
+            s.number(NG_PARENT, b, True)
+            s.chars("}}\n")
+            if s.ok:
+                s.put(t, N_NUM_LINES + 512 * (16 * (a + 2) + b), 0)
+        var s = _name_shape(width, b)
+        s.chars(',"str":{"pre":')
+        s.number(NG_PARENT, b, True)
+        s.chars(',"str":"')
+        if s.ok:
+            s.put(t, N_STR_LINES + 512 * (b + 2), 0)
+    return t^
+
+
+def _name_shape(width: Int, b: Int) -> HalfShape:
+    """The start of a name line, where only numbers go to the groups 1 and 3,
+    so that the first digits that are checked apart do not."""
+    var s = HalfShape()
+    s.keep(NG_OWN, 8)
+    s.keep(NG_PARENT, b)
+    s.keep(NG_NUM, 8)
+    s.keep(NG_HIGH, 8)
+    s.chars('{"in":')
+    s.number(NG_OWN, width, False)
+    return s^
+
+
 def _fill_none(mut t: List[UInt8], table: Int, count: Int, size: Int):
     """Make every shape of a table one that no line has."""
     for i in range(count):
         for j in range(64):
             t[table + size * i + j] = _LOW_NONE
+
+
+def _constants(mut t: List[UInt8]):
+    """What Pieces needs besides the shapes."""
+    for i in range(64):
+        t[K_LOW + i] = 0xFF
+        t[K_TENS + i] = 10 if i % 2 == 0 else 1
+    t[K_LOW + Int(_LOW_ZERO)] = 0
+    t[K_LOW + Int(_LOW_DIGIT)] = 48
+    t[K_LOW + Int(_LOW_ONE)] = 49
+    for i in range(16):
+        _put32(t, K_HUNDREDS + 4 * i, 100 | 1 << 16)
+    for i in range(8):
+        _put64(t, K_MYRIADS + 8 * i, UInt64(40000) << 32 | 4)
 
 
 def shape_tables(width: Int) -> List[UInt8]:
@@ -824,19 +983,11 @@ def shape_tables(width: Int) -> List[UInt8]:
     # copies.mojo looks behind for the nodes that run512 leaves out of its table
     comptime assert RUN512 == BEHIND
     var t = List[UInt8](length=SH_SIZE, fill=0)
+    _constants(t)
     for i in range(64):
         t[K_NINES + i] = 57
-        t[K_LOW + i] = 0xFF
-        t[K_TENS + i] = 10 if i % 2 == 0 else 1
-    t[K_LOW + Int(_LOW_ZERO)] = 0
-    t[K_LOW + Int(_LOW_DIGIT)] = 48
-    t[K_LOW + Int(_LOW_ONE)] = 49
     # the last group counts the lines
     t[K_TENS + 62] = 1
-    for i in range(16):
-        _put32(t, K_HUNDREDS + 4 * i, 100 | 1 << 16)
-    for i in range(8):
-        _put64(t, K_MYRIADS + 8 * i, UInt64(40000) << 32 | 4)
     # both: the numbers of the first line from the second table, which has
     # the places 64 to 127, and those of the second line beside them
     for g in [G_ARG, G_FN, G_OWN]:
@@ -862,10 +1013,13 @@ def shape_tables(width: Int) -> List[UInt8]:
         _put32(t, K_LAM_ADD + 32 * kind, (UInt32(4) if kind == 0 else UInt32(5)) | 0x800)
         _put32(t, K_LAM_ADD + 32 * kind + 4, UInt32(FIRST_NODE))
         _put32(t, K_LAM_ADD + 32 * kind + 8, UInt32(FIRST_NODE))
+        _put32(t, K_LAM_ADD + 32 * kind + 24, UInt32(FIRST_NODE))
         _put64(t, K_HEAD_BITS + 16 * kind, _bits_of(kind, width))
         _put64(t, K_REST_BITS + 16 * kind, _bits_of(2 + kind, width))
     _put32(t, K_UNDER, 0x1000)
     _put32(t, K_KEEP, 0xFFFF_F300)
+    _put64(t, K_KEEP + 16, ~UInt64(0))
+    _put32(t, K_KEEP + 28, 0xFFFF_FFFF)
     # the text of an app line, in the order of its places
     var text = '{"app":{"arg":1,"fn":1},"ie":1}\n'.as_bytes()
     for i in range(32):
@@ -893,23 +1047,28 @@ def shape_tables(width: Int) -> List[UInt8]:
         _put32(t, K_FADD + 32 * second + 8, UInt32(FIRST_NODE))
         _put32(t, K_FADD + 32 * second + 12, 1)
         # and its own id, as the first node with its parts until one is found
-        _put32(t, K_IDX + 32 * second + 28, UInt32(2 * (G_OWN + second) + 1))
-        _put32(t, K_FADD + 32 * second + 28, UInt32(FIRST_NODE))
+        _put32(t, K_IDX + 32 * second + 24, UInt32(2 * (G_OWN + second) + 1))
+        _put32(t, K_FADD + 32 * second + 24, UInt32(FIRST_NODE))
     _put32(t, K_REC, 0x300)
     for i in range(16, 24):
         t[K_REC + i] = 0xFF
     _put32(t, K_REC + 32, 0xFFFF_F000)
+    _put32(t, K_REC + 60, 0xFFFF_FFFF)
     _put64(t, K_BITS, SH_BITS)
     _put64(t, K_SEEN, ~UInt64(0x3F))
     t[K_UPPER] = 0xAA
     t[K_UPPER + 1] = 0xAA
     t[K_NOTC] = 0xF7
-    t[K_FIELDS] = 0x86
-    t[K_FIELDS + 1] = 0x86
+    t[K_FIELDS] = 0x46
+    t[K_FIELDS + 1] = 0x46
     _put64(t, K_SOLO, 0x80FF_00FF_00FF_00FF)
     _fill_none(t, SH_APPS, SH_COUNT, 256)
     _fill_none(t, SH_HEADS, 2 * HEAD_COUNT, 512)
     _fill_none(t, SH_RESTS, 2 * REST_COUNT, 512)
+    _fill_none(t, SH_NAMED, 65, 512)
+    _const_shapes(t, width)
+    _fill_none(t, SH_THM, 4 * 65 + 256, 512)
+    _decl_shapes(t, width)
     # a line names earlier ones, whose numbers are no longer
     for a in range(1, width + 1):
         for f in range(1, width + 1):
@@ -922,3 +1081,76 @@ def shape_tables(width: Int) -> List[UInt8]:
             for m in range(1, 10 if width == 9 else 9):
                 _rest_shape(t, kind == 1, width, m, b)
     return t^
+
+
+comptime Bytes64 = SIMD[DType.uint8, 64]
+
+
+@always_inline
+def above(p: Pointer[UInt8, ImmUntrackedOrigin]) -> UInt64:
+    """Which of the 64 bytes at p come after '9'."""
+    return pack_bits[.uint64](p.unsafe_load[width=64]().gt(Bytes64(57)))
+
+
+struct Pieces(TrivialRegisterPassable):
+    """A line read in pieces with the shapes of HalfShape."""
+
+    var tables: Int
+    var line: Bytes64
+    """The sum of the pieces, less their text."""
+    var bad: Bytes64
+    """Not 0 if a byte is not as it must be."""
+
+    @always_inline
+    def __init__(out self, tables: Int):
+        self.tables = tables
+        self.line = 0
+        self.bad = 0
+
+    @always_inline
+    def _at(self, at: Int) -> Bytes64:
+        return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=self.tables + at).unsafe_load[width=64]()
+
+    @always_inline
+    def less(self, text: Bytes64, shape: Int) -> Bytes64:
+        """A text less that of the shape, each byte in its place."""
+        var x = llvm_intrinsic["llvm.x86.avx512.vpermi2var.qi.512", Bytes64](
+            self._at(K_LOW), self._at(shape), text)
+        return x - self._at(shape + B_TEXT)
+
+    @always_inline
+    def groups(self, x: Bytes64) -> SIMD[DType.uint32, 16]:
+        """4 times the number of each group in the second word of its two."""
+        var x2 = llvm_intrinsic["llvm.x86.avx512.pmaddubs.w.512", SIMD[DType.int16, 32]](x, bitcast[DType.int8, 64](self._at(K_TENS)))
+        var x4 = llvm_intrinsic["llvm.x86.avx512.pmaddw.d.512", SIMD[DType.int32, 16]](x2, bitcast[DType.int16, 32](self._at(K_HUNDREDS)))
+        return bitcast[DType.uint32, 16](bitcast[DType.uint64, 8](x4) * bitcast[DType.uint64, 8](self._at(K_MYRIADS)))
+
+    @always_inline
+    def one(self, text: Bytes64, shape: Int, mut bad: UInt64) -> SIMD[DType.uint32, 8]:
+        """The groups 0 to 3 of a line with one piece, which is not as it must
+        be if `bad` is not 0."""
+        var x = self.less(text, shape)
+        bad = pack_bits[.uint64](x.gt(self._at(shape + B_SPAN)))
+        return self.groups(x).slice[8]()
+
+    @always_inline
+    def add(mut self, p: Pointer[UInt8, ImmUntrackedOrigin], shape: Int):
+        """The piece at p has the shape at that place in the tables."""
+        var x = self.less(p.unsafe_load[width=64](), shape)
+        self.bad |= llvm_intrinsic["llvm.usub.sat", Bytes64](x, self._at(shape + B_SPAN))
+        self.line += x
+
+    @always_inline
+    def numbers(self, last: Int) -> SIMD[DType.uint32, 16]:
+        """4 times the number of each group in the second word of its two.
+        The last piece has the shape `last`; only that may have ninth
+        digits."""
+        var x = self.line & bitcast[DType.uint8, 64](SIMD[DType.uint64, 8](0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0) * 0x0101_0101_0101_0101)
+        var x2 = llvm_intrinsic["llvm.x86.avx512.pmaddubs.w.512", SIMD[DType.int16, 32]](x, bitcast[DType.int8, 64](self._at(K_TENS)))
+        var x4 = llvm_intrinsic["llvm.x86.avx512.pmaddw.d.512", SIMD[DType.int32, 16]](x2, bitcast[DType.int16, 32](self._at(K_HUNDREDS)))
+        var x8 = bitcast[DType.uint64, 8](x4) * bitcast[DType.uint64, 8](self._at(K_MYRIADS))
+        return bitcast[DType.uint32, 16](x8) + bitcast[DType.uint32, 16](self._at(last + B_NINE))
+
+    @always_inline
+    def ok(self) -> Bool:
+        return pack_bits[.uint64](self.bad.ne(Bytes64(0))) == 0
