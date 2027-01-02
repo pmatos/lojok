@@ -23,11 +23,11 @@ names. Only the idea is from there.
 from std.memory import bitcast
 from std.os import getenv
 
-from lojok.env import Env, D_REC
+from lojok.env import Env, D_OPAQUE, D_REC
 from lojok.level import SPtr
 from lojok.store import (
     E_APP, E_CONST, E_LAM, E_LET, E_PI, E_PROJ, FIRST_NODE, HASHED, KEYS_BYTES, KIND_BITS, N_NUM, NODE_STEP, NONE, Names, key_ptr,
-    node_id, node_ptr,
+    node_id, node_number, node_ptr,
 )
 
 comptime SETTING = "LOJOK_ORDER"
@@ -42,6 +42,9 @@ comptime _GROUP_BITS = 23
 comptime _GROUPS: UInt32 = (1 << _GROUP_BITS) - 1
 comptime _LAST_SWEEP: UInt32 = (1 << (31 - _GROUP_BITS)) - 1
 """A key is below store.HASHED."""
+
+comptime _ITEM = 32
+"""What an item weighs besides its nodes."""
 
 comptime KEYS_END = node_id(KEYS_BYTES // 4 - 16384)
 """A file with nodes from this id on is checked in file order. One run of
@@ -280,4 +283,131 @@ def names_order(env: Env, keep: Int) -> List[UInt32]:
     var out = List[UInt32](capacity=n)
     for x in a:
         out.append(UInt32(x & 0xFFFF_FFFF))
+    return out^
+
+
+struct Parts(Movable, Sized):
+    """The items that are not checked yet in parts for the processes of
+    check._check_forked, each with the items of some namespaces over the whole
+    order.
+
+    Items of one namespace share most of their work, and namespaces under the
+    same one share more than others. So the parts are ranges of a walk over the
+    tree of names, of about the same weight: the nodes that the file has for
+    their items. They come in the order of their weight, the heaviest first, so
+    that the processes end at about the same time. Any choice of parts is right,
+    as each process follows the order of names within its part."""
+
+    var places: List[UInt32]
+    """The places in the order of names, part after part, ascending in each."""
+    var starts: List[Int]
+    """Where each part starts in places, and the end of the last one."""
+
+    def __init__(out self, s: SPtr, env: Env, order: List[UInt32], rest: List[UInt32], most: Int):
+        """Make at most that many parts of the items at the places `rest`."""
+        # the items' namespaces, each with its weight
+        var group_of = List[UInt32](length=len(env.decls), fill=0)
+        var weight = List[UInt32](length=len(s[].nm[].recs), fill=0)
+        var groups = List[UInt32]()
+        var total = 0
+        var last = FIRST_NODE
+        for x in env.items:
+            var i = Int(x & 0xFFFF_FFFF)
+            ref d = env.decls.unsafe_get(i)
+            var end = Int(d.type)
+            if d.value != NONE:
+                end = max(end, Int(d.value))
+            var own = _ITEM
+            if end > last:
+                own += node_number(end) - node_number(last)
+                last = end
+            if d.kind > D_OPAQUE:
+                continue
+            var g = min(Int(x >> 32) & Int(_GROUPS), len(weight) - 1)
+            group_of.unsafe_set(i, UInt32(g))
+            if weight.unsafe_get(g) == 0:
+                groups.append(UInt32(g))
+            weight.unsafe_set(g, UInt32(min(Int(weight.unsafe_get(g)) + own, 0xFFFF_FFFF)))
+            total += own
+        # cut the walk over them into ranges
+        var part_of = _walk(s[].nm[], groups)
+        var size = List[Int](length=most, fill=0)
+        var before = 0
+        for k in range(len(groups)):
+            var g = Int(part_of[k])
+            var part = min(before * most // max(total, 1), most - 1)
+            before += Int(weight[g])
+            size[part] += Int(weight[g])
+            weight[g] = UInt32(part)
+        # the heaviest first
+        var by_size = List[Int]()
+        for part in range(most):
+            var at = len(by_size)
+            by_size.append(part)
+            while at > 0 and size[by_size[at - 1]] < size[part]:
+                by_size[at] = by_size[at - 1]
+                at -= 1
+            by_size[at] = part
+        var number = List[Int](length=most, fill=0)
+        for k in range(most):
+            number[by_size[k]] = k
+        # sort the places by part
+        var at = List[Int](length=most + 1, fill=0)
+        for k in rest:
+            at[number[Int(weight[Int(group_of[Int(order[Int(k)])])])] + 1] += 1
+        for k in range(most):
+            at[k + 1] += at[k]
+        self.starts = at.copy()
+        self.places = List[UInt32](length=len(rest), fill=0)
+        for k in rest:
+            var p = number[Int(weight[Int(group_of[Int(order[Int(k)])])])]
+            self.places[at[p]] = k
+            at[p] += 1
+        while len(self.starts) > 1 and self.starts[len(self.starts) - 2] == len(rest):
+            _ = self.starts.pop()
+
+    def __len__(self) -> Int:
+        return len(self.starts) - 1
+
+    def part(self, p: Int) -> Span[UInt32, origin_of(self.places)]:
+        return Span(self.places)[self.starts[p] : self.starts[p + 1]]
+
+
+def _walk(nm: Names, groups: List[UInt32]) -> List[UInt32]:
+    """These names in the order of a walk over the tree of names, in which a
+    name comes before those below it and names side by side come in the order of
+    their ids."""
+    # the names with all those around them, in the order of their ids, which
+    # are greater than that of the name around them
+    var index = List[UInt32](length=len(nm.recs), fill=0)
+    var wanted = List[Bool](length=len(nm.recs), fill=False)
+    var all = List[UInt32]()
+    for g in groups:
+        wanted[Int(g)] = True
+        var x = Int(g)
+        while index[x] == 0:
+            index[x] = 1
+            all.append(UInt32(x))
+            x = _parent(nm, x)
+    sort(all)
+    for k in range(len(all)):
+        index[Int(all[k])] = UInt32(k)
+    var size = List[UInt32](length=len(all), fill=1)
+    for k in range(len(all) - 1, 0, -1):
+        size[Int(index[_parent(nm, Int(all[k]))])] += size[k]
+    # where the next name below each one goes
+    var next = List[UInt32](length=len(all), fill=1)
+    var walk = List[UInt32](length=len(all), fill=0)
+    for k in range(len(all)):
+        var place = UInt32(0)
+        if k > 0:
+            var p = Int(index[_parent(nm, Int(all[k]))])
+            place = next[p]
+            next[p] += size[k]
+        next[k] = place + 1
+        walk[Int(place)] = all[k]
+    var out = List[UInt32](capacity=len(groups))
+    for x in walk:
+        if wanted[Int(x)]:
+            out.append(x)
     return out^

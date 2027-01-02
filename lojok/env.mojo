@@ -167,9 +167,12 @@ struct Env(Copyable, Movable):
     var items: List[UInt64]
     """For each item its key in the order of names, over its first record
     (see order.ItemKeys). Empty: check in file order."""
-    var done: List[Bool]
-    """When the check does not follow the file: whether a record is checked.
-    Empty otherwise."""
+    var place: List[UInt32]
+    """When the check does not follow the file: the place of each record's item
+    in the order of names, or NONE if nothing may use it. Empty otherwise."""
+    var at: UInt32
+    """The place of the item that is checked now. A record counts as checked if
+    its place is before this one."""
 
     def __init__(out self):
         self.prelude = Prelude()
@@ -185,7 +188,8 @@ struct Env(Copyable, Movable):
         self.n_file = 0
         self.generated = Dict[UInt32, UInt32]()
         self.items = List[UInt64]()
-        self.done = List[Bool]()
+        self.place = List[UInt32]()
+        self.at = 0
 
     def add(mut self, var d: Decl) raises -> UInt32:
         """Append a declaration. Raises if its name is already declared."""
