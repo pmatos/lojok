@@ -396,6 +396,9 @@ Compiling the old code for AVX-512 saves 0.7 to 0.9%. The rest is the layout:
 - **Rounds of AES make the hash**: three, which fold 64 bytes to 16, take six
   instructions. A good hash matters here: with one round less, everything
   together took 5 to 8% more, because so many entries got the same place.
+  Since 2027-01-01 it is two rounds over the whole entry, then one byte of each
+  word, and the carry-less product of the two halves of those: five
+  instructions, and two fewer to get the words out. mathlib takes 0.3% less.
 - **A mask of up to 12 bits is always exact.** The mask of a variable from 63
   up has 13 bits now (`MASK_FAR`) instead of five.
 - **`evtab` is half as large and `wtab` twice**, which saves 0.4% on mathlib.
@@ -443,6 +446,11 @@ Tried without a gain:
   all have up to four, for which two steps of crc32 are cheaper than AES.
 - The environment 16 steps out in each record, instead of four steps of four:
   1% worse.
+- On 2027-01-01, with the profile retrained for each: the type of a local in its
+  value record, and an argument list and its value made together, both 0.0%; a
+  `wtab` miss in a function of its own, so that a hit needs no stack frame,
+  0.1 to 0.2% worse. Without retraining: one test less in the compare of an
+  entry, 0.9% worse.
 - Reading the file by 64 bytes. An estimate only: `_term_lines` parses an
   application in about 18 instructions, and one load for each line would
   save two or three of them. The other 45 for a line make its node and look

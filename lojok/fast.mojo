@@ -497,15 +497,19 @@ comptime _AES_KEY = SIMD[DType.uint64, 8](
 
 @always_inline
 def _wide_hash(w: Near) -> UInt64:
-    """32 bits to find an entry of a WCache by. Words 8 to 11, which few terms
-    have enough variables for, count less than the others."""
-    comptime if HAS512 and CompilationTarget._has_feature["vaes"]():
+    """32 bits to find an entry of a WCache by. The caller compares the whole
+    key, so a poor hash costs time and nothing else."""
+    comptime if HAS512 and CompilationTarget._has_feature["vaes"]() and CompilationTarget._has_feature["vpclmulqdq"]():
         var x = bitcast[DType.uint64, 8](w.slice[16]())
         # a round of AES spreads a byte over a word, and the next one over
         # four of them
         x = llvm_intrinsic["llvm.x86.aesni.aesenc.512", SIMD[DType.uint64, 8]](x, _AES_KEY)
-        var y = llvm_intrinsic["llvm.x86.aesni.aesenc.256", SIMD[DType.uint64, 4]](x.slice[4](), x.slice[4, offset=4]())
-        return UInt64(bitcast[DType.uint32, 4](llvm_intrinsic["llvm.x86.aesni.aesenc", SIMD[DType.uint64, 2]](y.slice[2, offset=2](), y.slice[2]()))[0])
+        x = llvm_intrinsic["llvm.x86.aesni.aesenc.512", SIMD[DType.uint64, 8]](x, x)
+        # one byte of each word holds something of all the words of its quarter,
+        # and the carry-less product of the two halves mixes the quarters
+        var y = bitcast[DType.uint64, 2](bitcast[DType.uint32, 16](x).cast[DType.uint8]())
+        y = inlined_assembly["vpclmulqdq $$16, $1, $1, $0", SIMD[DType.uint64, 2], constraints="=v,v", has_side_effect=False](y)
+        return UInt64(bitcast[DType.uint32, 4](y)[2])
     else:
         # without words 8 to 11
         var a = bitcast[DType.uint64, 2](w.slice[4]() ^ w.slice[4, offset=4]().shuffle[1, 2, 3, 0]() ^ w.slice[4, offset=12]())
